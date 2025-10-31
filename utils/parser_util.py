@@ -394,6 +394,11 @@ class GenerateOptions:
         metadata={
             "help": "If True, use interactive mode for selecting key locations. Override other options when selecting conditioning pattern."
         })
+    comment: str = field(
+        default='',
+        metadata={
+            "help": "Optional comment prefix for the output folder name (e.g., 'full_set' will create 'full_set_samples_1stage_...')"
+        })
 
 
 @dataclass

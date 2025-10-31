@@ -8,6 +8,7 @@ import copy
 import json
 import os
 import shutil
+from datetime import datetime
 
 # Thirdparty
 import numpy as np
@@ -67,8 +68,11 @@ def main():
     dist_util.setup_dist(args.device)
 
     if out_path == '':
-        out_path = os.path.join(os.path.dirname(args_interaction.model_path),
-                                'samples_{}'.format(niter))
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        folder_name = 'samples_2stage_{}_{}'.format(niter, timestamp)
+        if args.comment:
+            folder_name = '{}_'.format(args.comment) + folder_name
+        out_path = os.path.join(os.path.dirname(args_interaction.model_path), folder_name)
 
     # this block must be called BEFORE the dataset is loaded
     if args.text_prompt != '':
@@ -254,9 +258,6 @@ def main():
         model_kwargs['y']['target_mask'] = target_mask
 
         # Output path
-        if os.path.exists(out_path):
-            shutil.rmtree(out_path)
-            os.makedirs(out_path)
         if not os.path.exists(out_path):
             os.makedirs(out_path)
 
