@@ -32,6 +32,16 @@ class DiffusionOptions:
                                  metadata={"help": "Predict xstart."})
     use_ddim: bool = field(default=False, metadata={"help": "Use ddim."})
     clip_range: float = field(default=6.0, metadata={"help": "Clip range."})
+    # Flow Matching options
+    use_flow_matching: bool = field(
+        default=False,
+        metadata={"help": "Use Flow Matching instead of DDPM"})
+    num_sampling_steps: int = field(
+        default=50,
+        metadata={"help": "Number of sampling steps for Flow Matching (default: 50)"})
+    sigma_min: float = field(
+        default=1e-4,
+        metadata={"help": "Minimum noise level for Flow Matching stability"})
 
 
 @dataclass
@@ -179,7 +189,7 @@ class TrainingOptions:
             "help":
             "Choose platform to log results. NoPlatform means no logging.",
             "choices":
-            ['NoPlatform', 'ClearmlPlatform', 'TensorboardPlatform']
+            ['NoPlatform', 'ClearmlPlatform', 'TensorboardPlatform', 'WandbPlatform']
         })
     lr: float = field(default=1e-4, metadata={"help": "Learning rate."})
     weight_decay: float = field(default=0.,

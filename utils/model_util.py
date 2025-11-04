@@ -8,6 +8,7 @@ from data_loaders.humanml.data.dataset import Text2MotionDatasetV2, HumanML3D
 
 from diffusion import gaussian_diffusion as gd
 from diffusion.respace import DiffusionConfig, SpacedDiffusion, space_timesteps
+from diffusion.flow_matching import create_flow_matching
 from model.mdm import MDM
 from model.mdm_dit import MDM_DiT
 from model.mdm_unet import MDM_UNET
@@ -37,7 +38,13 @@ def create_model_and_diffusion(args: FullModelOptions, data: DataLoader):
     else:
         model = MDM(**get_model_args(args, data))
 
-    diffusion = create_gaussian_diffusion(args, data)
+    # Choose diffusion method: DDPM or Flow Matching
+    use_flow_matching = getattr(args, 'use_flow_matching', False)
+    if use_flow_matching:
+        diffusion = create_flow_matching_diffusion(args, data)
+    else:
+        diffusion = create_gaussian_diffusion(args, data)
+
     return model, diffusion
 
 
@@ -174,6 +181,27 @@ def create_gaussian_diffusion(args: FullModelOptions, data: DataLoader):
             device=args.device,
         ),
     )
+
+
+def create_flow_matching_diffusion(args: FullModelOptions, data: DataLoader):
+    """Create Flow Matching diffusion process.
+
+    Args:
+        args: Model configuration
+        data: Data loader
+
+    Returns:
+        FlowMatching instance
+    """
+    num_sampling_steps = getattr(args, 'num_sampling_steps', 50)
+    sigma_min = getattr(args, 'sigma_min', 1e-4)
+
+    flow_matching = create_flow_matching(
+        num_sampling_steps=num_sampling_steps,
+        sigma_min=sigma_min,
+    )
+
+    return flow_matching
 
 
 def load_saved_model(model, model_path, use_avg: bool=True):  # use_avg_model

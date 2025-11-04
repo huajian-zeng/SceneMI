@@ -212,7 +212,7 @@ The training options for the different configs can be found in `./configs/card.p
 
 Additionally, the following can be added to all training commands:
 * Use `--device` to define GPU id.
-* Add `--train_platform_type {ClearmlPlatform, TensorboardPlatform}` to track results with either [ClearML](https://clear.ml/) or [Tensorboard](https://www.tensorflow.org/tensorboard).
+* Add `--train_platform_type {ClearmlPlatform, TensorboardPlatform, WandbPlatform}` to track results with either [ClearML](https://clear.ml/), [Tensorboard](https://www.tensorflow.org/tensorboard), or [Weights & Biases](https://wandb.ai/).
 
 
 

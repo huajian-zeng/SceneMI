@@ -48,6 +48,9 @@ bash prepare/download_pretrained_models.sh
 ### Training
 
 ```bash
+# Sanity check (debug data loading and model flow)
+python -m train.train_sanity_check --device 0 --config diffh2o_interaction
+
 # Grasp model (hand-only, pre-grasp phase)
 python -m train.train_grasp
 
@@ -65,7 +68,14 @@ python -m train.train_mdm
 
 # Common options:
 --device <id>                                      # GPU ID
---train_platform_type {ClearmlPlatform, TensorboardPlatform}  # Experiment tracking
+--train_platform_type {ClearmlPlatform, TensorboardPlatform, WandbPlatform}  # Experiment tracking
+
+# Sanity check options:
+--config {diffh2o_grasp, diffh2o_interaction, diffh2o_full, diffh2o_full_detailed}  # Config to test
+--num_batches N                                    # Number of batches to test (default: 5)
+--check_gradients                                  # Check gradient flow (default: True)
+--check_memory                                     # Check GPU memory usage (default: True)
+--verbose                                          # Print detailed information (default: True)
 ```
 
 ### Inference / Generation

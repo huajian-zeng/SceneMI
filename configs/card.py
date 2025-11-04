@@ -45,3 +45,34 @@ class mdm_full(
         model.motion_mdm,
 ):
     save_dir: str = 'save/mdm_full'
+
+### Flow Matching variants
+# Interaction with Flow Matching
+@dataclass
+class diffh2o_interaction_flow(
+        data.diffh2o_interaction,
+        model.motion_unet_adagn_xl,
+):
+    save_dir: str = 'save/diffh2o_interaction_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+
+# Full model with Flow Matching (simple text)
+@dataclass
+class diffh2o_full_flow(
+        data.diffh2o_full,
+        model.motion_unet_adagn_xl,
+):
+    save_dir: str = 'save/diffh2o_full_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+
+# Full model with Flow Matching (detailed text)
+@dataclass
+class diffh2o_full_detailed_flow(
+        data.diffh2o_full_detailed,
+        model.motion_unet_adagn_xl,
+):
+    save_dir: str = 'save/diffh2o_full_detailed_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50

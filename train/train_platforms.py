@@ -47,6 +47,33 @@ class TensorboardPlatform(TrainPlatform):
         self.writer.close()
 
 
+class WandbPlatform(TrainPlatform):
+    def __init__(self, save_dir):
+        import wandb
+        path, name = os.path.split(save_dir)
+        self.run = wandb.init(
+            project='diffh2o',
+            name=name,
+            dir=path,
+            save_code=True
+        )
+
+    def report_scalar(self, name, value, iteration, group_name=None):
+        import wandb
+        if group_name:
+            wandb.log({f'{group_name}/{name}': value}, step=iteration)
+        else:
+            wandb.log({name: value}, step=iteration)
+
+    def report_args(self, args, name):
+        import wandb
+        wandb.config.update(vars(args))
+
+    def close(self):
+        import wandb
+        wandb.finish()
+
+
 class NoPlatform(TrainPlatform):
     def __init__(self, save_dir):
         pass
