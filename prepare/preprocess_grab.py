@@ -410,22 +410,29 @@ def process_sequence(
             raise FileNotFoundError(f"Object mesh not found at {obj_mesh_path} or {candidate}")
     obj_mesh = trimesh.load(obj_mesh_path, process=False)
 
-    # Contact based on SDF in world frame
-    # SDF-based contact only
+    # Contact based on SDF in world frame (loose threshold)
+    contact_thresh = contact_threshold
     sdf_l = compute_sdf(joints_l, obj_rot, obj_pos_world, obj_mesh)
     sdf_r = compute_sdf(joints_r, obj_rot, obj_pos_world, obj_mesh)
-    contact_sdf = np.concatenate([sdf_l < contact_threshold, sdf_r < contact_threshold], axis=1)
+    contact_sdf = np.concatenate([sdf_l < contact_thresh, sdf_r < contact_thresh], axis=1)
     contact_sum = contact_sdf.sum(axis=1)
 
-    # Transition: first frame with enough contacts
-    idx = np.where(contact_sum > 6)[0]
-    transition_idx = int(idx[0]) if idx.size else 0
+    # Transition: first frame where obj lateral or vertical velocity >0.01 m/s OR contacts >=7
+    dt = 1.0 / target_fps
+    obj_vel = np.diff(obj_pos_world, axis=0) / dt  # (T-1,3)
+    vel_lat = np.linalg.norm(obj_vel[:, :2], axis=1)
+    vel_vert = np.abs(obj_vel[:, 2])
+    cond = (vel_lat > 0.01) | (vel_vert > 0.01) | (contact_sum[1:] >= 7)
+    idx = np.where(cond)[0]
+    transition_idx = int(idx[0] + 1) if idx.size else 0
 
     # End trimming: last frame with SDF contact
     end_candidates = np.where(contact_sum > 0)[0]
     end_idx = int(end_candidates[-1]) + 1 if end_candidates.size else target_len
 
-    obj_anchor = obj_pos_world[-1]  # anchor at final object position
+    print(f"transition at {transition_idx}, end at {end_idx} / {target_len} frames")
+    # Anchor at transition frame
+    obj_anchor = obj_pos_world[transition_idx]
 
     obj_pos_norm = obj_pos_world - obj_anchor
     wrist_left_norm = lhand_trans - obj_anchor
@@ -487,21 +494,12 @@ def main(args: argparse.Namespace):
 
         separating.append([transition_idx, end_idx])
 
-        full_seq = data[:end_idx]
-
         grasp_seq = data[:transition_idx] if transition_idx > 0 else data[:1]
-        if grasp_seq.shape[0] > args.grasp_len:
-            pos_left = grasp_seq[:, :3]
-            pos_right = grasp_seq[:, 3:6]
-            moved_l = np.linalg.norm(pos_left[:1] - pos_left, axis=-1) > 0.1
-            moved_r = np.linalg.norm(pos_right[:1] - pos_right, axis=-1) > 0.1
-            active = np.where(moved_l & moved_r)[0]
-            if active.size:
-                start_idx = max(active[0] - 5, 0)
-                grasp_seq = grasp_seq[start_idx:]
         grasp_seq_interp = interpolate_grasp(grasp_seq, seq_len=args.grasp_len)
 
         inter_seq = data[transition_idx:end_idx]
+
+        full_seq = np.concatenate([grasp_seq_interp, inter_seq], axis=0)
 
         np.save(full_dir / f"{seq_id}.npy", full_seq)
         np.save(grasp_dir / f"{seq_id}.npy", grasp_seq_interp)
@@ -546,7 +544,7 @@ if __name__ == "__main__":
     parser.add_argument("--obj_mesh_root", type=str, default="assets/contact_meshes", help="Object mesh directory")
     parser.add_argument("--out_root", type=str, default="dataset/GRAB_HANDS", help="Output root for representations")
     parser.add_argument("--file_names", type=str, default="dataset/file_names.txt", help="Mapping file id<->name")
-    parser.add_argument("--contact_threshold", type=float, default=0.005, help="Distance (m) below which a joint is considered in contact")
+    parser.add_argument("--contact_threshold", type=float, default=0.02, help="Distance (m) below which a joint is considered in contact")
     parser.add_argument("--transition_threshold", type=float, default=0.01, help="Threshold for detecting start of interaction (object displacement)")
     parser.add_argument("--grasp_len", type=int, default=50, help="Target length for grasp interpolation")
     parser.add_argument("--max_sequences", type=int, default=0, help="Limit number of sequences for debugging (0 = all)")
