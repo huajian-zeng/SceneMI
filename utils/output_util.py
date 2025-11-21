@@ -7,6 +7,8 @@ import torch
 from pytorch3d.transforms.rotation_conversions import rotation_6d_to_matrix, matrix_to_axis_angle, matrix_to_rotation_6d
 from scipy.spatial.transform import Rotation as R
 
+from data_loaders.humanml import data
+
 
 def batched_index_select(input, index, dim=1):
     '''
@@ -166,6 +168,9 @@ def stich_pregrasp(data, pos_left, pos_right, global_orient_l, global_orient_r, 
         positions_left = data[..., : num_joints * 3].swapaxes(1,2)
         positions_right = data[..., num_joints * 3: num_joints * 3 * 2].swapaxes(1,2)
 
+        global_orient_l = rotation_6d_to_matrix(data[:,0,:,num_joints * 3 * 2 + 24: num_joints * 3 * 2 + 30])
+        global_orient_r = rotation_6d_to_matrix(data[:,0,:,num_joints * 3 * 2 + 54: num_joints * 3 * 2 + 60])
+        
         wrist_pose_l = rotation_6d_to_matrix(data[:,0,:,num_joints * 3 * 2 + 24: num_joints * 3 * 2 + 30])
         wrist_pose_r = rotation_6d_to_matrix(data[:,0,:,num_joints * 3 * 2 + 54: num_joints * 3 * 2 + 60])
 
