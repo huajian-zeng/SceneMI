@@ -27,6 +27,12 @@ def plot_traj(ax, data, title, annotate_stride=10):
         ax.axis("off")
         return
 
+    # coordinate axes at origin
+    axis_len = 0.2
+    ax.plot([0, axis_len], [0, 0], [0, 0], color="r", linewidth=2, label="X")
+    ax.plot([0, 0], [0, axis_len], [0, 0], color="g", linewidth=2, label="Y")
+    ax.plot([0, 0], [0, 0], [0, axis_len], color="b", linewidth=2, label="Z")
+
     t = np.linspace(0.0, 1.0, data.shape[0])
     cmap = plt.cm.plasma
 
