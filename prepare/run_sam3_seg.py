@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""
+Run SAM3 on an EgoDex transition frame to get an object mask and save a visualization.
+
+Example:
+  python prepare/run_sam3_seg.py \
+    --meta_json dataset/EGODEX_HANDS/separating_idcs/basic_pick_place_0.json \
+    --out_dir dataset/EGODEX_HANDS/transition_frames
+"""
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import numpy as np
+import torch
+
+# optional imports (OpenCV for frame IO, PIL for SAM3 input)
+try:
+    import cv2  # type: ignore
+except ImportError as exc:  # pragma: no cover - soft dependency
+    cv2 = None  # type: ignore
+    _cv2_err = exc
+else:
+    _cv2_err = None
+
+try:
+    from PIL import Image
+except ImportError as exc:  # pragma: no cover - soft dependency
+    Image = None  # type: ignore
+    _pil_err = exc
+else:
+    _pil_err = None
+
+
+ROOT = Path(__file__).resolve().parents[1]  # repository root
+SAM3_DIR = ROOT / "prepare" / "sam3"
+if str(SAM3_DIR) not in sys.path:
+    sys.path.append(str(SAM3_DIR))
+
+try:
+    from sam3.model_builder import build_sam3_image_model
+    from sam3.model.sam3_image_processor import Sam3Processor
+except Exception as exc:  # pragma: no cover - import guard
+    build_sam3_image_model = None  # type: ignore
+    Sam3Processor = None  # type: ignore
+    _sam3_err = exc
+else:
+    _sam3_err = None
+
+
+torch.set_grad_enabled(False)
+
+
+def _load_meta(meta_path: Path) -> dict:
+    with meta_path.open("r") as f:
+        return json.load(f)
+
+
+def _get_prompt(meta: dict, override: Optional[str]) -> str:
+    if override:
+        return override
+    objs: List[str] = meta.get("llm_objects", []) or []
+    objs = [o for o in objs if isinstance(o, str) and o.strip()]
+    if objs:
+        return ", ".join(objs)
+    for k in ("object_attr", "description", "llm_description", "llm_description2"):
+        val = meta.get(k, "")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return "object"
+
+
+def _load_frame(mp4_path: Path, frame_idx: int) -> np.ndarray:
+    if cv2 is None:  # pragma: no cover
+        raise ImportError(f"OpenCV not installed: {_cv2_err}")
+    cap = cv2.VideoCapture(str(mp4_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video {mp4_path}")
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    target_idx = min(max(frame_idx, 0), max(total - 1, 0))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+    ok, frame = cap.read()
+    cap.release()
+    if not ok or frame is None:
+        raise RuntimeError(f"Failed to read frame {target_idx} from {mp4_path}")
+    return frame
+
+
+def _run_sam3(image_bgr: np.ndarray, prompt: str) -> Tuple[np.ndarray, float]:
+    if Image is None:  # pragma: no cover
+        raise ImportError(f"Pillow not installed: {_pil_err}")
+    if build_sam3_image_model is None or Sam3Processor is None:  # pragma: no cover
+        raise ImportError(f"SAM3 not available: {_sam3_err}")
+
+    image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+    pil_img = Image.fromarray(image_rgb)
+
+    model = build_sam3_image_model()
+    processor = Sam3Processor(model)
+    state = processor.set_image(pil_img)
+    output = processor.set_text_prompt(state=state, prompt=prompt)
+
+    masks = output.get("masks", None)
+    scores = output.get("scores", None)
+    if masks is None or scores is None:
+        raise RuntimeError("SAM3 output missing masks or scores")
+
+    # Convert to numpy
+    if torch.is_tensor(masks):
+        masks_np = masks.detach().cpu().numpy()
+    else:
+        masks_np = np.asarray(masks)
+
+    if torch.is_tensor(scores):
+        scores_np = scores.detach().cpu().numpy()
+    else:
+        scores_np = np.asarray(scores)
+
+    if masks_np.ndim == 2:
+        best_mask = masks_np
+        best_score = float(scores_np.item())
+    else:
+        best_idx = int(np.argmax(scores_np))
+        best_mask = masks_np[best_idx]
+        best_score = float(scores_np[best_idx])
+
+    # Handle possible shape (1, H, W) or (H, W)
+    while best_mask.ndim > 2 and best_mask.shape[0] == 1:
+        best_mask = best_mask[0]
+    if best_mask.ndim == 3 and best_mask.shape[-1] == 1:
+        best_mask = best_mask[..., 0]
+
+    # If mask resolution differs from image, resize to match
+    h, w = image_bgr.shape[:2]
+    if best_mask.shape != (h, w):
+        if cv2 is None:  # pragma: no cover
+            raise ImportError(f"OpenCV not installed: {_cv2_err}")
+        best_mask = cv2.resize(best_mask.astype(np.float32), (w, h), interpolation=cv2.INTER_NEAREST)
+
+    return best_mask.astype(np.uint8), best_score
+
+
+def _visualize_mask(frame_bgr: np.ndarray, mask: np.ndarray, alpha: float = 0.5) -> np.ndarray:
+    mask_bool = mask.astype(bool)
+    overlay = frame_bgr.copy()
+    color = np.array([0, 128, 255], dtype=np.uint8)  # orange-ish for visibility
+    overlay[mask_bool] = (alpha * color + (1 - alpha) * overlay[mask_bool]).astype(np.uint8)
+    # Add a simple outline
+    if cv2 is not None:
+        contours, _ = cv2.findContours(mask_bool.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(overlay, contours, -1, (0, 255, 255), thickness=2)
+    return overlay
+
+
+def main(args: argparse.Namespace) -> None:
+    meta_path = Path(args.meta_json)
+    meta = _load_meta(meta_path)
+    seq_id = meta_path.stem
+    prompt = _get_prompt(meta, args.prompt)
+
+    h5_path = Path(meta.get("hdf5_path", ""))
+    if not h5_path.exists():
+        raise FileNotFoundError(f"HDF5 path missing or invalid in meta: {h5_path}")
+    mp4_path = h5_path.with_suffix(".mp4")
+    if not mp4_path.exists():
+        raise FileNotFoundError(f"Paired MP4 not found: {mp4_path}")
+
+    frame_idx = meta.get("transition_frame_idx")
+    if frame_idx is None:
+        step = int(meta.get("downsample_step", 1))
+        frame_idx = int(meta.get("transition_idx", 0) * step)
+
+    frame = _load_frame(mp4_path, frame_idx)
+    mask, score = _run_sam3(frame, prompt)
+
+    vis = _visualize_mask(frame, mask)
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vis_path = out_dir / f"{seq_id}_seg.png"
+    mask_path = out_dir / f"{seq_id}_mask.png"
+
+    if cv2 is None:  # pragma: no cover
+        raise ImportError(f"OpenCV not installed: {_cv2_err}")
+    cv2.imwrite(str(vis_path), vis)
+    cv2.imwrite(str(mask_path), (mask * 255).astype(np.uint8))
+
+    print(f"Saved SAM3 mask vis to {vis_path} (score={score:.3f}, prompt='{prompt}')")
+    print(f"Saved binary mask to {mask_path}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run SAM3 on EgoDex transition frame.")
+    parser.add_argument(
+        "--meta_json",
+        type=str,
+        required=True,
+        help="Path to separating_idcs JSON (e.g., dataset/EGODEX_HANDS/separating_idcs/basic_pick_place_0.json)",
+    )
+    parser.add_argument(
+        "--out_dir",
+        type=str,
+        default="dataset/EGODEX_HANDS/transition_frames",
+        help="Output directory for mask visualization",
+    )
+    parser.add_argument(
+        "--prompt",
+        type=str,
+        default="",
+        help="Override text prompt; if empty, uses llm_objects/object/description from meta",
+    )
+    main(parser.parse_args())
