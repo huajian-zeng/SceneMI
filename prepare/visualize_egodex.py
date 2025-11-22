@@ -39,6 +39,47 @@ from utils.skeleton_tfs import (
 QUERY_TFS = RIGHT_FINGERS + ["rightHand", "rightForearm"] + LEFT_FINGERS + ["leftHand", "leftForearm"]
 
 
+def get_action_metadata(seq_path: Path) -> tuple[str | None, list[str]]:
+    """Fetch a human-readable action description and objects from the original HDF5 attrs."""
+    meta_path = seq_path.parent.parent / "separating_idcs" / f"{seq_path.stem}.json"
+    if not meta_path.exists():
+        return None, []
+
+    try:
+        with meta_path.open("r") as f:
+            meta = json.load(f)
+        hdf5_path = Path(meta.get("hdf5_path", ""))
+    except Exception:
+        return None, []
+
+    if not hdf5_path.exists():
+        return None, []
+
+    desc_val: str | None = None
+    obj_list: list[str] = []
+
+    try:
+        with h5py.File(hdf5_path, "r") as root:
+            for key in ("description", "llm_description", "llm_description2"):
+                if key in root.attrs:
+                    desc = root.attrs[key]
+                    if desc is not None:
+                        desc_str = str(desc)
+                        if desc_str.lower() != "none" and desc_str.strip():
+                            desc_val = desc_str
+                            break
+
+            if "llm_objects" in root.attrs:
+                objs = root.attrs["llm_objects"]
+                # llm_objects may be numpy array of dtype object
+                if objs is not None:
+                    obj_list = [str(o) for o in objs if str(o).lower() != "none" and str(o).strip()]
+    except Exception:
+        return desc_val, obj_list
+
+    return desc_val, obj_list
+
+
 def plot_traj(ax, data, title, annotate_stride=10, show_object=True, head_data=None):
     """3D scatter of left/right wrists (+object if available) over time."""
     if data.size == 0:
@@ -95,7 +136,15 @@ def plot_traj(ax, data, title, annotate_stride=10, show_object=True, head_data=N
     ax.legend(loc="upper right", fontsize=8)
 
 
-def make_fig(data: np.ndarray, grasp_len: int, annotate_stride: int, show_object: bool, head_data: np.ndarray = None):
+def make_fig(
+    data: np.ndarray,
+    grasp_len: int,
+    annotate_stride: int,
+    show_object: bool,
+    head_data: np.ndarray = None,
+    action_desc: str | None = None,
+    action_objects: list[str] | None = None,
+):
     grasp_len = min(grasp_len, len(data))
     grasp = data[:grasp_len]
     interaction = data[grasp_len:]
@@ -114,7 +163,15 @@ def make_fig(data: np.ndarray, grasp_len: int, annotate_stride: int, show_object
     plot_traj(ax_grasp, grasp, f"Grasp (0-{grasp_len})", annotate_stride, show_object, head_grasp)
     plot_traj(ax_inter, interaction, "Interaction", annotate_stride, show_object, head_inter)
 
-    fig.suptitle("EgoDex preprocessed trajectory", fontsize=14)
+    title = "EgoDex preprocessed trajectory"
+    obj_str = ""
+    if action_objects:
+        obj_str = f" [objects: {', '.join(action_objects)}]"
+    if action_desc:
+        title = f"{title}: {action_desc}{obj_str}"
+    elif obj_str:
+        title = f"{title}{obj_str}"
+    fig.suptitle(title, fontsize=14)
     fig.tight_layout()
     return fig
 
@@ -264,7 +321,17 @@ def main(args: argparse.Namespace):
         if head_data is not None and args.max_frames and args.max_frames > 0:
             head_data = head_data[: args.max_frames]
 
-    fig = make_fig(seq, args.grasp_len, args.annotate_stride, not args.hide_object, head_data)
+    action_desc, action_objects = get_action_metadata(seq_path)
+
+    fig = make_fig(
+        seq,
+        args.grasp_len,
+        args.annotate_stride,
+        not args.hide_object,
+        head_data,
+        action_desc,
+        action_objects,
+    )
 
     trans_img = None
     trans_info = ""
@@ -301,7 +368,15 @@ def main(args: argparse.Namespace):
     if trans_img is not None:
         trans_fig = plt.figure(figsize=(8, 6))
         plt.imshow(trans_img.astype(np.uint8))
-        plt.title(f"Transition frame{trans_info}")
+        trans_title = f"Transition frame{trans_info}"
+        obj_str = ""
+        if action_objects:
+            obj_str = f" [objects: {', '.join(action_objects)}]"
+        if action_desc:
+            trans_title = f"{trans_title}\n{action_desc}{obj_str}"
+        elif obj_str:
+            trans_title = f"{trans_title}\n{obj_str}"
+        plt.title(trans_title)
         plt.axis("off")
 
     if args.save:

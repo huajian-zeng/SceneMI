@@ -26,7 +26,7 @@ import argparse
 import json
 import os
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Tuple
 
 import h5py
 import numpy as np
@@ -35,6 +35,85 @@ from pytorch3d.transforms import matrix_to_rotation_6d, rotation_6d_to_matrix
 from scipy.spatial.transform import Rotation as R
 
 torch.set_grad_enabled(False)
+
+
+def _attr_to_str(val) -> str:
+    """Safely convert an HDF5 attribute to a clean string."""
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        val = val.decode("utf-8", errors="ignore")
+    try:
+        if isinstance(val, np.ndarray) and val.size == 1:
+            return _attr_to_str(val.item())
+    except Exception:
+        pass
+    try:
+        s = str(val)
+    except Exception:
+        return ""
+    s = s.strip()
+    return "" if s.lower() == "none" else s
+
+
+def extract_action_metadata(root: h5py.File) -> Dict[str, object]:
+    """Read descriptions and object hints from EgoDex attrs."""
+    desc = _attr_to_str(root.attrs.get("description", ""))
+    llm_desc = _attr_to_str(root.attrs.get("llm_description", ""))
+    llm_desc2 = _attr_to_str(root.attrs.get("llm_description2", ""))
+    which_llm = _attr_to_str(root.attrs.get("which_llm_description", ""))
+    object_attr = _attr_to_str(root.attrs.get("object", ""))
+
+    obj_list: List[str] = []
+    if "llm_objects" in root.attrs:
+        try:
+            obj_attr = root.attrs["llm_objects"]
+            obj_list = [_attr_to_str(o) for o in obj_attr if _attr_to_str(o)]
+        except Exception:
+            obj_list = []
+    if not obj_list and object_attr:
+        obj_list = [object_attr]
+
+    return {
+        "description": desc,
+        "llm_description": llm_desc,
+        "llm_description2": llm_desc2,
+        "which_llm_description": which_llm,
+        "llm_objects": obj_list,
+        "object_attr": object_attr,
+    }
+
+
+def save_transition_frame(mp4_path: Path, frame_idx: int, out_path: Path) -> Tuple[bool, int]:
+    """Save a single RGB frame from the MP4; returns success flag and actual frame index used."""
+    try:
+        import cv2  # lazy import to avoid hard dependency if unused
+    except ImportError:
+        print("[WARN] OpenCV not installed; skipping transition frame save.")
+        return False, frame_idx
+
+    cap = cv2.VideoCapture(str(mp4_path))
+    if not cap.isOpened():
+        print(f"[WARN] Could not open video {mp4_path}")
+        return False, frame_idx
+
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if total_frames <= 0:
+        print(f"[WARN] Video {mp4_path} has no frames")
+        cap.release()
+        return False, frame_idx
+
+    target_idx = min(max(frame_idx, 0), total_frames - 1)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+    ok, frame = cap.read()
+    cap.release()
+    if not ok or frame is None:
+        print(f"[WARN] Failed to read frame {target_idx} from {mp4_path}")
+        return False, target_idx
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_path), frame)  # frame is BGR; imwrite expects BGR
+    return True, target_idx
 
 
 def gaussian_kernel1d(sigma: float, truncate: float = 3.0) -> np.ndarray:
@@ -181,11 +260,12 @@ def interpolate_grasp(data: np.ndarray, seq_len: int = 50) -> np.ndarray:
 def process_episode(
     hdf5_path: Path,
     args: argparse.Namespace,
-) -> Tuple[str, np.ndarray, np.ndarray, np.ndarray, int, int]:
-    """Process a single EgoDex episode."""
+) -> Tuple[str, np.ndarray, np.ndarray, np.ndarray, int, int, Dict[str, object]]:
+    """Process a single EgoDex episode and return data + metadata."""
     with h5py.File(hdf5_path, "r") as root:
         left_tf = root["/transforms/leftHand"][:]
         right_tf = root["/transforms/rightHand"][:]
+        meta_info = extract_action_metadata(root)
 
     n_frames = left_tf.shape[0]
     step = max(1, int(round(args.source_fps / args.target_fps)))
@@ -229,7 +309,13 @@ def process_episode(
     full_seq = np.concatenate([grasp_interp, inter_seq], axis=0)
 
     seq_id = f"{hdf5_path.parent.name}_{hdf5_path.stem}"
-    return seq_id, full_seq, grasp_interp, inter_seq, transition_idx, end_idx
+    meta_info.update(
+        {
+            "downsample_step": int(step),
+            "transition_frame_idx": int(transition_idx * step),
+        }
+    )
+    return seq_id, full_seq, grasp_interp, inter_seq, transition_idx, end_idx, meta_info
 
 
 def list_hdf5(data_root: Path) -> List[Path]:
@@ -247,9 +333,11 @@ def main(args: argparse.Namespace):
     grasp_dir = out_root / "diffh2o_representation_grasp"
     inter_dir = out_root / "diffh2o_representation_interaction"
     sep_dir = out_root / "separating_idcs"
+    trans_dir = out_root / "transition_frames"
     for d in [full_dir, grasp_dir, inter_dir]:
         d.mkdir(parents=True, exist_ok=True)
     sep_dir.mkdir(parents=True, exist_ok=True)
+    trans_dir.mkdir(parents=True, exist_ok=True)
 
     if args.single_hdf5:
         seq_paths = [Path(args.single_hdf5)]
@@ -264,7 +352,7 @@ def main(args: argparse.Namespace):
 
     for h5_path in seq_paths:
         try:
-            seq_id, full_seq, grasp_seq_interp, inter_seq, transition_idx, end_idx = process_episode(
+            seq_id, full_seq, grasp_seq_interp, inter_seq, transition_idx, end_idx, meta_info = process_episode(
                 h5_path, args
             )
         except Exception as exc:
@@ -278,7 +366,20 @@ def main(args: argparse.Namespace):
             "transition_idx": int(transition_idx),
             "end_idx": int(end_idx),
             "hdf5_path": str(h5_path),
+            **meta_info,
         }
+
+        # Save transition RGB frame for reference
+        mp4_path = h5_path.with_suffix(".mp4")
+        if mp4_path.exists():
+            frame_out = trans_dir / f"{seq_id}.png"
+            success, actual_idx = save_transition_frame(mp4_path, meta["transition_frame_idx"], frame_out)
+            if success:
+                meta["transition_frame_idx"] = int(actual_idx)
+                meta["transition_frame_path"] = str(frame_out)
+        else:
+            print(f"[WARN] Missing paired MP4 for {h5_path}")
+
         with (sep_dir / f"{seq_id}.json").open("w") as f:
             json.dump(meta, f, indent=2)
 
@@ -291,10 +392,12 @@ def main(args: argparse.Namespace):
     stats = {
         "num_sequences": len(separating),
         "grasp_len": args.grasp_len,
+        "source_fps": args.source_fps,
         "target_fps": args.target_fps,
         "gaussian_sigma": args.gaussian_sigma,
         "window_sec": args.window_sec,
         "move_thresh": args.move_thresh,
+        "angle_thresh_deg": args.angle_thresh_deg,
     }
     with (out_root / "preprocess_log.json").open("w") as f:
         json.dump(stats, f, indent=2)
