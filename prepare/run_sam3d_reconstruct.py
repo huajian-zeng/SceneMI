@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Run SAM-3D Objects on an EgoDex transition frame + mask to generate a mesh.
+Run SAM-3D Objects on an EgoDex transition frame + mask to generate a PLY mesh.
 
 Example:
   python prepare/run_sam3d_reconstruct.py \
@@ -8,6 +8,8 @@ Example:
     --mask dataset/EGODEX_HANDS/transition_frames/basic_pick_place_0_mask.png \
     --config prepare/sam-3d-objects/checkpoints/hf/pipeline.yaml \
     --out_dir dataset/EGODEX_HANDS/meshes
+
+Note: Despite the key name 'glb', the output is actually a trimesh object with vertex colors.
 """
 
 import argparse
@@ -19,6 +21,11 @@ from typing import Optional, Tuple
 
 import numpy as np
 import torch
+
+try:
+    from pytorch3d.transforms import quaternion_to_matrix  # type: ignore
+except ImportError:
+    quaternion_to_matrix = None  # type: ignore
 
 try:
     import cv2  # type: ignore
@@ -127,32 +134,33 @@ def main(args: argparse.Namespace) -> None:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    glb_path = out_dir / f"{seq_id}.glb"
-    ply_path = out_dir / f"{seq_id}_gs.ply"
+    ply_path = out_dir / f"{seq_id}.ply"
+    gs_ply_path = out_dir / f"{seq_id}_gs.ply"
 
-    glb_obj = outputs.get("glb", None)
-    if glb_obj is not None and hasattr(glb_obj, "export"):
-        glb_obj.export(str(glb_path))
-        print(f"Saved GLB mesh to {glb_path}")
+    # Print all available keys for debugging
+    print(f"Available output keys: {list(outputs.keys())}")
+
+    # The glb output is actually a trimesh object, not a GLB object
+    mesh_obj = outputs.get("glb", None)
+    if mesh_obj is not None:
+        # Export trimesh object as PLY with vertex colors
+        mesh_obj.export(str(ply_path), file_type='ply')
+        print(f"Saved mesh to {ply_path} (vertices: {len(mesh_obj.vertices)}, faces: {len(mesh_obj.faces)})")
     elif "mesh" in outputs:
         # Raw mesh fallback (vertices/faces tensors)
         mesh = outputs["mesh"]
-        try:
-            import trimesh  # type: ignore
-        except ImportError:
-            print("[WARN] trimesh not installed; skipping mesh export")
-        else:
-            verts = mesh[0].vertices.detach().cpu().numpy()
-            faces = mesh[0].faces.detach().cpu().numpy()
-            tri = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-            tri.export(str(glb_path))
-            print(f"Saved mesh (no texture) to {glb_path}")
+        import trimesh  # type: ignore
+        verts = mesh[0].vertices.detach().cpu().numpy()
+        faces = mesh[0].faces.detach().cpu().numpy()
+        tri = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+        tri.export(str(ply_path), file_type='ply')
+        print(f"Saved mesh to {ply_path}")
     else:
         print("[WARN] No mesh/glb in outputs; skipping mesh export")
 
     if args.save_gaussian and "gs" in outputs:
-        outputs["gs"].save_ply(str(ply_path))
-        print(f"Saved Gaussian splat to {ply_path}")
+        outputs["gs"].save_ply(str(gs_ply_path))
+        print(f"Saved Gaussian splat to {gs_ply_path}")
 
 
 if __name__ == "__main__":

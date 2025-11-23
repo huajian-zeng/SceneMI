@@ -80,7 +80,7 @@ def get_action_metadata(seq_path: Path) -> tuple[str | None, list[str]]:
     return desc_val, obj_list
 
 
-def plot_traj(ax, data, title, annotate_stride=10, show_object=True, head_data=None):
+def plot_traj(ax, data, title, annotate_stride=10, show_object=True, head_data=None, force_object=False):
     """3D scatter of left/right wrists (+object if available) over time."""
     if data.size == 0:
         ax.set_title(f"{title} (empty)")
@@ -111,7 +111,7 @@ def plot_traj(ax, data, title, annotate_stride=10, show_object=True, head_data=N
             ax.scatter(head_data[0, 0], head_data[0, 1], head_data[0, 2], c="yellow", s=50, edgecolors="k", marker="o", label="head start")
             ax.scatter(head_data[-1, 0], head_data[-1, 1], head_data[-1, 2], c="purple", s=50, edgecolors="k", marker="o", label="head end")
 
-    if show_object and obj is not None and not np.allclose(obj, 0.0):
+    if show_object and obj is not None and (force_object or not np.allclose(obj, 0.0)):
         ax.scatter(obj[:, 0], obj[:, 1], obj[:, 2], c=t, cmap=cmap, s=10, alpha=0.9, marker="s", label="object")
         ax.scatter(obj[0, 0], obj[0, 1], obj[0, 2], c="lime", s=55, edgecolors="k", marker="s", label="obj start")
         ax.scatter(obj[-1, 0], obj[-1, 1], obj[-1, 2], c="red", s=55, edgecolors="k", marker="s", label="obj end")
@@ -144,6 +144,7 @@ def make_fig(
     head_data: np.ndarray = None,
     action_desc: str | None = None,
     action_objects: list[str] | None = None,
+    force_object: bool = False,
 ):
     grasp_len = min(grasp_len, len(data))
     grasp = data[:grasp_len]
@@ -159,9 +160,9 @@ def make_fig(
     ax_grasp = fig.add_subplot(gs[0, 1], projection="3d")
     ax_inter = fig.add_subplot(gs[0, 2], projection="3d")
 
-    plot_traj(ax_full, data, "Full", annotate_stride, show_object, head_data)
-    plot_traj(ax_grasp, grasp, f"Grasp (0-{grasp_len})", annotate_stride, show_object, head_grasp)
-    plot_traj(ax_inter, interaction, "Interaction", annotate_stride, show_object, head_inter)
+    plot_traj(ax_full, data, "Full", annotate_stride, show_object, head_data, force_object)
+    plot_traj(ax_grasp, grasp, f"Grasp (0-{grasp_len})", annotate_stride, show_object, head_grasp, force_object)
+    plot_traj(ax_inter, interaction, "Interaction", annotate_stride, show_object, head_inter, force_object)
 
     title = "EgoDex preprocessed trajectory"
     obj_str = ""
@@ -331,6 +332,7 @@ def main(args: argparse.Namespace):
         head_data,
         action_desc,
         action_objects,
+        args.force_object,
     )
 
     trans_img = None
@@ -344,16 +346,24 @@ def main(args: argparse.Namespace):
             meta_file = egodex_root / "separating_idcs" / f"{seq_path.stem}.json"
             log_file = egodex_root / "preprocess_log.json"
             step = 1
-            if log_file.exists():
+            meta = {}
+            if meta_file.exists():
+                with meta_file.open("r") as f:
+                    meta = json.load(f)
+                # Prefer stored downsample_step if present (e.g., object-centric outputs)
+                if "downsample_step" in meta:
+                    try:
+                        step = max(1, int(meta["downsample_step"]))
+                    except Exception:
+                        step = 1
+            if step == 1 and log_file.exists():
                 with open(log_file, "r") as f:
                     log = json.load(f)
                 target_fps = log.get("target_fps", 20.0)
                 source_fps = log.get("source_fps", 30.0)
                 step = max(1, int(round(source_fps / target_fps)))
 
-            if meta_file.exists():
-                with meta_file.open("r") as f:
-                    meta = json.load(f)
+            if meta:
                 transition_downsampled = int(meta.get("transition_idx", max(args.grasp_len - 1, 0)))
                 frame_idx = transition_downsampled
                 original_frame_idx = transition_downsampled * step
@@ -400,6 +410,7 @@ if __name__ == "__main__":
     parser.add_argument("--grasp_len", type=int, default=50, help="Frames in grasp stage (for splitting).")
     parser.add_argument("--annotate_stride", type=int, default=10, help="Annotate every N frames in 3D plots.")
     parser.add_argument("--hide_object", action="store_true", help="Do not plot object trajectory.")
+    parser.add_argument("--force_object", action="store_true", help="Plot object even if zeros (object-centric origin).")
     parser.add_argument("--show_head", action="store_true", help="Show head/neck trajectory from original HDF5 file.")
     parser.add_argument("--data_root", type=str, default="", help="Root of raw EgoDex data for 2D overlay via SimpleDataset.")
     parser.add_argument("--transition_idx", type=int, default=-1, help="Frame index for 2D overlay; default uses grasp_len-1.")
