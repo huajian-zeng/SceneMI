@@ -43,9 +43,10 @@ for _p in (SAM3D_ROOT, SAM3D_NOTEBOOK):
         sys.path.append(str(_p))
 
 try:
-    from inference import Inference  # type: ignore
+    from inference import Inference, make_scene  # type: ignore
 except Exception as exc:  # pragma: no cover - import guard
     Inference = None  # type: ignore
+    make_scene = None  # type: ignore
     _sam3d_err = exc
 else:
     _sam3d_err = None
@@ -132,6 +133,13 @@ def main(args: argparse.Namespace) -> None:
     mask = load_mask(mask_path, target_hw=frame_rgb.shape[:2])
 
     outputs = run_sam3d(frame_rgb, mask, Path(args.config), seed=args.seed)
+    scene_gs = None
+    if "gaussian" in outputs:
+        if make_scene is None:  # pragma: no cover
+            raise ImportError(f"SAM-3D not available: {_sam3d_err}")
+        # Apply pose/scale transforms to the gaussian the same way as the notebooks.
+        scene_gs = make_scene(outputs)
+        outputs["scene_gs"] = scene_gs
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -142,25 +150,14 @@ def main(args: argparse.Namespace) -> None:
     if glb_obj is not None and hasattr(glb_obj, "export"):
         glb_obj.export(str(glb_path))
         print(f"Saved GLB mesh to {glb_path}")
-    elif "mesh" in outputs:
-        # Raw mesh fallback (vertices/faces tensors)
-        mesh = outputs["mesh"]
-        try:
-            import trimesh  # type: ignore
-        except ImportError:
-            print("[WARN] trimesh not installed; skipping mesh export")
-        else:
-            verts = mesh[0].vertices.detach().cpu().numpy()
-            faces = mesh[0].faces.detach().cpu().numpy()
-            tri = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-            tri.export(str(glb_path))
-            print(f"Saved mesh (no texture) to {glb_path}")
-    else:
-        print("[WARN] No mesh/glb in outputs; skipping mesh export")
 
-    if args.save_gaussian and "gs" in outputs:
-        outputs["gs"].save_ply(str(ply_path))
-        print(f"Saved Gaussian splat to {ply_path}")
+    if args.save_gaussian:
+        gs_to_save = scene_gs or outputs.get("gs")
+        if gs_to_save is None:
+            print("[WARN] Gaussian splat missing; skipping export")
+        else:
+            gs_to_save.save_ply(str(ply_path))
+            print(f"Saved Gaussian splat to {ply_path}")
 
 
 if __name__ == "__main__":
