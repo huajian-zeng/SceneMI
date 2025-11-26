@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """
-Run SAM3 on an EgoDex transition frame to get an object mask and save a visualization.
+Run SAM3 on an EgoDex frame (default: first frame) to get an object mask and save a visualization.
 
 Example:
+  # First frame (default)
   python prepare/run_sam3_seg.py \
     --meta_json dataset/EGODEX_HANDS/separating_idcs/basic_pick_place_0.json \
     --out_dir dataset/EGODEX_HANDS/transition_frames
+
+  # Transition frame (legacy behavior)
+  python prepare/run_sam3_seg.py \
+    --meta_json dataset/EGODEX_HANDS/separating_idcs/basic_pick_place_0.json \
+    --out_dir dataset/EGODEX_HANDS/transition_frames \
+    --use_transition_frame
 """
 
 import argparse
@@ -169,10 +176,15 @@ def main(args: argparse.Namespace) -> None:
     if not mp4_path.exists():
         raise FileNotFoundError(f"Paired MP4 not found: {mp4_path}")
 
-    frame_idx = meta.get("transition_frame_idx")
-    if frame_idx is None:
-        step = int(meta.get("downsample_step", 1))
-        frame_idx = int(meta.get("transition_idx", 0) * step)
+    if args.use_transition_frame:
+        frame_idx = meta.get("transition_frame_idx")
+        if frame_idx is None:
+            step = int(meta.get("downsample_step", 1))
+            frame_idx = int(meta.get("transition_idx", 0) * step)
+    elif args.frame_idx is not None:
+        frame_idx = args.frame_idx
+    else:
+        frame_idx = 0
 
     frame = _load_frame(mp4_path, frame_idx)
     mask, score = _run_sam3(frame, prompt)
@@ -189,12 +201,12 @@ def main(args: argparse.Namespace) -> None:
     cv2.imwrite(str(vis_path), vis)
     cv2.imwrite(str(mask_path), (mask * 255).astype(np.uint8))
 
-    print(f"Saved SAM3 mask vis to {vis_path} (score={score:.3f}, prompt='{prompt}')")
+    print(f"Saved SAM3 mask vis to {vis_path} (frame={frame_idx}, score={score:.3f}, prompt='{prompt}')")
     print(f"Saved binary mask to {mask_path}")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Run SAM3 on EgoDex transition frame.")
+    parser = argparse.ArgumentParser(description="Run SAM3 on an EgoDex frame (default: first frame).")
     parser.add_argument(
         "--meta_json",
         type=str,
@@ -212,5 +224,16 @@ if __name__ == "__main__":
         type=str,
         default="",
         help="Override text prompt; if empty, uses llm_objects/object/description from meta",
+    )
+    parser.add_argument(
+        "--frame_idx",
+        type=int,
+        default=None,
+        help="Explicit frame index into the source MP4; defaults to 0 (first frame).",
+    )
+    parser.add_argument(
+        "--use_transition_frame",
+        action="store_true",
+        help="Use transition frame from meta instead of the first frame.",
     )
     main(parser.parse_args())
