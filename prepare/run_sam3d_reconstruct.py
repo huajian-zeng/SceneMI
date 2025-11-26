@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-Run SAM-3D Objects on an EgoDex transition frame + mask to generate a mesh.
+Run SAM-3D Objects on an EgoDex frame + mask to generate a mesh.
+
+Default behavior matches run_sam3_seg.py (first frame). Pass --use_transition_frame to
+use the transition frame stored in the meta JSON (legacy behavior).
 
 Example:
   python prepare/run_sam3d_reconstruct.py \
@@ -110,10 +113,15 @@ def main(args: argparse.Namespace) -> None:
     if not mp4_path.exists():
         raise FileNotFoundError(f"Paired MP4 not found: {mp4_path}")
 
-    frame_idx = meta.get("transition_frame_idx")
-    if frame_idx is None:
-        step = int(meta.get("downsample_step", 1))
-        frame_idx = int(meta.get("transition_idx", 0) * step)
+    if args.use_transition_frame:
+        frame_idx = meta.get("transition_frame_idx")
+        if frame_idx is None:
+            step = int(meta.get("downsample_step", 1))
+            frame_idx = int(meta.get("transition_idx", 0) * step)
+    elif args.frame_idx is not None:
+        frame_idx = args.frame_idx
+    else:
+        frame_idx = 0
 
     frame_bgr = load_frame(mp4_path, frame_idx)
     frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB) if cv2 is not None else frame_bgr[..., ::-1]
@@ -186,5 +194,16 @@ if __name__ == "__main__":
         "--save_gaussian",
         action="store_true",
         help="Also save Gaussian splat as <seq_id>_gs.ply if available.",
+    )
+    parser.add_argument(
+        "--frame_idx",
+        type=int,
+        default=None,
+        help="Explicit frame index into the source MP4; defaults to 0 (first frame).",
+    )
+    parser.add_argument(
+        "--use_transition_frame",
+        action="store_true",
+        help="Use transition frame from meta instead of the first frame (legacy behavior).",
     )
     main(parser.parse_args())
