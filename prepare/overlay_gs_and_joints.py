@@ -12,10 +12,12 @@ Alignment pipeline:
 - World coords:  Gaussian (x*=-1, y*=-1, then inv(cam_ext)) + Joints (already in world)
 
 Output files:
+- {seq_id}_gs_world.ply:         Gaussian only in world coords
 - {seq_id}_gs_joints_cam.ply:   Gaussian + joints aligned in camera coords
-- {seq_id}_gs_joints_world.ply: Gaussian + joints aligned in world coords
+- {seq_id}_object_gs_joints_world.ply: Gaussian + joints (+ optional DepthAnything object cloud) in world coords
 - {seq_id}_joints_cam.ply:      Joints only in camera coords
 - {seq_id}_joints_world.ply:    Joints only in world coords
+- {seq_id}_mesh_world.ply:      Mesh (e.g., *_mesh_zup_cam.ply) transformed to ARKit world coords
 
 Example:
   python prepare/overlay_gs_and_joints.py \
@@ -69,33 +71,35 @@ def load_xyz_from_ply(ply_path: Path) -> np.ndarray:
     return np.stack([np.asarray(vert["x"]), np.asarray(vert["y"]), np.asarray(vert["z"])], axis=1)
 
 
-def load_glb_scene_world(glb_path: Path) -> np.ndarray:
-    """Load DA3-exported glb scene and return vertices in ARKit world frame."""
-    try:
-        import trimesh  # type: ignore
-    except ImportError as exc:  # pragma: no cover - optional dep
-        raise ImportError(f"trimesh is required to load GLB: {exc}") from exc
-    if not glb_path.exists():
-        raise FileNotFoundError(f"GLB not found: {glb_path}")
-    scene = trimesh.load(glb_path, force="scene")
-    A = scene.metadata.get("hf_alignment", None)
-    if A is None:
-        A = np.eye(4, dtype=np.float32)
-    A_inv = np.linalg.inv(np.asarray(A, dtype=np.float32))
+def load_mesh_vertices(ply_path: Path) -> tuple[np.ndarray, PlyData]:
+    """
+    Load a mesh PLY and return both vertex positions and the PlyData object.
+    """
+    if not ply_path.exists():
+        raise FileNotFoundError(f"Mesh PLY not found: {ply_path}")
+    ply = PlyData.read(str(ply_path))
+    vert = ply["vertex"]
+    xyz = np.stack([np.asarray(vert["x"]), np.asarray(vert["y"]), np.asarray(vert["z"])], axis=1)
+    return xyz, ply
 
-    pts = []
-    for geom in scene.geometry.values():
-        if not hasattr(geom, "vertices"):
-            continue
-        v = np.asarray(geom.vertices, dtype=np.float32)
-        if v.size == 0:
-            continue
-        homo = np.concatenate([v, np.ones((v.shape[0], 1), dtype=np.float32)], axis=1)
-        v_world = (A_inv @ homo.T).T[:, :3]
-        pts.append(v_world)
-    if pts:
-        return np.concatenate(pts, axis=0)
-    return np.zeros((0, 3), dtype=np.float32)
+
+def save_mesh_with_vertices(ply: PlyData, xyz: np.ndarray, out_path: Path) -> None:
+    """
+    Overwrite vertex coordinates in a PlyData object and write it out.
+    """
+    if xyz.ndim != 2 or xyz.shape[1] != 3:
+        raise ValueError(f"Expected xyz shape (N, 3); got {xyz.shape}")
+    vertex_data = ply["vertex"].data
+    if len(vertex_data) != xyz.shape[0]:
+        raise ValueError(f"Vertex count mismatch: ply has {len(vertex_data)}, xyz has {xyz.shape[0]}")
+
+    coords = xyz.astype(vertex_data["x"].dtype, copy=False)
+    vertex_data["x"] = coords[:, 0]
+    vertex_data["y"] = coords[:, 1]
+    vertex_data["z"] = coords[:, 2]
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ply.write(str(out_path))
 
 
 def load_joints(h5_path: Path, frame_idx: int, tf_names: Iterable[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -181,50 +185,6 @@ def save_combined_ply(
             f.write(f"{float(x)} {float(y)} {float(z)} {int(r)} {int(g)} {int(b)}\n")
 
 
-def save_scene_gs_joints_world(
-    out_path: Path,
-    scene_xyz: Optional[np.ndarray],
-    gs_xyz: np.ndarray,
-    joints_xyz: np.ndarray,
-    joint_cols: np.ndarray,
-) -> None:
-    """
-    Save a world-frame PLY containing scene (e.g., depth point cloud), Gaussian splats, and joints.
-    Colors:
-      - scene: gray
-      - gs: yellow
-      - joints: per-joint colors from joint_cols
-    """
-    pts_list = []
-    col_list = []
-    if scene_xyz is not None and scene_xyz.size:
-        pts_list.append(scene_xyz)
-        col_list.append(np.tile(np.array([160, 160, 160], dtype=np.uint8), (scene_xyz.shape[0], 1)))
-    if gs_xyz.size:
-        pts_list.append(gs_xyz)
-        col_list.append(np.tile(np.array([255, 255, 0], dtype=np.uint8), (gs_xyz.shape[0], 1)))
-    if joints_xyz.size:
-        pts_list.append(joints_xyz)
-        col_list.append(joint_cols)
-
-    if pts_list:
-        pts = np.concatenate(pts_list, axis=0)
-        cols = np.concatenate(col_list, axis=0)
-    else:
-        pts = np.zeros((0, 3), dtype=np.float32)
-        cols = np.zeros((0, 3), dtype=np.uint8)
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="ascii") as f:
-        f.write("ply\nformat ascii 1.0\n")
-        f.write(f"element vertex {pts.shape[0]}\n")
-        f.write("property float x\nproperty float y\nproperty float z\n")
-        f.write("property uchar red\nproperty uchar green\nproperty uchar blue\n")
-        f.write("end_header\n")
-        for (x, y, z), (r, g, b) in zip(pts, cols):
-            f.write(f"{float(x)} {float(y)} {float(z)} {int(r)} {int(g)} {int(b)}\n")
-
-
 def cam_to_world(points_cam: np.ndarray, cam_ext: np.ndarray) -> np.ndarray:
     if points_cam.size == 0:
         return points_cam
@@ -293,6 +253,7 @@ def main(args: argparse.Namespace) -> None:
     meta_path = Path(args.meta_json)
     meta = load_meta(meta_path)
     seq_id = meta_path.stem
+    out_dir = Path(args.out_dir)
 
     h5_path = Path(meta.get("hdf5_path", ""))
     if not h5_path.exists():
@@ -322,14 +283,11 @@ def main(args: argparse.Namespace) -> None:
     print(f"  Total joints: {len(joints_world)}")
     print(f"  World coords mean: {joints_world.mean(axis=0)}")
 
-    gs_ply_path = Path(args.gaussian_ply) if args.gaussian_ply else Path(args.out_dir) / f"{seq_id}_gs.ply"
+    gs_ply_path = Path(args.gaussian_ply) if args.gaussian_ply else out_dir / f"{seq_id}_gs.ply"
     gs_xyz_raw = load_gaussian_xyz(gs_ply_path)
     scene_xyz = None  # DepthAnything merged world cloud
     if args.scene_ply:
         scene_xyz = load_xyz_from_ply(Path(args.scene_ply))
-    glb_scene_xyz = None  # DA3 glb scene (world after undoing alignment)
-    if args.glb_scene:
-        glb_scene_xyz = load_glb_scene_world(Path(args.glb_scene))
 
     print(f"\n[Gaussian Splat - Raw SAM-3D output]")
     print(f"  Points: {len(gs_xyz_raw)}")
@@ -357,8 +315,35 @@ def main(args: argparse.Namespace) -> None:
     print(f"  GS mean:     {gs_xyz_world.mean(axis=0)}")
     print(f"  Distance:    {np.linalg.norm(joints_world.mean(axis=0) - gs_xyz_world.mean(axis=0)):.4f}")
 
-    out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Optional: load mesh_zup_cam and apply the same transforms as Gaussians
+    mesh_xyz_world = np.zeros((0, 3), dtype=np.float32)
+    mesh_ply_path = Path(args.mesh_ply) if args.mesh_ply else out_dir / f"{seq_id}_mesh_zup_cam.ply"
+    if mesh_ply_path.exists():
+        mesh_xyz_raw, mesh_ply = load_mesh_vertices(mesh_ply_path)
+        print(f"\n[Mesh - Raw SAM-3D camera frame (Z-up)]")
+        print(f"  Vertices: {len(mesh_xyz_raw)}")
+        print(f"  Mean: {mesh_xyz_raw.mean(axis=0)}")
+
+        mesh_xyz_cam = gs_to_arkit_cam(mesh_xyz_raw)
+        print(f"\n[Mesh - ARKit camera coordinates (after x*=-1, y*=-1)]")
+        print(f"  Mean: {mesh_xyz_cam.mean(axis=0)}")
+
+        mesh_xyz_world = gs_to_world(mesh_xyz_raw, cam_ext)
+        print(f"\n[Mesh - ARKit world coordinates]")
+        print(f"  Mean: {mesh_xyz_world.mean(axis=0)}")
+
+        mesh_world_ply = out_dir / f"{seq_id}_mesh_world.ply"
+        save_mesh_with_vertices(mesh_ply, mesh_xyz_world, mesh_world_ply)
+        print(f"Saved mesh (world coords) to {mesh_world_ply}")
+    else:
+        print(f"[INFO] Mesh PLY not found; skipping mesh transform: {mesh_ply_path}")
+
+    # Save Gaussian splats only in ARKit world coordinates
+    gs_world_only_ply = out_dir / f"{seq_id}_gs_world.ply"
+    save_combined_ply(gs_world_only_ply, gs_xyz_world, np.zeros((0, 3)), np.zeros((0, 3), dtype=np.uint8))
+    print(f"Saved Gaussian splats only (world coords) to {gs_world_only_ply}")
 
     # Save camera coordinate PLY (aligned)
     cam_ply = out_dir / f"{seq_id}_gs_joints_cam.ply"
@@ -369,12 +354,6 @@ def main(args: argparse.Namespace) -> None:
     world_ply = out_dir / f"{seq_id}_object_gs_joints_world.ply"
     save_combined_ply(world_ply, gs_xyz_world, joints_world, joint_cols, scene_xyz)
     print(f"Saved object_gs_joints_world PLY to {world_ply}")
-
-    # Scene-level: GS + joints + DA3 glb scene (world after alignment inversion)
-    if glb_scene_xyz is not None:
-        scene_world_ply = out_dir / f"{seq_id}_scene_gs_joints_world.ply"
-        save_combined_ply(scene_world_ply, gs_xyz_world, joints_world, joint_cols, glb_scene_xyz)
-        print(f"Saved scene_gs_joints_world PLY (with DA3 glb scene) to {scene_world_ply}")
 
     # Save raw joints only (world coords)
     joints_world_only_ply = out_dir / f"{seq_id}_joints_world.ply"
@@ -408,10 +387,10 @@ if __name__ == "__main__":
         help="Optional path to scene PLY (world coords, e.g., DepthAnything merged point cloud).",
     )
     parser.add_argument(
-        "--glb_scene",
+        "--mesh_ply",
         type=str,
         default="",
-        help="Optional path to Depth-Anything glb/scene.glb; its alignment will be inverted to ARKit world before merging.",
+        help="Optional path to mesh PLY in camera coords (e.g., *_mesh_zup_cam.ply). Defaults to <out_dir>/<seq_id>_mesh_zup_cam.ply.",
     )
     parser.add_argument(
         "--out_dir",

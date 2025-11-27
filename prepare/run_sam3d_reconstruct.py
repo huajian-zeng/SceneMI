@@ -52,6 +52,37 @@ else:
     _sam3d_err = None
 
 
+def apply_make_scene_transform_to_verts(
+    verts: np.ndarray, rotation, translation, scale
+) -> Optional[np.ndarray]:
+    """
+    Mimic make_scene() pose application for meshes: scale -> rotate (quat) -> translate.
+    """
+    try:
+        from sam3d_objects.data.dataset.tdfy.transforms_3d import compose_transform
+        from pytorch3d.transforms import quaternion_to_matrix
+    except Exception as exc:  # pragma: no cover - optional dep guard
+        print(f"[WARN] Missing transforms for mesh export: {exc}")
+        return None
+
+    rot = torch.as_tensor(rotation, dtype=torch.float32, device="cpu").detach()
+    trans = torch.as_tensor(translation, dtype=torch.float32, device="cpu").detach()
+    scl = torch.as_tensor(scale, dtype=torch.float32, device="cpu").detach()
+
+    if rot.ndim == 1:
+        rot = rot.unsqueeze(0)
+    if trans.ndim == 1:
+        trans = trans.unsqueeze(0)
+    if scl.ndim == 1:
+        scl = scl.unsqueeze(0)
+
+    rot_mat = quaternion_to_matrix(rot)
+    tfm = compose_transform(scale=scl, rotation=rot_mat, translation=trans)
+    verts_t = torch.from_numpy(verts).float().unsqueeze(0)
+    verts_tf = tfm.transform_points(verts_t)
+    return verts_tf.squeeze(0).cpu().numpy()
+
+
 def load_meta(meta_path: Path) -> dict:
     with meta_path.open("r") as f:
         return json.load(f)
@@ -181,7 +212,9 @@ def main(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     glb_path = out_dir / f"{seq_id}.glb"
-    ply_path = out_dir / f"{seq_id}_gs.ply"
+    gs_ply_path = out_dir / f"{seq_id}_gs.ply"
+    mesh_ply_path = out_dir / f"{seq_id}_mesh_zup.ply"
+    mesh_ply_cam_path = out_dir / f"{seq_id}_mesh_zup_cam.ply"
     transform_path = Path(args.transform_json) if args.transform_json else out_dir / f"{seq_id}_transform.json"
 
     if transform_data:
@@ -194,14 +227,44 @@ def main(args: argparse.Namespace) -> None:
     if glb_obj is not None and hasattr(glb_obj, "export"):
         glb_obj.export(str(glb_path))
         print(f"Saved GLB mesh to {glb_path}")
+        try:
+            mesh_copy = glb_obj.copy() if hasattr(glb_obj, "copy") else glb_obj
+            if hasattr(mesh_copy, "vertices"):
+                verts = np.asarray(mesh_copy.vertices)
+                # rotate mesh back (from y-up to z-up) to align with Gaussians
+                rot_y_to_z = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=verts.dtype)
+                verts_zup = verts @ rot_y_to_z
+
+                mesh_copy.vertices = verts_zup
+                mesh_copy.export(str(mesh_ply_path))
+                print(f"Saved Z-up PLY mesh to {mesh_ply_path}")
+
+                rot = outputs.get("rotation")
+                trans = outputs.get("translation")
+                scale = outputs.get("scale")
+                if rot is None or trans is None or scale is None:
+                    print("[WARN] Transform missing; skipping transformed Z-up PLY export")
+                else:
+                    verts_cam = apply_make_scene_transform_to_verts(verts_zup, rot, trans, scale)
+                    if verts_cam is None:
+                        print("[WARN] Failed to apply transform to mesh; skipping camera-frame PLY export")
+                    else:
+                        mesh_world = mesh_copy.copy() if hasattr(mesh_copy, "copy") else mesh_copy
+                        mesh_world.vertices = verts_cam
+                        mesh_world.export(str(mesh_ply_cam_path))
+                        print(f"Saved camera-frame Z-up PLY mesh to {mesh_ply_cam_path}")
+            else:
+                print("[WARN] GLB mesh has no vertices; skipping Z-up PLY export")
+        except Exception as exc:  # pragma: no cover - best effort export
+            print(f"[WARN] Failed to save Z-up PLY mesh: {exc}")
 
     if args.save_gaussian:
         gs_to_save = scene_gs or outputs.get("gs")
         if gs_to_save is None:
             print("[WARN] Gaussian splat missing; skipping export")
         else:
-            gs_to_save.save_ply(str(ply_path))
-            print(f"Saved Gaussian splat to {ply_path}")
+            gs_to_save.save_ply(str(gs_ply_path))
+            print(f"Saved Gaussian splat to {gs_ply_path}")
 
 
 if __name__ == "__main__":
