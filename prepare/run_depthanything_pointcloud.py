@@ -8,6 +8,8 @@ Default behavior:
 - Read RGB frames + ARKit intrinsics/extrinsics from the paired HDF5/MP4.
 - Run Depth-Anything-3 with provided intrinsics/extrinsics for metric depth.
 - Project masked pixels to a camera-frame point cloud and save per-frame + merged results.
+- (Optional) With --save_pointmaps, also export dense pointmaps (HxWx3) using provided
+  intrinsics (ARKit by default) for SAM-3D pointmap inference.
 
 Example:
   python prepare/run_depthanything_pointcloud.py \\
@@ -164,6 +166,34 @@ def _depth_to_points(
     return pts, colors
 
 
+def _scale_intrinsics(intr: np.ndarray, src_hw: tuple[int, int], tgt_hw: tuple[int, int]) -> np.ndarray:
+    """Scale intrinsics from a source resolution to a target resolution."""
+    sy = tgt_hw[0] / src_hw[0]
+    sx = tgt_hw[1] / src_hw[1]
+    intr_scaled = intr.copy()
+    intr_scaled[0, 0] *= sx
+    intr_scaled[1, 1] *= sy
+    intr_scaled[0, 2] *= sx
+    intr_scaled[1, 2] *= sy
+    return intr_scaled
+
+
+def _depth_to_pointmap_dense(depth: np.ndarray, intr: np.ndarray, mask: np.ndarray | None = None) -> np.ndarray:
+    """Back-project a depth map to an HxWx3 pointmap in camera frame, masking invalid pixels."""
+    h, w = depth.shape
+    xs, ys = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    z = depth.astype(np.float32)
+    pointmap = np.empty((h, w, 3), dtype=np.float32)
+    pointmap[..., 2] = z
+    pointmap[..., 0] = (xs - intr[0, 2]) * z / intr[0, 0]
+    pointmap[..., 1] = (ys - intr[1, 2]) * z / intr[1, 1]
+    invalid = ~np.isfinite(z) | (z <= 0)
+    if mask is not None:
+        invalid |= mask.astype(bool) == 0
+    pointmap[invalid] = np.nan
+    return pointmap
+
+
 def _save_ply(path: Path, points: np.ndarray, colors: np.ndarray | None = None) -> None:
     """Save point cloud to ASCII PLY."""
     n = points.shape[0]
@@ -308,6 +338,10 @@ def main(args: argparse.Namespace) -> None:
 
     depths = prediction.depth  # (N, H, W)
     intrinsics_proc = prediction.intrinsics if prediction.intrinsics is not None else intrinsics_arr
+    intrinsics_proc_path = None
+    if args.save_pointmaps:
+        intrinsics_proc_path = out_dir / f"{seq_id}_intrinsics_proc.npy"
+        np.save(intrinsics_proc_path, intrinsics_proc.astype(np.float32))
 
     merged_points_cam_ref: List[np.ndarray] = []
     merged_points: List[np.ndarray] = []
@@ -315,6 +349,7 @@ def main(args: argparse.Namespace) -> None:
     merged_colors: List[np.ndarray] = []
     saved_depths: List[str] = []
     saved_pcs: List[str] = []
+    saved_pointmaps: List[str] = []
 
     for i, frame_idx in enumerate(mask_indices):
         depth = depths[i]
@@ -333,6 +368,24 @@ def main(args: argparse.Namespace) -> None:
         np.save(pc_path, pts.astype(np.float32))
         np.save(pc_world_path, pts_world.astype(np.float32))
         cv2.imwrite(str(mask_proc_path), (mask_resized > 0).astype(np.uint8) * 255)
+
+        if args.save_pointmaps:
+            if args.pointmap_intrinsics_source == "prediction":
+                intr_for_pm = intrinsics_proc[i]
+            else:
+                intr_for_pm = _scale_intrinsics(
+                    intrinsics_arr[i],
+                    src_hw=frames_bgr[frame_idx].shape[:2],
+                    tgt_hw=depth.shape,
+                )
+            pointmap = _depth_to_pointmap_dense(
+                depth,
+                intr_for_pm,
+                mask=mask_resized if args.mask_pointmaps else None,
+            )
+            pointmap_path = out_dir / f"{seq_id}_frame{frame_idx:05d}_pointmap.npy"
+            np.save(pointmap_path, pointmap.astype(np.float32))
+            saved_pointmaps.append(str(pointmap_path))
 
         merged_points.append(pts)
         merged_points_cam_ref.append(pts_cam_ref)
@@ -402,6 +455,10 @@ def main(args: argparse.Namespace) -> None:
         "merged_pc_cam0_ply": str(ply_path_cam_ref) if ply_path_cam_ref else None,
         "merged_pc_world": str(merged_world_path) if merged_world_path else None,
         "merged_pc_world_ply": str(ply_world_path) if ply_world_path else None,
+        "pointmap_paths": saved_pointmaps or None,
+        "pointmap_intrinsics_source": args.pointmap_intrinsics_source,
+        "intrinsics_proc_path": str(intrinsics_proc_path) if intrinsics_proc_path else None,
+        "mask_pointmaps": bool(args.mask_pointmaps),
     }
     with (out_dir / f"{seq_id}_depthanything_summary.json").open("w") as f:
         json.dump(summary, f, indent=2)
@@ -410,6 +467,8 @@ def main(args: argparse.Namespace) -> None:
     print(f"Frames: {mask_indices} (transition={transition_frame_idx})")
     print(f"Depth saved: {len(saved_depths)} files -> e.g., {saved_depths[0] if saved_depths else 'N/A'}")
     print(f"Point clouds saved: {len(saved_pcs)} files -> e.g., {saved_pcs[0] if saved_pcs else 'N/A'}")
+    if saved_pointmaps:
+        print(f"Pointmaps saved: {len(saved_pointmaps)} files -> e.g., {saved_pointmaps[0]}")
     if merged_path:
         print(f"Merged point cloud (npy): {merged_path}")
     if ply_path:
@@ -483,6 +542,25 @@ if __name__ == "__main__":
         action="store_true",
         help="Also run DA3 Gaussian branch (kept inside prediction; this script does not save them).",
     )
+    parser.add_argument(
+        "--save_pointmaps",
+        action="store_true",
+        help="Save dense HxWx3 pointmaps (camera frame) alongside depth/point clouds (useful for SAM-3D pointmap inference).",
+    )
+    parser.add_argument(
+        "--pointmap_intrinsics_source",
+        type=str,
+        default="prediction",
+        choices=["prediction", "input"],
+        help="Intrinsics used when backprojecting depth to pointmaps: 'prediction' uses DA3 outputs; 'input' uses ARKit intrinsics scaled to depth resolution.",
+    )
+    parser.add_argument(
+        "--no_mask_pointmaps",
+        action="store_false",
+        dest="mask_pointmaps",
+        help="Keep pointmap values outside the resized mask instead of setting them to NaN.",
+    )
+    parser.set_defaults(mask_pointmaps=True)
     parser.add_argument(
         "--device",
         type=str,

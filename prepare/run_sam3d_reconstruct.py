@@ -4,6 +4,8 @@ Run SAM-3D Objects on an EgoDex frame + mask to generate a mesh.
 
 Default behavior matches run_sam3_seg.py (first frame). Pass --use_transition_frame to
 use the transition frame stored in the meta JSON (legacy behavior).
+Optionally supply a dense pointmap (HxWx3 .npy) from run_depthanything_pointcloud.py
+with --save_pointmaps to bypass SAM-3D's internal pointmap inference.
 
 Example:
   python prepare/run_sam3d_reconstruct.py \
@@ -120,8 +122,38 @@ def load_mask(mask_path: Path, target_hw: Tuple[int, int]) -> np.ndarray:
     return mask
 
 
+def load_pointmap(pointmap_path: Path) -> torch.Tensor:
+    """
+    Load a dense pointmap saved by run_depthanything_pointcloud.py (HxWx3 or 3xHxW)
+    and rotate it to PyTorch3D camera convention.
+    """
+    if not pointmap_path.exists():
+        raise FileNotFoundError(f"Pointmap not found: {pointmap_path}")
+    pointmap_np = np.load(pointmap_path)
+    if pointmap_np.ndim != 3 or 3 not in pointmap_np.shape:
+        raise ValueError(f"Unexpected pointmap shape {pointmap_np.shape}; expected HxWx3")
+    if pointmap_np.shape[0] == 3:
+        pointmap_np = np.transpose(pointmap_np, (1, 2, 0))
+    pointmap_np = pointmap_np.astype(np.float32)
+    pointmap_t = torch.from_numpy(pointmap_np)
+    try:
+        from pytorch3d.transforms import Transform3d
+        from sam3d_objects.pipeline.inference_pipeline_pointmap import camera_to_pytorch3d_camera
+
+        cam_tf = camera_to_pytorch3d_camera(device=pointmap_t.device)
+        transform = Transform3d(device=pointmap_t.device).rotate(cam_tf.rotation)
+        pointmap_t = transform.transform_points(pointmap_t.reshape(1, -1, 3))[0].reshape(pointmap_t.shape)
+    except Exception as exc:  # pragma: no cover - best-effort rotation
+        print(f"[WARN] Failed to rotate pointmap to PyTorch3D convention: {exc}")
+    return pointmap_t
+
+
 def run_sam3d(
-    image_rgb: np.ndarray, mask: np.ndarray, config_path: Path, seed: Optional[int] = None
+    image_rgb: np.ndarray,
+    mask: np.ndarray,
+    config_path: Path,
+    seed: Optional[int] = None,
+    pointmap: Optional[torch.Tensor] = None,
 ):
     if Inference is None:  # pragma: no cover
         raise ImportError(f"SAM-3D not available: {_sam3d_err}")
@@ -129,7 +161,7 @@ def run_sam3d(
         raise FileNotFoundError(f"SAM-3D config not found: {config_path}")
 
     infer = Inference(str(config_path), compile=False)
-    out = infer(image_rgb, mask, seed=seed)
+    out = infer(image_rgb, mask, seed=seed, pointmap=pointmap)
     return out
 
 
@@ -199,7 +231,11 @@ def main(args: argparse.Namespace) -> None:
         raise FileNotFoundError(f"Mask not found: {mask_path}")
     mask = load_mask(mask_path, target_hw=frame_rgb.shape[:2])
 
-    outputs = run_sam3d(frame_rgb, mask, Path(args.config), seed=args.seed)
+    pointmap_tensor = None
+    if args.pointmap_path:
+        pointmap_tensor = load_pointmap(Path(args.pointmap_path))
+
+    outputs = run_sam3d(frame_rgb, mask, Path(args.config), seed=args.seed, pointmap=pointmap_tensor)
     transform_data = extract_transform(outputs)
     scene_gs = None
     if "gaussian" in outputs:
@@ -280,6 +316,12 @@ if __name__ == "__main__":
         type=str,
         default="",
         help="Path to binary mask PNG. If empty, defaults to <out_dir>/<seq_id>_mask.png.",
+    )
+    parser.add_argument(
+        "--pointmap_path",
+        type=str,
+        default="",
+        help="Optional HxWx3 pointmap .npy (e.g., from run_depthanything_pointcloud.py --save_pointmaps) to feed SAM-3D instead of its internal pointmap inference.",
     )
     parser.add_argument(
         "--config",
