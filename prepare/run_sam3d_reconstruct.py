@@ -102,6 +102,42 @@ def run_sam3d(
     return out
 
 
+def extract_transform(outputs: dict) -> dict:
+    """
+    Pull the translation / rotation / scale values from the SAM-3D output and
+    convert them to plain Python lists for JSON serialization.
+    """
+    transform = {}
+    for key in ("translation", "rotation", "scale"):
+        if key not in outputs:
+            continue
+        val = outputs[key]
+        if isinstance(val, torch.Tensor):
+            val = val.detach().cpu()
+        try:
+            val_list = val.tolist()
+        except Exception:
+            continue
+        # squeeze leading singleton dimension (e.g., [[x, y, z]] -> [x, y, z])
+        if isinstance(val_list, list) and len(val_list) == 1 and isinstance(val_list[0], (list, tuple)):
+            val_list = val_list[0]
+        transform[key] = val_list
+    return transform
+
+
+def save_transform_json(transform: dict, out_path: Path, extra_meta: Optional[dict] = None) -> None:
+    if not transform:
+        print("[WARN] No transform data found; skipping JSON export")
+        return
+    payload = {"transform": transform}
+    if extra_meta:
+        payload.update(extra_meta)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="ascii") as f:
+        json.dump(payload, f, indent=2)
+    print(f"Saved transform JSON to {out_path}")
+
+
 def main(args: argparse.Namespace) -> None:
     meta_path = Path(args.meta_json)
     meta = load_meta(meta_path)
@@ -133,6 +169,7 @@ def main(args: argparse.Namespace) -> None:
     mask = load_mask(mask_path, target_hw=frame_rgb.shape[:2])
 
     outputs = run_sam3d(frame_rgb, mask, Path(args.config), seed=args.seed)
+    transform_data = extract_transform(outputs)
     scene_gs = None
     if "gaussian" in outputs:
         if make_scene is None:  # pragma: no cover
@@ -145,6 +182,13 @@ def main(args: argparse.Namespace) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     glb_path = out_dir / f"{seq_id}.glb"
     ply_path = out_dir / f"{seq_id}_gs.ply"
+    transform_path = Path(args.transform_json) if args.transform_json else out_dir / f"{seq_id}_transform.json"
+
+    if transform_data:
+        extra_meta = {"seq_id": seq_id, "meta_json": str(meta_path)}
+        if frame_idx is not None:
+            extra_meta["frame_idx"] = int(frame_idx)
+        save_transform_json(transform_data, transform_path, extra_meta=extra_meta)
 
     glb_obj = outputs.get("glb", None)
     if glb_obj is not None and hasattr(glb_obj, "export"):
@@ -185,6 +229,12 @@ if __name__ == "__main__":
         type=str,
         default="dataset/EGODEX_HANDS/meshes",
         help="Directory to save mesh outputs.",
+    )
+    parser.add_argument(
+        "--transform_json",
+        type=str,
+        default="",
+        help="Optional path to save the layout transformation as JSON (translation/rotation/scale). Defaults to <out_dir>/<seq_id>_transform.json.",
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed for SAM-3D.")
     parser.add_argument(

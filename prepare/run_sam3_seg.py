@@ -193,14 +193,17 @@ def main(args: argparse.Namespace) -> None:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    frame_path = out_dir / f"{seq_id}_frame.png"
     vis_path = out_dir / f"{seq_id}_seg.png"
     mask_path = out_dir / f"{seq_id}_mask.png"
 
     if cv2 is None:  # pragma: no cover
         raise ImportError(f"OpenCV not installed: {_cv2_err}")
+    cv2.imwrite(str(frame_path), frame)
     cv2.imwrite(str(vis_path), vis)
     cv2.imwrite(str(mask_path), (mask * 255).astype(np.uint8))
 
+    print(f"Saved target frame to {frame_path}")
     print(f"Saved SAM3 mask vis to {vis_path} (frame={frame_idx}, score={score:.3f}, prompt='{prompt}')")
     print(f"Saved binary mask to {mask_path}")
 
@@ -217,7 +220,7 @@ if __name__ == "__main__":
         "--out_dir",
         type=str,
         default="dataset/EGODEX_HANDS/transition_frames",
-        help="Output directory for mask visualization",
+        help="Output directory for frame, mask, and visualization",
     )
     parser.add_argument(
         "--prompt",
