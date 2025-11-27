@@ -28,7 +28,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Optional
 
 import numpy as np
 import h5py
@@ -59,6 +59,43 @@ def load_gaussian_xyz(ply_path: Path) -> np.ndarray:
     data = PlyData.read(str(ply_path))
     vert = data["vertex"]
     return np.stack([np.asarray(vert["x"]), np.asarray(vert["y"]), np.asarray(vert["z"])], axis=1)
+
+
+def load_xyz_from_ply(ply_path: Path) -> np.ndarray:
+    if not ply_path.exists():
+        raise FileNotFoundError(f"PLY not found: {ply_path}")
+    data = PlyData.read(str(ply_path))
+    vert = data["vertex"]
+    return np.stack([np.asarray(vert["x"]), np.asarray(vert["y"]), np.asarray(vert["z"])], axis=1)
+
+
+def load_glb_scene_world(glb_path: Path) -> np.ndarray:
+    """Load DA3-exported glb scene and return vertices in ARKit world frame."""
+    try:
+        import trimesh  # type: ignore
+    except ImportError as exc:  # pragma: no cover - optional dep
+        raise ImportError(f"trimesh is required to load GLB: {exc}") from exc
+    if not glb_path.exists():
+        raise FileNotFoundError(f"GLB not found: {glb_path}")
+    scene = trimesh.load(glb_path, force="scene")
+    A = scene.metadata.get("hf_alignment", None)
+    if A is None:
+        A = np.eye(4, dtype=np.float32)
+    A_inv = np.linalg.inv(np.asarray(A, dtype=np.float32))
+
+    pts = []
+    for geom in scene.geometry.values():
+        if not hasattr(geom, "vertices"):
+            continue
+        v = np.asarray(geom.vertices, dtype=np.float32)
+        if v.size == 0:
+            continue
+        homo = np.concatenate([v, np.ones((v.shape[0], 1), dtype=np.float32)], axis=1)
+        v_world = (A_inv @ homo.T).T[:, :3]
+        pts.append(v_world)
+    if pts:
+        return np.concatenate(pts, axis=0)
+    return np.zeros((0, 3), dtype=np.float32)
 
 
 def load_joints(h5_path: Path, frame_idx: int, tf_names: Iterable[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -105,12 +142,77 @@ def joint_colors(tf_names: Iterable[str]) -> np.ndarray:
     return np.array(cols, dtype=np.uint8)
 
 
-def save_combined_ply(out_path: Path, gs_xyz: np.ndarray, joints_xyz: np.ndarray, joint_cols: np.ndarray) -> None:
-    pts = gs_xyz
-    cols = np.tile(np.array([255, 255, 0], dtype=np.uint8), (gs_xyz.shape[0], 1)) if gs_xyz.size else np.zeros((0, 3), dtype=np.uint8)
+def save_combined_ply(
+    out_path: Path,
+    gs_xyz: np.ndarray,
+    joints_xyz: np.ndarray,
+    joint_cols: np.ndarray,
+    scene_xyz: Optional[np.ndarray] = None,
+    scene_col: tuple[int, int, int] = (160, 160, 160),
+    gs_col: tuple[int, int, int] = (255, 255, 0),
+) -> None:
+    pts = []
+    cols = []
+    if scene_xyz is not None and scene_xyz.size:
+        pts.append(scene_xyz)
+        cols.append(np.tile(np.array(scene_col, dtype=np.uint8), (scene_xyz.shape[0], 1)))
+    if gs_xyz.size:
+        pts.append(gs_xyz)
+        cols.append(np.tile(np.array(gs_col, dtype=np.uint8), (gs_xyz.shape[0], 1)))
     if joints_xyz.size:
-        pts = np.concatenate([pts, joints_xyz], axis=0)
-        cols = np.concatenate([cols, joint_cols], axis=0)
+        pts.append(joints_xyz)
+        cols.append(joint_cols)
+
+    if pts:
+        pts_all = np.concatenate(pts, axis=0)
+        cols_all = np.concatenate(cols, axis=0)
+    else:
+        pts_all = np.zeros((0, 3), dtype=np.float32)
+        cols_all = np.zeros((0, 3), dtype=np.uint8)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="ascii") as f:
+        f.write("ply\nformat ascii 1.0\n")
+        f.write(f"element vertex {pts_all.shape[0]}\n")
+        f.write("property float x\nproperty float y\nproperty float z\n")
+        f.write("property uchar red\nproperty uchar green\nproperty uchar blue\n")
+        f.write("end_header\n")
+        for (x, y, z), (r, g, b) in zip(pts_all, cols_all):
+            f.write(f"{float(x)} {float(y)} {float(z)} {int(r)} {int(g)} {int(b)}\n")
+
+
+def save_scene_gs_joints_world(
+    out_path: Path,
+    scene_xyz: Optional[np.ndarray],
+    gs_xyz: np.ndarray,
+    joints_xyz: np.ndarray,
+    joint_cols: np.ndarray,
+) -> None:
+    """
+    Save a world-frame PLY containing scene (e.g., depth point cloud), Gaussian splats, and joints.
+    Colors:
+      - scene: gray
+      - gs: yellow
+      - joints: per-joint colors from joint_cols
+    """
+    pts_list = []
+    col_list = []
+    if scene_xyz is not None and scene_xyz.size:
+        pts_list.append(scene_xyz)
+        col_list.append(np.tile(np.array([160, 160, 160], dtype=np.uint8), (scene_xyz.shape[0], 1)))
+    if gs_xyz.size:
+        pts_list.append(gs_xyz)
+        col_list.append(np.tile(np.array([255, 255, 0], dtype=np.uint8), (gs_xyz.shape[0], 1)))
+    if joints_xyz.size:
+        pts_list.append(joints_xyz)
+        col_list.append(joint_cols)
+
+    if pts_list:
+        pts = np.concatenate(pts_list, axis=0)
+        cols = np.concatenate(col_list, axis=0)
+    else:
+        pts = np.zeros((0, 3), dtype=np.float32)
+        cols = np.zeros((0, 3), dtype=np.uint8)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="ascii") as f:
@@ -222,6 +324,12 @@ def main(args: argparse.Namespace) -> None:
 
     gs_ply_path = Path(args.gaussian_ply) if args.gaussian_ply else Path(args.out_dir) / f"{seq_id}_gs.ply"
     gs_xyz_raw = load_gaussian_xyz(gs_ply_path)
+    scene_xyz = None  # DepthAnything merged world cloud
+    if args.scene_ply:
+        scene_xyz = load_xyz_from_ply(Path(args.scene_ply))
+    glb_scene_xyz = None  # DA3 glb scene (world after undoing alignment)
+    if args.glb_scene:
+        glb_scene_xyz = load_glb_scene_world(Path(args.glb_scene))
 
     print(f"\n[Gaussian Splat - Raw SAM-3D output]")
     print(f"  Points: {len(gs_xyz_raw)}")
@@ -257,10 +365,16 @@ def main(args: argparse.Namespace) -> None:
     save_combined_ply(cam_ply, gs_xyz_cam, joint_xyz_cam, joint_cols)
     print(f"\nSaved aligned Gaussian+joint PLY (ARKit camera coords) to {cam_ply}")
 
-    # Save world coordinate PLY (aligned)
-    world_ply = out_dir / f"{seq_id}_gs_joints_world.ply"
-    save_combined_ply(world_ply, gs_xyz_world, joints_world, joint_cols)
-    print(f"Saved aligned Gaussian+joint PLY (ARKit world coords) to {world_ply}")
+    # Object-level: GS + joints + DepthAnything object cloud (world)
+    world_ply = out_dir / f"{seq_id}_object_gs_joints_world.ply"
+    save_combined_ply(world_ply, gs_xyz_world, joints_world, joint_cols, scene_xyz)
+    print(f"Saved object_gs_joints_world PLY to {world_ply}")
+
+    # Scene-level: GS + joints + DA3 glb scene (world after alignment inversion)
+    if glb_scene_xyz is not None:
+        scene_world_ply = out_dir / f"{seq_id}_scene_gs_joints_world.ply"
+        save_combined_ply(scene_world_ply, gs_xyz_world, joints_world, joint_cols, glb_scene_xyz)
+        print(f"Saved scene_gs_joints_world PLY (with DA3 glb scene) to {scene_world_ply}")
 
     # Save raw joints only (world coords)
     joints_world_only_ply = out_dir / f"{seq_id}_joints_world.ply"
@@ -286,6 +400,18 @@ if __name__ == "__main__":
         type=str,
         default="",
         help="Path to Gaussian PLY. Defaults to <out_dir>/<seq_id>_gs.ply.",
+    )
+    parser.add_argument(
+        "--scene_ply",
+        type=str,
+        default="",
+        help="Optional path to scene PLY (world coords, e.g., DepthAnything merged point cloud).",
+    )
+    parser.add_argument(
+        "--glb_scene",
+        type=str,
+        default="",
+        help="Optional path to Depth-Anything glb/scene.glb; its alignment will be inverted to ARKit world before merging.",
     )
     parser.add_argument(
         "--out_dir",
