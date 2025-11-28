@@ -3,21 +3,27 @@
 Visualize a GRAB DiffH2O representation with hand meshes, the object mesh,
 and world/object coordinate frames overlaid.
 
-Controls (Open3D window):
-- A / D : previous / next frame
-- R     : reset to the first frame
-- Q or ESC : close
+Controls (Viser web UI - use buttons/slider in browser):
+- Prev (B) / Next (N) buttons: previous / next frame
+- Reset (M) button: reset to the first frame
+- Quit (X) button: close the viewer
+- Frame slider: jump to any frame
+
+Note: Keyboard shortcuts require clicking in the 3D viewport first.
 """
 
 import argparse
+import threading
+import time
 from pathlib import Path
 from typing import Dict, Tuple
 
 import numpy as np
-import open3d as o3d
 import smplx
 import torch
 import trimesh
+import viser
+import viser.transforms as tf
 from pytorch3d.transforms import rotation_6d_to_matrix
 from scipy.spatial.transform import Rotation as R
 
@@ -63,16 +69,6 @@ def make_mano(model_path: Path, is_rhand: bool, template: np.ndarray, num_pca: i
         base_joint = layer(hand_pose=zero_pose).joints[0, 0].cpu().numpy()
     faces = np.asarray(layer.faces, dtype=np.int32)
     return layer, base_joint, faces
-
-
-def make_mesh(vertices: np.ndarray, faces: np.ndarray, color):
-    mesh = o3d.geometry.TriangleMesh()
-    mesh.vertices = o3d.utility.Vector3dVector(vertices)
-    mesh.triangles = o3d.utility.Vector3iVector(faces)
-    mesh.compute_vertex_normals()
-    if color is not None:
-        mesh.paint_uniform_color(color)
-    return mesh
 
 
 def build_hand_vertices(
@@ -152,52 +148,70 @@ def main(args: argparse.Namespace):
 
     start_idx = min(max(args.frame, 0), len(data) - 1)
 
-    left_mesh = make_mesh(
-        build_hand_vertices(
-            mano_l, base_joint_l, left_pca[start_idx], left_rot6d[start_idx], left_pos[start_idx]
-        ),
-        faces_l,
-        color=[0.86, 0.47, 0.47],
+    server = viser.ViserServer(host=args.host, port=args.port)
+    print(
+        f"Viser server running at http://{args.host}:{args.port} — open in browser. "
+        "Use buttons/slider or B/N/M/X keys in the viewer to navigate."
     )
-    right_mesh = make_mesh(
-        build_hand_vertices(
+
+    left_mesh = server.scene.add_mesh_simple(
+        name="left_hand",
+        vertices=build_hand_vertices(
+            mano_l,
+            base_joint_l,
+            left_pca[start_idx],
+            left_rot6d[start_idx],
+            left_pos[start_idx],
+        ),
+        faces=faces_l,
+        color=(220, 120, 120),
+    )
+    right_mesh = server.scene.add_mesh_simple(
+        name="right_hand",
+        vertices=build_hand_vertices(
             mano_r,
             base_joint_r,
             right_pca[start_idx],
             right_rot6d[start_idx],
             right_pos[start_idx],
         ),
-        faces_r,
-        color=[0.47, 0.47, 0.86],
+        faces=faces_r,
+        color=(120, 120, 220),
     )
-
-    obj_mesh = make_mesh(
-        obj_base_vertices @ obj_rot[start_idx] + obj_pos[start_idx],
-        obj_faces,
-        color=[0.66, 0.73, 0.62],
+    obj_mesh = server.scene.add_mesh_simple(
+        name="object",
+        vertices=obj_base_vertices @ obj_rot[start_idx] + obj_pos[start_idx],
+        faces=obj_faces,
+        color=(168, 186, 158),
     )
-
-    axis_template = o3d.geometry.TriangleMesh.create_coordinate_frame(
-        size=args.axis_size
+    world_axis = server.scene.add_frame(
+        name="world",
+        wxyz=tf.SO3.identity().wxyz,
+        position=(0.0, 0.0, 0.0),
+        axes_length=args.axis_size,
+        axes_radius=args.axis_size * 0.05,
     )
-    axis_base_vertices = np.asarray(axis_template.vertices)
-    axis_triangles = np.asarray(axis_template.triangles)
-    world_axis = make_mesh(axis_base_vertices, axis_triangles, color=None)
-    obj_axis = make_mesh(
-        axis_base_vertices @ obj_rot[start_idx] + obj_pos[start_idx],
-        axis_triangles,
-        color=None,
+    obj_axis = server.scene.add_frame(
+        name="object_frame",
+        wxyz=tf.SO3.from_matrix(obj_rot[start_idx]).wxyz,
+        position=tuple(obj_pos[start_idx].tolist()),
+        axes_length=args.axis_size,
+        axes_radius=args.axis_size * 0.05,
     )
-
-    vis = o3d.visualization.VisualizerWithKeyCallback()
-    vis.create_window(window_name=f"{seq_id}: {seq_name}", width=1280, height=960)
-    vis.add_geometry(left_mesh)
-    vis.add_geometry(right_mesh)
-    vis.add_geometry(obj_mesh)
-    vis.add_geometry(world_axis)
-    vis.add_geometry(obj_axis)
 
     state = {"idx": start_idx}
+
+    frame_slider = server.gui.add_slider(
+        "Frame index",
+        min=0,
+        max=len(data) - 1,
+        step=1,
+        initial_value=start_idx,
+    )
+    prev_btn = server.gui.add_button("Prev (B)")
+    next_btn = server.gui.add_button("Next (N)")
+    reset_btn = server.gui.add_button("Reset (M)")
+    quit_btn = server.gui.add_button("Quit (X)")
 
     def log_frame(idx: int):
         euler = R.from_matrix(obj_rot[idx]).as_euler("xyz", degrees=True)
@@ -207,49 +221,77 @@ def main(args: argparse.Namespace):
             f"obj {obj_pos[idx].round(3)}, obj_rot_xyz(deg) {np.round(euler, 1)}"
         )
 
+    updating_slider = threading.Lock()
+
     def update(idx: int):
         state["idx"] = idx % len(data)
         i = state["idx"]
-        l_verts = build_hand_vertices(
+        left_mesh.vertices = build_hand_vertices(
             mano_l, base_joint_l, left_pca[i], left_rot6d[i], left_pos[i]
         )
-        r_verts = build_hand_vertices(
+        right_mesh.vertices = build_hand_vertices(
             mano_r, base_joint_r, right_pca[i], right_rot6d[i], right_pos[i]
         )
-        obj_verts = obj_base_vertices @ obj_rot[i] + obj_pos[i]
-        obj_axis_verts = axis_base_vertices @ obj_rot[i] + obj_pos[i]
-
-        left_mesh.vertices = o3d.utility.Vector3dVector(l_verts)
-        right_mesh.vertices = o3d.utility.Vector3dVector(r_verts)
-        obj_mesh.vertices = o3d.utility.Vector3dVector(obj_verts)
-        obj_axis.vertices = o3d.utility.Vector3dVector(obj_axis_verts)
-
-        left_mesh.compute_vertex_normals()
-        right_mesh.compute_vertex_normals()
-        obj_mesh.compute_vertex_normals()
-        obj_axis.compute_vertex_normals()
-
-        vis.update_geometry(left_mesh)
-        vis.update_geometry(right_mesh)
-        vis.update_geometry(obj_mesh)
-        vis.update_geometry(obj_axis)
-        vis.poll_events()
-        vis.update_renderer()
+        obj_mesh.vertices = obj_base_vertices @ obj_rot[i] + obj_pos[i]
+        obj_axis.wxyz = tf.SO3.from_matrix(obj_rot[i]).wxyz
+        obj_axis.position = tuple(obj_pos[i].tolist())
+        if not updating_slider.locked():
+            with updating_slider:
+                frame_slider.value = i
         log_frame(i)
-        return False
 
     def step(delta: int):
-        return update((state["idx"] + delta) % len(data))
+        update(state["idx"] + delta)
 
-    vis.register_key_callback(ord("D"), lambda v: step(+1))
-    vis.register_key_callback(ord("A"), lambda v: step(-1))
-    vis.register_key_callback(ord("R"), lambda v: update(0))
-    vis.register_key_callback(256, lambda v: v.close())  # ESC
-    vis.register_key_callback(ord("Q"), lambda v: v.close())
+    @frame_slider.on_update
+    def _(_event):
+        with updating_slider:
+            update(int(frame_slider.value))
+
+    @prev_btn.on_click
+    def _(_event):
+        print("Prev click")
+        step(-1)
+
+    @next_btn.on_click
+    def _(_event):
+        print("Next click")
+        step(+1)
+
+    @reset_btn.on_click
+    def _(_event):
+        print("Reset click")
+        update(0)
+
+    should_stop = threading.Event()
+
+    @quit_btn.on_click
+    def _(_event):
+        print("Quit click")
+        should_stop.set()
+
+    if hasattr(server, "on_client_event"):
+        @server.on_client_event
+        def handle_key(event):
+            if event.type != "keyboard":
+                return
+            if event.key == "b":
+                step(-1)
+            elif event.key == "n":
+                step(1)
+            elif event.key == "m":
+                update(0)
+            elif event.key in ("x", "Escape"):
+                should_stop.set()
+    else:
+        print("Keyboard events not supported by this Viser version; use buttons/slider.")
 
     log_frame(start_idx)
-    vis.run()
-    vis.destroy_window()
+    try:
+        while not should_stop.is_set():
+            time.sleep(0.1)
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
@@ -303,6 +345,18 @@ if __name__ == "__main__":
         type=float,
         default=0.08,
         help="Size of the coordinate frame gizmos.",
+    )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Host interface for the Viser server.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8080,
+        help="Port for the Viser server.",
     )
 
     main(parser.parse_args())
