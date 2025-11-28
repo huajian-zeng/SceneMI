@@ -117,6 +117,25 @@ EGODEX_TO_MANO_RIGHT = [
     'rightThumbIntermediateTip',
 ]
 
+EGODEX_FINGERTIPS_LEFT = [
+    'leftIndexFingerTip',
+    'leftMiddleFingerTip',
+    'leftLittleFingerTip',
+    'leftRingFingerTip',
+    'leftThumbTip',
+]
+
+EGODEX_FINGERTIPS_RIGHT = [
+    'rightIndexFingerTip',
+    'rightMiddleFingerTip',
+    'rightLittleFingerTip',
+    'rightRingFingerTip',
+    'rightThumbTip',
+]
+
+# MANO fingertip vertex indices (approximate)
+MANO_FINGERTIP_VERTICES = [333, 444, 555, 672, 745]  # index, middle, pinky, ring, thumb
+
 
 def load_egodex_joints(h5_path: Path, frame_indices: np.ndarray, joint_names: List[str]) -> np.ndarray:
     """Load joint positions from EgoDex HDF5 for specified frames."""
@@ -213,7 +232,7 @@ def fit_mano_to_joints(
     init_orient: Optional[np.ndarray] = None,
     verbose: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Fit MANO parameters to target joint positions for a single frame."""
+    """Fit MANO parameters to target joint positions (16 MANO joints + 5 fingertips) for a single frame."""
     fitter = MANOFitter(mano_root, is_rhand, num_pca, batch_size=1, device=device)
 
     if init_transl is not None:
@@ -224,15 +243,18 @@ def fit_mano_to_joints(
     if init_orient is not None:
         fitter.global_orient.data = torch.tensor(init_orient.reshape(1, 3), dtype=torch.float32, device=device)
 
-    target = torch.tensor(target_joints, dtype=torch.float32, device=device).unsqueeze(0)  # (1, 16, 3)
+    target_all = torch.tensor(target_joints, dtype=torch.float32, device=device).unsqueeze(0)  # (1, J, 3)
 
-    weights = torch.ones(16, device=device)
-    weights[0] = 5.0
-    weights[3] = 2.0
-    weights[6] = 2.0
-    weights[9] = 2.0
-    weights[12] = 2.0
-    weights[15] = 2.0
+    J = target_all.shape[1]
+    weights = torch.ones(J, device=device)
+    if J > 0:
+        weights[0] = 5.0  # wrist
+    for idx in [3, 6, 9, 12, 15]:  # distal joints
+        if idx < J:
+            weights[idx] = 2.0
+    for idx in [16, 17, 18, 19, 20]:  # fingertips
+        if idx < J:
+            weights[idx] = 3.0
 
     optimizer = optim.Adam(fitter.parameters(), lr=lr)
 
@@ -242,9 +264,12 @@ def fit_mano_to_joints(
     with torch.enable_grad():
         for i in range(num_iters):
             optimizer.zero_grad()
-            pred_joints, _ = fitter()
+            pred_joints, pred_vertices = fitter()
 
-            diff = (pred_joints - target) ** 2
+            pred_fingertips = pred_vertices[:, MANO_FINGERTIP_VERTICES, :]  # (1, 5, 3)
+            pred_all = torch.cat([pred_joints, pred_fingertips], dim=1)  # (1, 21, 3)
+
+            diff = (pred_all[:, :J] - target_all) ** 2
             weighted_diff = diff * weights.view(1, -1, 1)
             loss = weighted_diff.mean()
 
@@ -281,11 +306,15 @@ def fit_sequence(
     num_iters: int = 300,
     device: str = 'cuda',
 ) -> Dict[str, np.ndarray]:
-    """Fit MANO to an entire sequence of EgoDex frames."""
+    """Fit MANO to an entire sequence of EgoDex frames (joints + fingertips)."""
     T = len(frame_indices)
 
-    left_joints = load_egodex_joints(h5_path, frame_indices, EGODEX_TO_MANO_LEFT)
-    right_joints = load_egodex_joints(h5_path, frame_indices, EGODEX_TO_MANO_RIGHT)
+    left_joints = load_egodex_joints(
+        h5_path, frame_indices, EGODEX_TO_MANO_LEFT + EGODEX_FINGERTIPS_LEFT
+    )
+    right_joints = load_egodex_joints(
+        h5_path, frame_indices, EGODEX_TO_MANO_RIGHT + EGODEX_FINGERTIPS_RIGHT
+    )
 
     left_wrist_tf = load_egodex_transforms(h5_path, frame_indices, ['leftHand'])[:, 0]
     right_wrist_tf = load_egodex_transforms(h5_path, frame_indices, ['rightHand'])[:, 0]
