@@ -5,11 +5,11 @@ Merge SAM-3D Gaussian splats with ml-egodex finger joints and export aligned PLY
 Coordinate systems:
 - SAM-3D Gaussian: Needs x *= -1, y *= -1 to convert to ARKit camera coords
 - EgoDex joints:   ARKit world coords
-- cam_ext:         ARKit world -> ARKit camera transform
+- cam_ext:         ARKit camera pose (camera -> world); invert for world -> camera
 
 Alignment pipeline:
 - Camera coords: Gaussian (x*=-1, y*=-1) + Joints (via convert_to_camera_frame)
-- World coords:  Gaussian (x*=-1, y*=-1, then inv(cam_ext)) + Joints (already in world)
+- World coords:  Gaussian (x*=-1, y*=-1, then cam_ext) + Joints (already in world)
 
 Output files:
 - {seq_id}_gs_world.ply:         Gaussian only in world coords
@@ -112,7 +112,7 @@ def load_joints(h5_path: Path, frame_idx: int, tf_names: Iterable[str]) -> tuple
         for i, name in enumerate(tf_list):
             tfs[i] = root[f"/transforms/{name}"][frame_idx]
 
-    print(f"\n[DEBUG] Camera extrinsics (world->camera):")
+    print(f"\n[DEBUG] Camera extrinsics (camera->world pose):")
     print(f"  Translation: {cam_ext[:3, 3]}")
     print(f"  Rotation matrix:\n{cam_ext[:3, :3]}")
 
@@ -189,8 +189,8 @@ def cam_to_world(points_cam: np.ndarray, cam_ext: np.ndarray) -> np.ndarray:
     if points_cam.size == 0:
         return points_cam
     homo = np.concatenate([points_cam, np.ones((points_cam.shape[0], 1), dtype=points_cam.dtype)], axis=1)
-    # cam_ext is world->camera; invert to map camera -> world
-    world = (np.linalg.inv(cam_ext) @ homo.T).T
+    # cam_ext is camera -> world
+    world = (cam_ext @ homo.T).T
     return world[:, :3]
 
 
@@ -204,11 +204,10 @@ def analyze_camera_frame(cam_ext: np.ndarray) -> None:
     cam_pos_world = cam_ext[:3, 3]
     print(f"  Camera position (world): {cam_pos_world}")
 
-    # Camera axes in world frame (columns of rotation matrix after inversion)
-    cam_to_world = np.linalg.inv(cam_ext)
-    x_axis = cam_to_world[:3, 0]
-    y_axis = cam_to_world[:3, 1]
-    z_axis = cam_to_world[:3, 2]
+    # Camera axes in world frame (columns of rotation matrix)
+    x_axis = cam_ext[:3, 0]
+    y_axis = cam_ext[:3, 1]
+    z_axis = cam_ext[:3, 2]
 
     print(f"  Camera X-axis (right) in world: {x_axis}")
     print(f"  Camera Y-axis (up) in world: {y_axis}")
@@ -238,13 +237,13 @@ def gs_to_world(gs_xyz: np.ndarray, cam_ext: np.ndarray) -> np.ndarray:
     """
     Convert Gaussian from SAM-3D output to ARKit world coords.
 
-    Pipeline: SAM-3D -> ARKit cam (negate X,Y) -> ARKit world
+    Pipeline: SAM-3D -> ARKit cam (negate X,Y) -> ARKit world (via camera pose)
     """
     if gs_xyz.size == 0:
         return gs_xyz
     # Step 1: SAM-3D -> ARKit camera (negate X and Y)
     gs_arkit_cam = gs_to_arkit_cam(gs_xyz)
-    # Step 2: ARKit camera -> ARKit world (using inv(cam_ext))
+    # Step 2: ARKit camera -> ARKit world (using cam_ext: camera -> world)
     gs_world = cam_to_world(gs_arkit_cam, cam_ext)
     return gs_world
 
@@ -296,24 +295,8 @@ def main(args: argparse.Namespace) -> None:
     # Convert Gaussian to ARKit camera coords (negate X and Y)
     gs_xyz_cam = gs_to_arkit_cam(gs_xyz_raw)
 
-    print(f"\n[Gaussian Splat - ARKit camera coordinates (after x*=-1, y*=-1)]")
-    print(f"  Mean: {gs_xyz_cam.mean(axis=0)}")
-
-    print(f"\n[Comparison in Camera Coordinates]")
-    print(f"  Joints mean: {joint_xyz_cam.mean(axis=0)}")
-    print(f"  GS mean:     {gs_xyz_cam.mean(axis=0)}")
-    print(f"  Distance:    {np.linalg.norm(joint_xyz_cam.mean(axis=0) - gs_xyz_cam.mean(axis=0)):.4f}")
-
     # Convert Gaussian to world coordinates
     gs_xyz_world = gs_to_world(gs_xyz_raw, cam_ext)
-
-    print(f"\n[Gaussian Splat - ARKit world coordinates (after conversion)]")
-    print(f"  Mean: {gs_xyz_world.mean(axis=0)}")
-
-    print(f"\n[Comparison in World Coordinates]")
-    print(f"  Joints mean: {joints_world.mean(axis=0)}")
-    print(f"  GS mean:     {gs_xyz_world.mean(axis=0)}")
-    print(f"  Distance:    {np.linalg.norm(joints_world.mean(axis=0) - gs_xyz_world.mean(axis=0)):.4f}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -322,17 +305,12 @@ def main(args: argparse.Namespace) -> None:
     mesh_ply_path = Path(args.mesh_ply) if args.mesh_ply else out_dir / f"{seq_id}_mesh_zup_cam.ply"
     if mesh_ply_path.exists():
         mesh_xyz_raw, mesh_ply = load_mesh_vertices(mesh_ply_path)
-        print(f"\n[Mesh - Raw SAM-3D camera frame (Z-up)]")
-        print(f"  Vertices: {len(mesh_xyz_raw)}")
-        print(f"  Mean: {mesh_xyz_raw.mean(axis=0)}")
 
         mesh_xyz_cam = gs_to_arkit_cam(mesh_xyz_raw)
         print(f"\n[Mesh - ARKit camera coordinates (after x*=-1, y*=-1)]")
-        print(f"  Mean: {mesh_xyz_cam.mean(axis=0)}")
 
         mesh_xyz_world = gs_to_world(mesh_xyz_raw, cam_ext)
-        print(f"\n[Mesh - ARKit world coordinates]")
-        print(f"  Mean: {mesh_xyz_world.mean(axis=0)}")
+
 
         mesh_world_ply = out_dir / f"{seq_id}_mesh_world.ply"
         save_mesh_with_vertices(mesh_ply, mesh_xyz_world, mesh_world_ply)
@@ -364,6 +342,21 @@ def main(args: argparse.Namespace) -> None:
     joints_cam_only_ply = out_dir / f"{seq_id}_joints_cam.ply"
     save_combined_ply(joints_cam_only_ply, np.zeros((0, 3)), joint_xyz_cam, joint_cols)
     print(f"Saved raw joints (camera coords) to {joints_cam_only_ply}")
+
+    # Save camera-to-world transformation matrix
+    cam_to_world_mat = cam_ext
+    world_to_camera_mat = np.linalg.inv(cam_ext)
+    transform_json = out_dir / f"{seq_id}_cam_to_world.json"
+    transform_data = {
+        "frame_idx": frame_idx,
+        "cam_ext": cam_ext.tolist(),
+        "cam_to_world": cam_to_world_mat.tolist(),
+        "world_to_camera": world_to_camera_mat.tolist(),
+        "description": "cam_ext/cam_to_world are ARKit camera->world; world_to_camera is the inverse.",
+    }
+    with transform_json.open("w") as f:
+        json.dump(transform_data, f, indent=2)
+    print(f"Saved camera-to-world transform to {transform_json}")
 
 
 if __name__ == "__main__":

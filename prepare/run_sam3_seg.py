@@ -96,7 +96,7 @@ def _get_prompt(meta: dict, override: Optional[str]) -> str:
     objs: List[str] = meta.get("llm_objects", []) or []
     objs = [o for o in objs if isinstance(o, str) and o.strip()]
     if objs:
-        return ", ".join(objs)
+        return objs[0]
     for k in ("object_attr", "description", "llm_description", "llm_description2"):
         val = meta.get(k, "")
         if isinstance(val, str) and val.strip():
@@ -120,7 +120,7 @@ def _load_frame(mp4_path: Path, frame_idx: int) -> np.ndarray:
     return frame
 
 
-def _run_sam3(image_bgr: np.ndarray, prompt: str) -> Tuple[np.ndarray, float]:
+def _run_sam3(image_bgr: np.ndarray, prompt: str) -> Tuple[Optional[np.ndarray], float]:
     if Image is None:  # pragma: no cover
         raise ImportError(f"Pillow not installed: {_pil_err}")
     if build_sam3_image_model is None or Sam3Processor is None:  # pragma: no cover
@@ -149,6 +149,10 @@ def _run_sam3(image_bgr: np.ndarray, prompt: str) -> Tuple[np.ndarray, float]:
         scores_np = scores.detach().cpu().numpy()
     else:
         scores_np = np.asarray(scores)
+
+    # Handle empty results (object not found / occluded)
+    if scores_np.size == 0 or masks_np.size == 0:
+        return None, 0.0
 
     if masks_np.ndim == 2:
         best_mask = masks_np
@@ -223,9 +227,16 @@ def main(args: argparse.Namespace) -> None:
                 frame_indices = [0]
 
     saved = []
+    skipped = []
     for frame_idx in frame_indices:
         frame = _load_frame(mp4_path, frame_idx)
         mask, score = _run_sam3(frame, prompt)
+
+        # Skip frame if no mask found (object occluded or not detected)
+        if mask is None:
+            skipped.append(frame_idx)
+            continue
+
         vis = _visualize_mask(frame, mask)
 
         prefix = f"{seq_id}_frame{frame_idx:05d}"
@@ -241,6 +252,8 @@ def main(args: argparse.Namespace) -> None:
 
     print(f"Prompt='{prompt}'")
     print(f"Transition frame idx (raw fps): {transition_frame_idx}")
+    if skipped:
+        print(f"Skipped {len(skipped)} frames (no mask found): {skipped}")
     for frame_idx, score, frame_path, vis_path, mask_path in saved:
         print(f"[frame {frame_idx:05d}] score={score:.3f} frame={frame_path} vis={vis_path} mask={mask_path}")
 

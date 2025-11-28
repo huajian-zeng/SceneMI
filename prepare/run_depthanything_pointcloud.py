@@ -5,6 +5,7 @@ to camera-frame point clouds.
 
 Default behavior:
 - Discover 8 segmentation masks produced by run_sam3_seg.py (0 -> transition range).
+- Skip frames without usable masks (empty masks are ignored).
 - Read RGB frames + ARKit intrinsics/extrinsics from the paired HDF5/MP4.
 - Run Depth-Anything-3 with provided intrinsics/extrinsics for metric depth.
 - Project masked pixels to a camera-frame point cloud and save per-frame + merged results.
@@ -94,8 +95,12 @@ def _discover_mask_indices(mask_dir: Path, seq_id: str) -> List[int]:
     return sorted(set(indices))
 
 
-def _load_masks(mask_dir: Path, seq_id: str, frame_indices: Sequence[int]) -> Dict[int, np.ndarray]:
+def _load_masks(
+    mask_dir: Path, seq_id: str, frame_indices: Sequence[int], skip_empty: bool = False
+) -> Tuple[Dict[int, np.ndarray], List[int]]:
+    """Load binary masks; optionally skip empty ones and report skipped indices."""
     masks: Dict[int, np.ndarray] = {}
+    skipped: List[int] = []
     for idx in frame_indices:
         mask_path = mask_dir / f"{seq_id}_frame{idx:05d}_mask.png"
         if not mask_path.exists():
@@ -103,8 +108,12 @@ def _load_masks(mask_dir: Path, seq_id: str, frame_indices: Sequence[int]) -> Di
         mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
         if mask is None:
             raise RuntimeError(f"Failed to read mask {mask_path}")
-        masks[idx] = (mask > 127).astype(np.uint8)
-    return masks
+        mask_bin = (mask > 127).astype(np.uint8)
+        if skip_empty and mask_bin.sum() == 0:
+            skipped.append(idx)
+            continue
+        masks[idx] = mask_bin
+    return masks, skipped
 
 
 def _load_frames(mp4_path: Path, frame_indices: Sequence[int]) -> Dict[int, np.ndarray]:
@@ -296,15 +305,22 @@ def main(args: argparse.Namespace) -> None:
 
     mask_indices = _discover_mask_indices(mask_dir, seq_id)
     if not mask_indices:
-        mask_indices = _sample_indices(transition_frame_idx, args.num_frames)
-        raise FileNotFoundError(
-            f"No masks found in {mask_dir} for seq_id={seq_id}. "
-            f"Expected files like {seq_id}_frame00000_mask.png. "
-            f"Computed candidate indices: {mask_indices}"
+        candidates = _sample_indices(transition_frame_idx, args.num_frames)
+        print(
+            f"No masks found in {mask_dir} for seq_id={seq_id}; "
+            f"skipping Depth-Anything inference. Candidate indices (0->transition): {candidates}"
         )
+        return
+
+    masks, empty_masks = _load_masks(mask_dir, seq_id, mask_indices, skip_empty=True)
+    if empty_masks:
+        print(f"Skipped {len(empty_masks)} mask(s) with no foreground: {empty_masks}")
+    mask_indices = sorted(masks.keys())
+    if not mask_indices:
+        print(f"No usable masks left after filtering for seq_id={seq_id}; skipping Depth-Anything inference.")
+        return
 
     frames_bgr = _load_frames(mp4_path, mask_indices)
-    masks = _load_masks(mask_dir, seq_id, mask_indices)
     cam_ext_world, cam_int = _load_camera(h5_path, mask_indices)
 
     images_rgb: List[np.ndarray] = []
@@ -459,6 +475,7 @@ def main(args: argparse.Namespace) -> None:
         "pointmap_intrinsics_source": args.pointmap_intrinsics_source,
         "intrinsics_proc_path": str(intrinsics_proc_path) if intrinsics_proc_path else None,
         "mask_pointmaps": bool(args.mask_pointmaps),
+        "skipped_empty_mask_indices": empty_masks or None,
     }
     with (out_dir / f"{seq_id}_depthanything_summary.json").open("w") as f:
         json.dump(summary, f, indent=2)
@@ -535,6 +552,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--export_glb",
         action="store_true",
+        default="True",
         help="Export DA3 glb with camera wireframes (saved to <out_dir>/glb).",
     )
     parser.add_argument(
