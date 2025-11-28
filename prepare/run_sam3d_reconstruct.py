@@ -90,6 +90,20 @@ def load_meta(meta_path: Path) -> dict:
         return json.load(f)
 
 
+def resolve_seq_name(meta: dict, meta_path: Path, override: str = "") -> str:
+    candidates = [
+        override,
+        meta.get("sequence_name"),
+        meta.get("sequence"),
+        meta.get("seq_name"),
+        meta.get("seq_id"),
+    ]
+    for cand in candidates:
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return meta_path.stem
+
+
 def load_frame(mp4_path: Path, frame_idx: int) -> np.ndarray:
     if cv2 is None:  # pragma: no cover
         raise ImportError(f"OpenCV not installed: {_cv2_err}")
@@ -204,7 +218,7 @@ def save_transform_json(transform: dict, out_path: Path, extra_meta: Optional[di
 def main(args: argparse.Namespace) -> None:
     meta_path = Path(args.meta_json)
     meta = load_meta(meta_path)
-    seq_id = meta_path.stem
+    seq_id = resolve_seq_name(meta, meta_path, args.seq_name)
 
     h5_path = Path(meta.get("hdf5_path", ""))
     if not h5_path.exists():
@@ -226,7 +240,15 @@ def main(args: argparse.Namespace) -> None:
     frame_bgr = load_frame(mp4_path, frame_idx)
     frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB) if cv2 is not None else frame_bgr[..., ::-1]
 
-    mask_path = Path(args.mask) if args.mask else Path(args.out_dir) / f"{seq_id}_mask.png"
+    out_dir = Path(args.out_dir) / seq_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.mask:
+        mask_path = Path(args.mask)
+    else:
+        mask_path_seq = out_dir / f"{seq_id}_mask.png"
+        mask_path_flat = Path(args.out_dir) / f"{seq_id}_mask.png"
+        mask_path = mask_path_seq if mask_path_seq.exists() else mask_path_flat
     if not mask_path.exists():
         raise FileNotFoundError(f"Mask not found: {mask_path}")
     mask = load_mask(mask_path, target_hw=frame_rgb.shape[:2])
@@ -245,8 +267,6 @@ def main(args: argparse.Namespace) -> None:
         scene_gs = make_scene(outputs)
         outputs["scene_gs"] = scene_gs
 
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     glb_path = out_dir / f"{seq_id}.glb"
     gs_ply_path = out_dir / f"{seq_id}_gs.ply"
     mesh_ply_path = out_dir / f"{seq_id}_mesh_zup.ply"
@@ -310,6 +330,12 @@ if __name__ == "__main__":
         type=str,
         required=True,
         help="Path to separating_idcs JSON (e.g., dataset/EGODEX_HANDS/separating_idcs/basic_pick_place_0.json)",
+    )
+    parser.add_argument(
+        "--seq_name",
+        type=str,
+        default="",
+        help="Override sequence name used for saving outputs; defaults to meta['sequence_name'] or the meta filename stem.",
     )
     parser.add_argument(
         "--mask",

@@ -11,13 +11,11 @@ Alignment pipeline:
 - Camera coords: Gaussian (x*=-1, y*=-1) + Joints (via convert_to_camera_frame)
 - World coords:  Gaussian (x*=-1, y*=-1, then cam_ext) + Joints (already in world)
 
-Output files:
-- {seq_id}_gs_world.ply:         Gaussian only in world coords
-- {seq_id}_gs_joints_cam.ply:   Gaussian + joints aligned in camera coords
-- {seq_id}_object_gs_joints_world.ply: Gaussian + joints (+ optional DepthAnything object cloud) in world coords
-- {seq_id}_joints_cam.ply:      Joints only in camera coords
-- {seq_id}_joints_world.ply:    Joints only in world coords
-- {seq_id}_mesh_world.ply:      Mesh (e.g., *_mesh_zup_cam.ply) transformed to ARKit world coords
+Output files (saved under <out_dir>/<seq_id>):
+- {seq_id}_gs_world.ply:              Gaussian only in world coords
+- {seq_id}_mesh_world.ply:            Mesh transformed to ARKit world coords
+- {seq_id}_cloud_mesh_joint_world.ply: DepthAnything world cloud + mesh + joints in world coords
+- {seq_id}_mesh_joint_cam.ply:        Mesh + joints aligned in ARKit camera coords
 
 Example:
   python prepare/overlay_gs_and_joints.py \
@@ -53,6 +51,20 @@ QUERY_TFS = LEFT_ARM + LEFT_FINGERS + RIGHT_ARM + RIGHT_FINGERS + NECK
 def load_meta(meta_path: Path) -> dict:
     with meta_path.open("r") as f:
         return json.load(f)
+
+
+def resolve_seq_name(meta: dict, meta_path: Path, override: str = "") -> str:
+    candidates = [
+        override,
+        meta.get("sequence_name"),
+        meta.get("sequence"),
+        meta.get("seq_name"),
+        meta.get("seq_id"),
+    ]
+    for cand in candidates:
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return meta_path.stem
 
 
 def load_gaussian_xyz(ply_path: Path) -> np.ndarray:
@@ -251,8 +263,9 @@ def gs_to_world(gs_xyz: np.ndarray, cam_ext: np.ndarray) -> np.ndarray:
 def main(args: argparse.Namespace) -> None:
     meta_path = Path(args.meta_json)
     meta = load_meta(meta_path)
-    seq_id = meta_path.stem
-    out_dir = Path(args.out_dir)
+    seq_id = resolve_seq_name(meta, meta_path, args.seq_name)
+    base_out_dir = Path(args.out_dir)
+    out_dir = base_out_dir / seq_id
 
     h5_path = Path(meta.get("hdf5_path", ""))
     if not h5_path.exists():
@@ -282,11 +295,21 @@ def main(args: argparse.Namespace) -> None:
     print(f"  Total joints: {len(joints_world)}")
     print(f"  World coords mean: {joints_world.mean(axis=0)}")
 
-    gs_ply_path = Path(args.gaussian_ply) if args.gaussian_ply else out_dir / f"{seq_id}_gs.ply"
+    def _prefer_seq_dir(path_str: str) -> Path:
+        """Try seq-specific path first, else fall back to base_out_dir."""
+        candidate = out_dir / path_str
+        fallback = base_out_dir / path_str
+        return candidate if candidate.exists() else fallback
+
+    gs_ply_path = Path(args.gaussian_ply) if args.gaussian_ply else _prefer_seq_dir(f"{seq_id}_gs.ply")
     gs_xyz_raw = load_gaussian_xyz(gs_ply_path)
     scene_xyz = None  # DepthAnything merged world cloud
     if args.scene_ply:
         scene_xyz = load_xyz_from_ply(Path(args.scene_ply))
+    else:
+        scene_default = _prefer_seq_dir(f"{seq_id}_pc_world_all.ply")
+        if scene_default.exists():
+            scene_xyz = load_xyz_from_ply(scene_default)
 
     print(f"\n[Gaussian Splat - Raw SAM-3D output]")
     print(f"  Points: {len(gs_xyz_raw)}")
@@ -302,7 +325,7 @@ def main(args: argparse.Namespace) -> None:
 
     # Optional: load mesh_zup_cam and apply the same transforms as Gaussians
     mesh_xyz_world = np.zeros((0, 3), dtype=np.float32)
-    mesh_ply_path = Path(args.mesh_ply) if args.mesh_ply else out_dir / f"{seq_id}_mesh_zup_cam.ply"
+    mesh_ply_path = Path(args.mesh_ply) if args.mesh_ply else _prefer_seq_dir(f"{seq_id}_mesh_zup_cam.ply")
     if mesh_ply_path.exists():
         mesh_xyz_raw, mesh_ply = load_mesh_vertices(mesh_ply_path)
 
@@ -323,40 +346,26 @@ def main(args: argparse.Namespace) -> None:
     save_combined_ply(gs_world_only_ply, gs_xyz_world, np.zeros((0, 3)), np.zeros((0, 3), dtype=np.uint8))
     print(f"Saved Gaussian splats only (world coords) to {gs_world_only_ply}")
 
-    # Save camera coordinate PLY (aligned)
-    cam_ply = out_dir / f"{seq_id}_gs_joints_cam.ply"
-    save_combined_ply(cam_ply, gs_xyz_cam, joint_xyz_cam, joint_cols)
-    print(f"\nSaved aligned Gaussian+joint PLY (ARKit camera coords) to {cam_ply}")
+    if mesh_ply is not None:
+        mesh_world_ply = out_dir / f"{seq_id}_mesh_world.ply"
+        save_mesh_with_vertices(mesh_ply, mesh_xyz_world, mesh_world_ply)
+        print(f"Saved mesh (world coords) to {mesh_world_ply}")
 
-    # Object-level: GS + joints + DepthAnything object cloud (world)
-    world_ply = out_dir / f"{seq_id}_object_gs_joints_world.ply"
-    save_combined_ply(world_ply, gs_xyz_world, joints_world, joint_cols, scene_xyz)
-    print(f"Saved object_gs_joints_world PLY to {world_ply}")
+        mesh_joint_cam_ply = out_dir / f"{seq_id}_mesh_joint_cam.ply"
+        save_combined_ply(mesh_joint_cam_ply, mesh_xyz_cam, joint_xyz_cam, joint_cols)
+        print(f"Saved mesh + joints (camera coords) to {mesh_joint_cam_ply}")
 
-    # Save raw joints only (world coords)
-    joints_world_only_ply = out_dir / f"{seq_id}_joints_world.ply"
-    save_combined_ply(joints_world_only_ply, np.zeros((0, 3)), joints_world, joint_cols)
-    print(f"Saved raw joints (world coords) to {joints_world_only_ply}")
-
-    # Save raw joints only (camera coords)
-    joints_cam_only_ply = out_dir / f"{seq_id}_joints_cam.ply"
-    save_combined_ply(joints_cam_only_ply, np.zeros((0, 3)), joint_xyz_cam, joint_cols)
-    print(f"Saved raw joints (camera coords) to {joints_cam_only_ply}")
-
-    # Save camera-to-world transformation matrix
-    cam_to_world_mat = cam_ext
-    world_to_camera_mat = np.linalg.inv(cam_ext)
-    transform_json = out_dir / f"{seq_id}_cam_to_world.json"
-    transform_data = {
-        "frame_idx": frame_idx,
-        "cam_ext": cam_ext.tolist(),
-        "cam_to_world": cam_to_world_mat.tolist(),
-        "world_to_camera": world_to_camera_mat.tolist(),
-        "description": "cam_ext/cam_to_world are ARKit camera->world; world_to_camera is the inverse.",
-    }
-    with transform_json.open("w") as f:
-        json.dump(transform_data, f, indent=2)
-    print(f"Saved camera-to-world transform to {transform_json}")
+        cloud_mesh_joint_world_ply = out_dir / f"{seq_id}_cloud_mesh_joint_world.ply"
+        save_combined_ply(
+            cloud_mesh_joint_world_ply,
+            mesh_xyz_world,
+            joints_world,
+            joint_cols,
+            scene_xyz,
+            scene_col=(160, 160, 160),
+            gs_col=(255, 255, 0),
+        )
+        print(f"Saved DepthAnything cloud + mesh + joints (world coords) to {cloud_mesh_joint_world_ply}")
 
 
 if __name__ == "__main__":
@@ -366,6 +375,12 @@ if __name__ == "__main__":
         type=str,
         required=True,
         help="Path to separating_idcs JSON (e.g., dataset/EGODEX_HANDS/separating_idcs/basic_pick_place_0.json)",
+    )
+    parser.add_argument(
+        "--seq_name",
+        type=str,
+        default="",
+        help="Override sequence name used for saving outputs; defaults to meta['sequence_name'] or the meta filename stem.",
     )
     parser.add_argument(
         "--gaussian_ply",

@@ -66,6 +66,20 @@ def _load_meta(meta_path: Path) -> dict:
         return json.load(f)
 
 
+def _resolve_seq_name(meta: dict, meta_path: Path, override: str = "") -> str:
+    candidates = [
+        override,
+        meta.get("sequence_name"),
+        meta.get("sequence"),
+        meta.get("seq_name"),
+        meta.get("seq_id"),
+    ]
+    for cand in candidates:
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return meta_path.stem
+
+
 def _get_transition_frame_idx(meta: dict) -> int | None:
     """Return transition frame index in original fps (non-downsampled)."""
     idx = meta.get("transition_frame_idx")
@@ -88,10 +102,18 @@ def _discover_mask_indices(mask_dir: Path, seq_id: str) -> List[int]:
     """Find frame indices from mask filenames like {seq_id}_frame00012_mask.png."""
     pattern = re.compile(rf"{re.escape(seq_id)}_frame(\d+)_mask\.png$")
     indices: List[int] = []
-    for path in sorted(mask_dir.glob(f"{seq_id}_frame*_mask.png")):
-        m = pattern.search(path.name)
-        if m:
-            indices.append(int(m.group(1)))
+    search_dirs = [mask_dir / seq_id, mask_dir]
+    seen = set()
+    for base in search_dirs:
+        if not base.exists():
+            continue
+        for path in sorted(base.glob(f"{seq_id}_frame*_mask.png")):
+            m = pattern.search(path.name)
+            if m:
+                idx = int(m.group(1))
+                if idx not in seen:
+                    indices.append(idx)
+                    seen.add(idx)
     return sorted(set(indices))
 
 
@@ -102,9 +124,12 @@ def _load_masks(
     masks: Dict[int, np.ndarray] = {}
     skipped: List[int] = []
     for idx in frame_indices:
-        mask_path = mask_dir / f"{seq_id}_frame{idx:05d}_mask.png"
+        # Prefer seq-specific directory, fall back to flat structure for backward compatibility.
+        mask_path_seq = mask_dir / seq_id / f"{seq_id}_frame{idx:05d}_mask.png"
+        mask_path_flat = mask_dir / f"{seq_id}_frame{idx:05d}_mask.png"
+        mask_path = mask_path_seq if mask_path_seq.exists() else mask_path_flat
         if not mask_path.exists():
-            raise FileNotFoundError(f"Missing mask for frame {idx}: {mask_path}")
+            raise FileNotFoundError(f"Missing mask for frame {idx}: {mask_path_seq} or {mask_path_flat}")
         mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
         if mask is None:
             raise RuntimeError(f"Failed to read mask {mask_path}")
@@ -244,28 +269,6 @@ def _cam_to_world(points_cam: np.ndarray, ext_w2c: np.ndarray) -> np.ndarray:
     return world[:, :3]
 
 
-def _cam_to_ref_cam(points_cam: np.ndarray, ext_src_w2c: np.ndarray, ext_ref_w2c: np.ndarray) -> np.ndarray:
-    """Map points from source camera frame to a reference camera frame."""
-    if points_cam.size == 0:
-        return points_cam
-    if ext_src_w2c.shape == (3, 4):
-        ext_src = np.eye(4, dtype=ext_src_w2c.dtype)
-        ext_src[:3, :4] = ext_src_w2c
-    else:
-        ext_src = ext_src_w2c
-    if ext_ref_w2c.shape == (3, 4):
-        ext_ref = np.eye(4, dtype=ext_ref_w2c.dtype)
-        ext_ref[:3, :4] = ext_ref_w2c
-    else:
-        ext_ref = ext_ref_w2c
-    # cam_src -> world -> cam_ref
-    c2w = np.linalg.inv(ext_src)
-    homo = np.concatenate([points_cam, np.ones((points_cam.shape[0], 1), dtype=points_cam.dtype)], axis=1)
-    world = (c2w @ homo.T).T
-    ref = (ext_ref @ world.T).T
-    return ref[:, :3]
-
-
 def _ensure_da3_available() -> None:
     if DepthAnything3 is None:  # pragma: no cover
         raise ImportError(f"Depth-Anything-3 not available: {_da3_err}")
@@ -290,7 +293,7 @@ def main(args: argparse.Namespace) -> None:
 
     meta_path = Path(args.meta_json)
     meta = _load_meta(meta_path)
-    seq_id = meta_path.stem
+    seq_id = _resolve_seq_name(meta, meta_path, args.seq_name)
     transition_frame_idx = _get_transition_frame_idx(meta)
     h5_path = Path(meta.get("hdf5_path", ""))
     if not h5_path.exists():
@@ -300,7 +303,7 @@ def main(args: argparse.Namespace) -> None:
         raise FileNotFoundError(f"Paired MP4 not found: {mp4_path}")
 
     mask_dir = Path(args.mask_dir)
-    out_dir = Path(args.out_dir)
+    out_dir = Path(args.out_dir) / seq_id
     out_dir.mkdir(parents=True, exist_ok=True)
 
     mask_indices = _discover_mask_indices(mask_dir, seq_id)
@@ -359,7 +362,6 @@ def main(args: argparse.Namespace) -> None:
         intrinsics_proc_path = out_dir / f"{seq_id}_intrinsics_proc.npy"
         np.save(intrinsics_proc_path, intrinsics_proc.astype(np.float32))
 
-    merged_points_cam_ref: List[np.ndarray] = []
     merged_points: List[np.ndarray] = []
     merged_points_world: List[np.ndarray] = []
     merged_colors: List[np.ndarray] = []
@@ -373,7 +375,6 @@ def main(args: argparse.Namespace) -> None:
         mask_resized = cv2.resize(masks[frame_idx], (W, H), interpolation=cv2.INTER_NEAREST)
         pts, cols = _depth_to_points(depth, mask_resized, intrinsics_proc[i], frame_bgr=frames_bgr[frame_idx])
         pts_world = _cam_to_world(pts, extrinsics_arr[i])
-        pts_cam_ref = _cam_to_ref_cam(pts, ext_src_w2c=extrinsics_arr[i], ext_ref_w2c=extrinsics_arr[0])
 
         depth_path = out_dir / f"{seq_id}_frame{frame_idx:05d}_depth.npy"
         pc_path = out_dir / f"{seq_id}_frame{frame_idx:05d}_pc_cam.npy"
@@ -404,7 +405,6 @@ def main(args: argparse.Namespace) -> None:
             saved_pointmaps.append(str(pointmap_path))
 
         merged_points.append(pts)
-        merged_points_cam_ref.append(pts_cam_ref)
         merged_points_world.append(pts_world)
         if cols is not None and cols.shape[0] == pts.shape[0]:
             merged_colors.append(cols)
@@ -421,14 +421,6 @@ def main(args: argparse.Namespace) -> None:
         ply_path = out_dir / f"{seq_id}_pc_cam_all.ply"
         _save_ply(ply_path, all_points, all_colors)
 
-        all_points_cam_ref = (
-            np.concatenate(merged_points_cam_ref, axis=0) if len(merged_points_cam_ref) > 1 else merged_points_cam_ref[0]
-        )
-        merged_path_cam_ref = out_dir / f"{seq_id}_pc_cam0_all.npy"
-        np.save(merged_path_cam_ref, all_points_cam_ref.astype(np.float32))
-        ply_path_cam_ref = out_dir / f"{seq_id}_pc_cam0_all.ply"
-        _save_ply(ply_path_cam_ref, all_points_cam_ref, all_colors)
-
         all_points_world = (
             np.concatenate(merged_points_world, axis=0) if len(merged_points_world) > 1 else merged_points_world[0]
         )
@@ -439,8 +431,6 @@ def main(args: argparse.Namespace) -> None:
     else:
         merged_path = None
         ply_path = None
-        merged_path_cam_ref = None
-        ply_path_cam_ref = None
         merged_world_path = None
         ply_world_path = None
 
@@ -467,8 +457,6 @@ def main(args: argparse.Namespace) -> None:
         "pc_paths": saved_pcs,
         "merged_pc": str(merged_path) if merged_path else None,
         "merged_pc_ply": str(ply_path) if ply_path else None,
-        "merged_pc_cam0": str(merged_path_cam_ref) if merged_path_cam_ref else None,
-        "merged_pc_cam0_ply": str(ply_path_cam_ref) if ply_path_cam_ref else None,
         "merged_pc_world": str(merged_world_path) if merged_world_path else None,
         "merged_pc_world_ply": str(ply_world_path) if ply_world_path else None,
         "pointmap_paths": saved_pointmaps or None,
@@ -490,10 +478,6 @@ def main(args: argparse.Namespace) -> None:
         print(f"Merged point cloud (npy): {merged_path}")
     if ply_path:
         print(f"Merged point cloud (ply): {ply_path}")
-    if merged_path_cam_ref:
-        print(f"Merged point cloud (cam0-aligned npy): {merged_path_cam_ref}")
-    if ply_path_cam_ref:
-        print(f"Merged point cloud (cam0-aligned ply): {ply_path_cam_ref}")
     if merged_world_path:
         print(f"Merged point cloud world (npy): {merged_world_path}")
     if ply_world_path:
@@ -511,6 +495,12 @@ if __name__ == "__main__":
         type=str,
         required=True,
         help="Path to separating_idcs JSON (e.g., dataset/EGODEX_HANDS/separating_idcs/basic_pick_place_0.json)",
+    )
+    parser.add_argument(
+        "--seq_name",
+        type=str,
+        default="",
+        help="Override sequence name used for saving outputs; defaults to meta['sequence_name'] or the meta filename stem.",
     )
     parser.add_argument(
         "--mask_dir",

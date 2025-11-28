@@ -72,6 +72,21 @@ def _load_meta(meta_path: Path) -> dict:
         return json.load(f)
 
 
+def _resolve_seq_name(meta: dict, meta_path: Path, override: str = "") -> str:
+    """Return a sequence identifier for naming outputs."""
+    candidates = [
+        override,
+        meta.get("sequence_name"),
+        meta.get("sequence"),
+        meta.get("seq_name"),
+        meta.get("seq_id"),
+    ]
+    for cand in candidates:
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return meta_path.stem
+
+
 def _get_transition_frame_idx(meta: dict) -> Optional[int]:
     """Return transition frame index in original frame rate (not downsampled)."""
     idx = meta.get("transition_frame_idx")
@@ -193,7 +208,7 @@ def _visualize_mask(frame_bgr: np.ndarray, mask: np.ndarray, alpha: float = 0.5)
 def main(args: argparse.Namespace) -> None:
     meta_path = Path(args.meta_json)
     meta = _load_meta(meta_path)
-    seq_id = meta_path.stem
+    seq_id = _resolve_seq_name(meta, meta_path, args.seq_name)
     prompt = _get_prompt(meta, args.prompt)
     transition_frame_idx = _get_transition_frame_idx(meta)
 
@@ -204,7 +219,8 @@ def main(args: argparse.Namespace) -> None:
     if not mp4_path.exists():
         raise FileNotFoundError(f"Paired MP4 not found: {mp4_path}")
 
-    out_dir = Path(args.out_dir)
+    base_out_dir = Path(args.out_dir)
+    out_dir = base_out_dir / seq_id
     out_dir.mkdir(parents=True, exist_ok=True)
     if cv2 is None:  # pragma: no cover
         raise ImportError(f"OpenCV not installed: {_cv2_err}")
@@ -265,6 +281,12 @@ if __name__ == "__main__":
         type=str,
         required=True,
         help="Path to separating_idcs JSON (e.g., dataset/EGODEX_HANDS/separating_idcs/basic_pick_place_0.json)",
+    )
+    parser.add_argument(
+        "--seq_name",
+        type=str,
+        default="",
+        help="Override sequence name used for filenames; defaults to meta['sequence_name'] or the meta filename stem.",
     )
     parser.add_argument(
         "--out_dir",

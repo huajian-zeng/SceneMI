@@ -313,6 +313,9 @@ def process_episode(
         {
             "downsample_step": int(step),
             "transition_frame_idx": int(transition_idx * step),
+            "sequence_name": seq_id,
+            "sequence": hdf5_path.parent.name,
+            "sequence_index": hdf5_path.stem,
         }
     )
     return seq_id, full_seq, grasp_interp, inter_seq, transition_idx, end_idx, meta_info
