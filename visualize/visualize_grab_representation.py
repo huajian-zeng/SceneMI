@@ -36,6 +36,26 @@ from visualize.vis_utils import GENDER_MAP
 torch.set_grad_enabled(False)
 
 
+def get_egodex_to_grab_transform() -> np.ndarray:
+    """Get 3x3 rotation matrix to transform EgoDex coordinates to GRAB coordinates.
+
+    Same transformation as in preprocess_egodex.py:
+    1. Apply rotation from given 4x4 matrix (Y->Z, Z->-Y, i.e., 90 deg around X)
+    2. Then rotate 180 degrees around Z axis
+    """
+    R_first = np.array([
+        [1.0,  0.0,  0.0],
+        [0.0,  0.0, -1.0],
+        [0.0,  1.0,  0.0],
+    ], dtype=np.float32)
+    R_z_180 = np.array([
+        [-1.0,  0.0,  0.0],
+        [ 0.0, -1.0,  0.0],
+        [ 0.0,  0.0,  1.0],
+    ], dtype=np.float32)
+    return R_z_180 @ R_first
+
+
 def load_name_map(path: Path) -> Dict[str, str]:
     mapping: Dict[str, str] = {}
     if not path.exists():
@@ -176,12 +196,16 @@ def main(args: argparse.Namespace):
     obj_base_vertices = np.asarray(obj_tm.vertices)
     obj_faces = np.asarray(obj_tm.faces, dtype=np.int32)
 
-    # For EgoDex: center the mesh since representation uses anchored coordinates
-    # The preprocessing stores obj_pos = centroid - anchor, so mesh needs to be centered
+    # For EgoDex: apply coordinate transform and center the mesh
+    # The preprocessing transforms coordinates and stores obj_pos = centroid - anchor
     if dataset_type == "egodex":
-        mesh_centroid = obj_tm.centroid.copy()
+        # Apply same coordinate transformation as in preprocessing
+        coord_transform = get_egodex_to_grab_transform()
+        obj_base_vertices = obj_base_vertices @ coord_transform.T
+        # Center the mesh (preprocessing uses centroid as anchor)
+        mesh_centroid = obj_base_vertices.mean(axis=0)
         obj_base_vertices = obj_base_vertices - mesh_centroid
-        print(f"Centered EgoDex mesh (original centroid: {mesh_centroid})")
+        print(f"Transformed and centered EgoDex mesh")
 
     # Load hand templates based on dataset type
     left_template: Optional[np.ndarray] = None

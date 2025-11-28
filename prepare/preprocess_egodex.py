@@ -36,6 +36,50 @@ import smplx
 from tqdm import tqdm
 
 
+def get_egodex_to_grab_transform() -> np.ndarray:
+    """Get 3x3 rotation matrix to transform EgoDex coordinates to GRAB coordinates.
+
+    EgoDex coordinate system needs:
+    1. Apply rotation from given 4x4 matrix (Y->Z, Z->-Y, i.e., 90 deg around X)
+    2. Then rotate 180 degrees around Z axis
+    """
+    # First transformation from the given 4x4 matrix (extract 3x3 rotation)
+    # [1, 0, 0; 0, 0, -1; 0, 1, 0] which is 90 deg rotation around X
+    R_first = np.array([
+        [1.0,  0.0,  0.0],
+        [0.0,  0.0, -1.0],
+        [0.0,  1.0,  0.0],
+    ], dtype=np.float32)
+
+    # Second transformation: 180 deg rotation around Z
+    R_z_180 = np.array([
+        [-1.0,  0.0,  0.0],
+        [ 0.0, -1.0,  0.0],
+        [ 0.0,  0.0,  1.0],
+    ], dtype=np.float32)
+
+    # Combined: first R_first, then R_z_180
+    return R_z_180 @ R_first
+
+
+# Global coordinate transformation matrix
+EGODEX_TO_GRAB_TRANSFORM = get_egodex_to_grab_transform()
+
+
+def transform_points(points: np.ndarray, R_mat: np.ndarray) -> np.ndarray:
+    """Transform points by rotation matrix. Points shape: (..., 3)"""
+    return points @ R_mat.T
+
+
+def transform_rotation_matrix(rot: np.ndarray, R_mat: np.ndarray) -> np.ndarray:
+    """Transform a rotation matrix to new coordinate system.
+
+    If rot transforms vectors in old system, the new rotation in new system is:
+    R_mat @ rot @ R_mat.T
+    """
+    return R_mat @ rot @ R_mat.T
+
+
 def axis_to_rot6d(rotvec: np.ndarray) -> np.ndarray:
     """Convert axis-angle to 6D rotation representation."""
     mats = R.from_rotvec(rotvec).as_matrix()
@@ -138,24 +182,43 @@ MANO_FINGERTIP_VERTICES = [333, 444, 555, 672, 745]  # index, middle, pinky, rin
 
 
 def load_egodex_joints(h5_path: Path, frame_indices: np.ndarray, joint_names: List[str]) -> np.ndarray:
-    """Load joint positions from EgoDex HDF5 for specified frames."""
+    """Load joint positions from EgoDex HDF5 for specified frames.
+
+    Applies coordinate transformation from EgoDex to GRAB coordinate system.
+    """
     with h5py.File(h5_path, 'r') as root:
         positions = []
         for name in joint_names:
             tf = root[f'/transforms/{name}'][frame_indices]  # (T, 4, 4)
             pos = tf[:, :3, 3]
             positions.append(pos)
-    return np.stack(positions, axis=1)  # (T, J, 3)
+    joints = np.stack(positions, axis=1)  # (T, J, 3)
+    # Apply coordinate transformation
+    joints = transform_points(joints, EGODEX_TO_GRAB_TRANSFORM)
+    return joints
 
 
 def load_egodex_transforms(h5_path: Path, frame_indices: np.ndarray, joint_names: List[str]) -> np.ndarray:
-    """Load full 4x4 transforms from EgoDex HDF5."""
+    """Load full 4x4 transforms from EgoDex HDF5.
+
+    Applies coordinate transformation from EgoDex to GRAB coordinate system.
+    """
     with h5py.File(h5_path, 'r') as root:
         transforms = []
         for name in joint_names:
             tf = root[f'/transforms/{name}'][frame_indices]
             transforms.append(tf)
-    return np.stack(transforms, axis=1)  # (T, J, 4, 4)
+    tfs = np.stack(transforms, axis=1)  # (T, J, 4, 4)
+
+    # Apply coordinate transformation to each 4x4 transform
+    T, J = tfs.shape[:2]
+    for t in range(T):
+        for j in range(J):
+            # Transform position
+            tfs[t, j, :3, 3] = transform_points(tfs[t, j, :3, 3], EGODEX_TO_GRAB_TRANSFORM)
+            # Transform rotation
+            tfs[t, j, :3, :3] = transform_rotation_matrix(tfs[t, j, :3, :3], EGODEX_TO_GRAB_TRANSFORM)
+    return tfs
 
 
 class MANOFitter(nn.Module):
@@ -427,9 +490,11 @@ def load_object_mesh(mesh_dir: Path, seq_id: str) -> Tuple[trimesh.Trimesh, np.n
     """
     Load object mesh and its world pose from the SAM-3D pipeline output.
 
+    Applies coordinate transformation from EgoDex to GRAB coordinate system.
+
     Returns:
-        mesh: Trimesh object in canonical frame
-        obj_pos: (3,) position in world frame
+        mesh: Trimesh object in canonical frame (transformed to GRAB coords)
+        obj_pos: (3,) position in world frame (transformed)
         obj_rot: (3, 3) rotation matrix
 
     Raises:
@@ -445,6 +510,10 @@ def load_object_mesh(mesh_dir: Path, seq_id: str) -> Tuple[trimesh.Trimesh, np.n
         if path.exists():
             mesh = trimesh.load(path, process=False)
             print(f'Loaded object mesh from {path}')
+
+            # Apply coordinate transformation to mesh vertices
+            mesh.vertices = transform_points(np.asarray(mesh.vertices), EGODEX_TO_GRAB_TRANSFORM)
+
             # Object is static, so position is mesh centroid and rotation is identity
             obj_pos = mesh.centroid.copy()
             obj_rot = np.eye(3)
