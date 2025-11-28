@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """
-Visualize a GRAB DiffH2O representation with hand meshes, the object mesh,
+Visualize a GRAB or EgoDex DiffH2O representation with hand meshes, the object mesh,
 and world/object coordinate frames overlaid.
+
+Supports two dataset types:
+- GRAB: Uses file_names.txt mapping, subject-specific hand templates
+- EgoDex: Uses sequence name directly, generic MANO, mesh from meshes_pointmap
 
 Controls (Viser web UI - use buttons/slider in browser):
 - Prev (B) / Next (N) buttons: previous / next frame
@@ -16,7 +20,7 @@ import argparse
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import smplx
@@ -34,6 +38,8 @@ torch.set_grad_enabled(False)
 
 def load_name_map(path: Path) -> Dict[str, str]:
     mapping: Dict[str, str] = {}
+    if not path.exists():
+        return mapping
     with path.open("r") as f:
         for line in f:
             seq_id, name = line.strip().split(",", 1)
@@ -41,7 +47,8 @@ def load_name_map(path: Path) -> Dict[str, str]:
     return mapping
 
 
-def parse_seq_info(seq_id: str, mapping: Dict[str, str]) -> Tuple[str, str, str]:
+def parse_seq_info_grab(seq_id: str, mapping: Dict[str, str]) -> Tuple[str, str, str]:
+    """Parse sequence info for GRAB dataset."""
     if seq_id not in mapping:
         raise KeyError(f"Sequence id {seq_id} not found in the mapping file")
     seq_name = mapping[seq_id]
@@ -51,7 +58,18 @@ def parse_seq_info(seq_id: str, mapping: Dict[str, str]) -> Tuple[str, str, str]
     return seq_name, subject, obj_name
 
 
-def make_mano(model_path: Path, is_rhand: bool, template: np.ndarray, num_pca: int):
+def parse_seq_info_egodex(seq_id: str) -> Tuple[str, None, str]:
+    """Parse sequence info for EgoDex dataset (no subject, seq_name is the id)."""
+    return seq_id, None, seq_id
+
+
+def make_mano(
+    model_path: Path,
+    is_rhand: bool,
+    template: Optional[np.ndarray],
+    num_pca: int,
+):
+    """Create MANO hand model with optional custom template."""
     layer = smplx.create(
         model_path,
         model_type="mano",
@@ -76,13 +94,24 @@ def build_hand_vertices(
     base_joint: np.ndarray,
     pca_pose: np.ndarray,
     global_rot6d: np.ndarray,
-    wrist_pos: np.ndarray,
+    pos: np.ndarray,
+    pos_is_transl: bool = False,
 ):
+    """Build hand mesh vertices from MANO parameters.
+
+    Args:
+        pos: Either wrist position (GRAB) or transl value (EgoDex).
+        pos_is_transl: If True, pos is used directly as transl (for EgoDex).
+                       If False, transl is computed as pos - base_joint (for GRAB).
+    """
     rot_mat = rotation_6d_to_matrix(
         torch.tensor(global_rot6d, dtype=torch.float32).view(1, 6)
     )[0].numpy()
     rot_vec = R.from_matrix(rot_mat).as_rotvec().astype(np.float32)
-    transl = (wrist_pos - base_joint).astype(np.float32)
+    if pos_is_transl:
+        transl = pos.astype(np.float32)
+    else:
+        transl = (pos - base_joint).astype(np.float32)
     output = layer(
         hand_pose=torch.tensor(pca_pose, dtype=torch.float32).view(1, -1),
         global_orient=torch.tensor(rot_vec, dtype=torch.float32).view(1, 3),
@@ -92,6 +121,7 @@ def build_hand_vertices(
 
 
 def main(args: argparse.Namespace):
+    dataset_type = args.dataset.lower()
     data_root = Path(args.data_root)
     seq_root = data_root / args.data_repr
 
@@ -101,9 +131,18 @@ def main(args: argparse.Namespace):
     if not seq_path.exists():
         raise FileNotFoundError(f"Cannot find sequence file: {seq_path}")
 
-    mapping = load_name_map(Path(args.file_names))
     seq_id = seq_path.stem
-    seq_name, subject, obj_name = parse_seq_info(seq_id, mapping)
+
+    # Parse sequence info based on dataset type
+    if dataset_type == "grab":
+        mapping = load_name_map(Path(args.file_names))
+        seq_name, subject, obj_name = parse_seq_info_grab(seq_id, mapping)
+    elif dataset_type == "egodex":
+        seq_name, subject, obj_name = parse_seq_info_egodex(seq_id)
+    else:
+        raise ValueError(f"Unknown dataset type: {dataset_type}. Use 'grab' or 'egodex'.")
+
+    print(f"Dataset: {dataset_type}, Sequence: {seq_name}")
 
     data = np.load(seq_path)
     if data.shape[1] != 117:
@@ -123,20 +162,42 @@ def main(args: argparse.Namespace):
     )
 
     assets_root = Path(args.assets_root)
-    obj_mesh_path = assets_root / "contact_meshes" / f"{obj_name}.ply"
+
+    # Load object mesh based on dataset type
+    if dataset_type == "grab":
+        obj_mesh_path = assets_root / "contact_meshes" / f"{obj_name}.ply"
+    elif dataset_type == "egodex":
+        # EgoDex object meshes are in meshes_pointmap folder
+        obj_mesh_path = data_root / "meshes_pointmap" / seq_name / f"{seq_name}_mesh_world.ply"
+
     if not obj_mesh_path.exists():
         raise FileNotFoundError(f"Object mesh not found at {obj_mesh_path}")
     obj_tm = trimesh.load(obj_mesh_path, process=False)
     obj_base_vertices = np.asarray(obj_tm.vertices)
     obj_faces = np.asarray(obj_tm.faces, dtype=np.int32)
 
-    gender = GENDER_MAP.get(subject, "neutral")
-    left_template = trimesh.load(
-        assets_root / gender / f"{subject}_lhand.ply", process=False
-    ).vertices
-    right_template = trimesh.load(
-        assets_root / gender / f"{subject}_rhand.ply", process=False
-    ).vertices
+    # For EgoDex: center the mesh since representation uses anchored coordinates
+    # The preprocessing stores obj_pos = centroid - anchor, so mesh needs to be centered
+    if dataset_type == "egodex":
+        mesh_centroid = obj_tm.centroid.copy()
+        obj_base_vertices = obj_base_vertices - mesh_centroid
+        print(f"Centered EgoDex mesh (original centroid: {mesh_centroid})")
+
+    # Load hand templates based on dataset type
+    left_template: Optional[np.ndarray] = None
+    right_template: Optional[np.ndarray] = None
+
+    if dataset_type == "grab" and subject is not None:
+        # GRAB: use subject-specific hand templates
+        gender = GENDER_MAP.get(subject, "neutral")
+        left_template_path = assets_root / gender / f"{subject}_lhand.ply"
+        right_template_path = assets_root / gender / f"{subject}_rhand.ply"
+        if left_template_path.exists() and right_template_path.exists():
+            left_template = trimesh.load(left_template_path, process=False).vertices
+            right_template = trimesh.load(right_template_path, process=False).vertices
+        else:
+            print(f"Warning: Subject templates not found, using generic MANO")
+    # EgoDex: use generic MANO (templates remain None)
 
     mano_root = Path(args.mano_root)
     mano_l, base_joint_l, faces_l = make_mano(
@@ -145,6 +206,9 @@ def main(args: argparse.Namespace):
     mano_r, base_joint_r, faces_r = make_mano(
         mano_root, is_rhand=True, template=right_template, num_pca=right_pca.shape[1]
     )
+
+    # For EgoDex: positions are stored as transl values, not wrist positions
+    pos_is_transl = (dataset_type == "egodex")
 
     start_idx = min(max(args.frame, 0), len(data) - 1)
 
@@ -162,6 +226,7 @@ def main(args: argparse.Namespace):
             left_pca[start_idx],
             left_rot6d[start_idx],
             left_pos[start_idx],
+            pos_is_transl=pos_is_transl,
         ),
         faces=faces_l,
         color=(220, 120, 120),
@@ -174,6 +239,7 @@ def main(args: argparse.Namespace):
             right_pca[start_idx],
             right_rot6d[start_idx],
             right_pos[start_idx],
+            pos_is_transl=pos_is_transl,
         ),
         faces=faces_r,
         color=(120, 120, 220),
@@ -227,10 +293,12 @@ def main(args: argparse.Namespace):
         state["idx"] = idx % len(data)
         i = state["idx"]
         left_mesh.vertices = build_hand_vertices(
-            mano_l, base_joint_l, left_pca[i], left_rot6d[i], left_pos[i]
+            mano_l, base_joint_l, left_pca[i], left_rot6d[i], left_pos[i],
+            pos_is_transl=pos_is_transl,
         )
         right_mesh.vertices = build_hand_vertices(
-            mano_r, base_joint_r, right_pca[i], right_rot6d[i], right_pos[i]
+            mano_r, base_joint_r, right_pca[i], right_rot6d[i], right_pos[i],
+            pos_is_transl=pos_is_transl,
         )
         obj_mesh.vertices = obj_base_vertices @ obj_rot[i] + obj_pos[i]
         obj_axis.wxyz = tf.SO3.from_matrix(obj_rot[i]).wxyz
@@ -296,7 +364,14 @@ def main(args: argparse.Namespace):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Visualize a GRAB representation frame-by-frame."
+        description="Visualize a GRAB or EgoDex representation frame-by-frame."
+    )
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="grab",
+        choices=["grab", "egodex"],
+        help="Dataset type: 'grab' or 'egodex'.",
     )
     parser.add_argument(
         "--seq_path",
@@ -307,8 +382,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data_root",
         type=str,
-        default="dataset/GRAB_HANDS",
-        help="Root folder containing the representation subfolder.",
+        default=None,
+        help="Root folder containing the representation subfolder. "
+             "Defaults to 'dataset/GRAB_HANDS' for grab, 'dataset/EGODEX_HANDS' for egodex.",
     )
     parser.add_argument(
         "--data_repr",
@@ -320,7 +396,7 @@ if __name__ == "__main__":
         "--file_names",
         type=str,
         default="dataset/file_names.txt",
-        help="Mapping file from sequence id to GRAB sequence name.",
+        help="Mapping file from sequence id to GRAB sequence name (GRAB only).",
     )
     parser.add_argument(
         "--assets_root",
@@ -359,4 +435,13 @@ if __name__ == "__main__":
         help="Port for the Viser server.",
     )
 
-    main(parser.parse_args())
+    args = parser.parse_args()
+
+    # Set default data_root based on dataset type if not specified
+    if args.data_root is None:
+        if args.dataset == "grab":
+            args.data_root = "dataset/GRAB_HANDS"
+        elif args.dataset == "egodex":
+            args.data_root = "dataset/EGODEX_HANDS"
+
+    main(args)
