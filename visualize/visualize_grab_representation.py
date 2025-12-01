@@ -174,6 +174,8 @@ def main(args: argparse.Namespace):
     right_pca = data[:, 36:60]
     left_rot6d = data[:, 30:36]
     right_rot6d = data[:, 60:66]
+    left_sdf = data[:, 66:87]
+    right_sdf = data[:, 87:108]
     obj_pos = data[:, 108:111]
     obj_rot = (
         rotation_6d_to_matrix(torch.tensor(data[:, 111:], dtype=torch.float32))
@@ -305,10 +307,13 @@ def main(args: argparse.Namespace):
 
     def log_frame(idx: int):
         euler = R.from_matrix(obj_rot[idx]).as_euler("xyz", degrees=True)
+        left_sdf_min = left_sdf[idx, :16].min()
+        right_sdf_min = right_sdf[idx, :16].min() # mano return 16 joints, no finger tips
         print(
             f"[Frame {idx+1}/{len(data)}] "
             f"left {left_pos[idx].round(3)}, right {right_pos[idx].round(3)}, "
-            f"obj {obj_pos[idx].round(3)}, obj_rot_xyz(deg) {np.round(euler, 1)}"
+            f"obj {obj_pos[idx].round(3)}, obj_rot_xyz(deg) {np.round(euler, 1)}, "
+            f"left_sdf_min {left_sdf_min:.4f}, right_sdf_min {right_sdf_min:.4f}"
         )
 
     updating_slider = threading.Lock()

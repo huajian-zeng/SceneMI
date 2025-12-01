@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Compute metric depth for EgoDex frames with Depth-Anything-3, optionally exporting a
-first-frame pointmap for masked regions.
+Compute metric depth for EgoDex frames with Depth-Anything-3, then lift masked regions
+to camera-frame point clouds.
 
 Default behavior:
 - Discover 8 segmentation masks produced by run_sam3_seg.py (0 -> transition range).
 - Skip frames without usable masks (empty masks are ignored).
 - Read RGB frames + ARKit intrinsics/extrinsics from the paired HDF5/MP4.
-- Run Depth-Anything-3 with provided intrinsics/extrinsics for metric depth (not persisted).
-- (Optional) With --save_pointmaps, export only the first frame's dense pointmap (HxWx3) using provided
-  intrinsics (ARKit by default) for SAM-3D pointmap inference. Depth/point clouds/masks are not saved.
+- Run Depth-Anything-3 with provided intrinsics/extrinsics for metric depth.
+- Project masked pixels to a camera-frame point cloud and save per-frame + merged results.
+- (Optional) With --save_pointmaps, also export dense pointmaps (HxWx3) using provided
+  intrinsics (ARKit by default) for SAM-3D pointmap inference.
 
 Example:
   python prepare/run_depthanything_pointcloud.py \\
@@ -361,14 +362,31 @@ def main(args: argparse.Namespace) -> None:
         intrinsics_proc_path = out_dir / f"{seq_id}_intrinsics_proc.npy"
         np.save(intrinsics_proc_path, intrinsics_proc.astype(np.float32))
 
+    merged_points: List[np.ndarray] = []
+    merged_points_world: List[np.ndarray] = []
+    merged_colors: List[np.ndarray] = []
+    saved_depths: List[str] = []
+    saved_pcs: List[str] = []
     saved_pointmaps: List[str] = []
 
-    if args.save_pointmaps:
-        for i, frame_idx in enumerate(mask_indices):
-            depth = depths[i]
-            H, W = depth.shape
-            mask_resized = cv2.resize(masks[frame_idx], (W, H), interpolation=cv2.INTER_NEAREST)
+    for i, frame_idx in enumerate(mask_indices):
+        depth = depths[i]
+        H, W = depth.shape
+        mask_resized = cv2.resize(masks[frame_idx], (W, H), interpolation=cv2.INTER_NEAREST)
+        pts, cols = _depth_to_points(depth, mask_resized, intrinsics_proc[i], frame_bgr=frames_bgr[frame_idx])
+        pts_world = _cam_to_world(pts, extrinsics_arr[i])
 
+        depth_path = out_dir / f"{seq_id}_frame{frame_idx:05d}_depth.npy"
+        pc_path = out_dir / f"{seq_id}_frame{frame_idx:05d}_pc_cam.npy"
+        pc_world_path = out_dir / f"{seq_id}_frame{frame_idx:05d}_pc_world.npy"
+        mask_proc_path = out_dir / f"{seq_id}_frame{frame_idx:05d}_mask_proc.png"
+
+        np.save(depth_path, depth.astype(np.float32))
+        np.save(pc_path, pts.astype(np.float32))
+        np.save(pc_world_path, pts_world.astype(np.float32))
+        cv2.imwrite(str(mask_proc_path), (mask_resized > 0).astype(np.uint8) * 255)
+
+        if args.save_pointmaps:
             if args.pointmap_intrinsics_source == "prediction":
                 intr_for_pm = intrinsics_proc[i]
             else:
@@ -385,7 +403,36 @@ def main(args: argparse.Namespace) -> None:
             pointmap_path = out_dir / f"{seq_id}_frame{frame_idx:05d}_pointmap.npy"
             np.save(pointmap_path, pointmap.astype(np.float32))
             saved_pointmaps.append(str(pointmap_path))
-            break  # only first frame is saved
+
+        merged_points.append(pts)
+        merged_points_world.append(pts_world)
+        if cols is not None and cols.shape[0] == pts.shape[0]:
+            merged_colors.append(cols)
+        saved_depths.append(str(depth_path))
+        saved_pcs.append(str(pc_path))
+
+    if merged_points:
+        all_points = np.concatenate(merged_points, axis=0) if len(merged_points) > 1 else merged_points[0]
+        merged_path = out_dir / f"{seq_id}_pc_cam_all.npy"
+        np.save(merged_path, all_points.astype(np.float32))
+        all_colors = (
+            np.concatenate(merged_colors, axis=0) if merged_colors and len(merged_colors) > 1 else (merged_colors[0] if merged_colors else None)
+        )
+        ply_path = out_dir / f"{seq_id}_pc_cam_all.ply"
+        _save_ply(ply_path, all_points, all_colors)
+
+        all_points_world = (
+            np.concatenate(merged_points_world, axis=0) if len(merged_points_world) > 1 else merged_points_world[0]
+        )
+        merged_world_path = out_dir / f"{seq_id}_pc_world_all.npy"
+        np.save(merged_world_path, all_points_world.astype(np.float32))
+        ply_world_path = out_dir / f"{seq_id}_pc_world_all.ply"
+        _save_ply(ply_world_path, all_points_world, all_colors)
+    else:
+        merged_path = None
+        ply_path = None
+        merged_world_path = None
+        ply_world_path = None
 
     sf = getattr(prediction, "scale_factor", None)
     if isinstance(sf, torch.Tensor):
@@ -406,6 +453,12 @@ def main(args: argparse.Namespace) -> None:
         "frame_indices": mask_indices,
         "is_metric": bool(getattr(prediction, "is_metric", 0)),
         "scale_factor": sf_val,
+        "depth_paths": saved_depths,
+        "pc_paths": saved_pcs,
+        "merged_pc": str(merged_path) if merged_path else None,
+        "merged_pc_ply": str(ply_path) if ply_path else None,
+        "merged_pc_world": str(merged_world_path) if merged_world_path else None,
+        "merged_pc_world_ply": str(ply_world_path) if ply_world_path else None,
         "pointmap_paths": saved_pointmaps or None,
         "pointmap_intrinsics_source": args.pointmap_intrinsics_source,
         "intrinsics_proc_path": str(intrinsics_proc_path) if intrinsics_proc_path else None,
@@ -417,15 +470,25 @@ def main(args: argparse.Namespace) -> None:
 
     print(f"Processed seq {seq_id} with Depth-Anything-3 ({args.model_name}) on device={device}")
     print(f"Frames: {mask_indices} (transition={transition_frame_idx})")
+    print(f"Depth saved: {len(saved_depths)} files -> e.g., {saved_depths[0] if saved_depths else 'N/A'}")
+    print(f"Point clouds saved: {len(saved_pcs)} files -> e.g., {saved_pcs[0] if saved_pcs else 'N/A'}")
     if saved_pointmaps:
         print(f"Pointmaps saved: {len(saved_pointmaps)} files -> e.g., {saved_pointmaps[0]}")
+    if merged_path:
+        print(f"Merged point cloud (npy): {merged_path}")
+    if ply_path:
+        print(f"Merged point cloud (ply): {ply_path}")
+    if merged_world_path:
+        print(f"Merged point cloud world (npy): {merged_world_path}")
+    if ply_world_path:
+        print(f"Merged point cloud world (ply): {ply_world_path}")
     if glb_dir:
         print(f"Depth-Anything glb (with camera wireframes): {glb_dir}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Use Depth-Anything-3 to get metric depth for segmented EgoDex frames and optionally save a first-frame pointmap."
+        description="Use Depth-Anything-3 to get metric depth for segmented EgoDex frames and lift to camera-frame point clouds."
     )
     parser.add_argument(
         "--meta_json",
@@ -449,7 +512,7 @@ if __name__ == "__main__":
         "--out_dir",
         type=str,
         default="dataset/EGODEX_HANDS/depthanything",
-        help="Directory to save outputs (summary, optional pointmap, intrinsics, glb)",
+        help="Directory to save depth maps, processed masks, and point clouds",
     )
     parser.add_argument(
         "--model_name",
@@ -490,7 +553,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--save_pointmaps",
         action="store_true",
-        help="Save the first frame's dense HxWx3 pointmap (camera frame); useful for SAM-3D pointmap inference.",
+        help="Save dense HxWx3 pointmaps (camera frame) alongside depth/point clouds (useful for SAM-3D pointmap inference).",
     )
     parser.add_argument(
         "--pointmap_intrinsics_source",

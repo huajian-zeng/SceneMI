@@ -517,6 +517,10 @@ def load_object_mesh(mesh_dir: Path, seq_id: str) -> Tuple[trimesh.Trimesh, np.n
             # Object is static, so position is mesh centroid and rotation is identity
             obj_pos = mesh.centroid.copy()
             obj_rot = np.eye(3)
+
+            # Center mesh at origin (required for SDF computation)
+            mesh.vertices = mesh.vertices - obj_pos
+
             return mesh, obj_pos, obj_rot
 
     raise FileNotFoundError(f'Object mesh not found for {seq_id}. Run SAM-3D pipeline first.')
