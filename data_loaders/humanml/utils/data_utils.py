@@ -12,6 +12,25 @@ REPRESENTATION_IDCS = {
     "object_pose": (108, 117),
 }
 
+# Simplified 27-dim representation: hand xyz + rotation + object xyz + rotation
+# Layout: [left_pos(3), right_pos(3), left_orient(6), right_orient(6), obj_pose(9)] = 27 dims
+REPRESENTATION_IDCS_SIMPLE = {
+    "pos_left": (0, 3),
+    "pos_right": (3, 6),
+    "global_orient_l": (6, 12),
+    "global_orient_r": (12, 18),
+    "object_pose": (18, 27),
+}
+
+# Indices to extract from 117-dim to create 27-dim
+SIMPLE_REPR_INDICES = [
+    0, 1, 2,           # pos_left (3)
+    3, 4, 5,           # pos_right (3)
+    30, 31, 32, 33, 34, 35,  # global_orient_l (6)
+    60, 61, 62, 63, 64, 65,  # global_orient_r (6)
+    108, 109, 110, 111, 112, 113, 114, 115, 116,  # object_pose (9)
+]
+
 OBJECT_LIST = ['cylinderlarge', 'mug', 'elephant', 'hand', 'cubelarge', 'stanfordbunny', 'airplane', 'alarmclock', 'banana', 'body', 'bowl', 'cubesmall', 'cup', 'doorknob', 'cubemedium',
              'eyeglasses', 'flashlight', 'flute', 'gamecontroller', 'hammer', 'headphones', 'knife', 'lightbulb', 'mouse', 'phone', 'piggybank', 'pyramidlarge', 'pyramidsmall', 'pyramidmedium',
              'duck', 'scissors', 'spherelarge', 'spheresmall', 'stamp', 'stapler', 'table', 'teapot', 'toruslarge', 'torussmall', 'train', 'watch', 'cylindersmall', 'waterbottle', 'torusmedium',
