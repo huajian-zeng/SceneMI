@@ -119,7 +119,13 @@ class FlowMatching:
         model_kwargs: Optional[dict] = None,
         device: Optional[torch.device] = None,
         progress: bool = False,
-    ) -> torch.Tensor:
+        # DDPM compatibility args (ignored for Flow Matching)
+        skip_timesteps: int = 0,
+        init_image: Optional[torch.Tensor] = None,
+        dump_steps: Optional[list] = None,
+        const_noise: bool = False,
+        cond_fn: Optional[Callable] = None,
+    ) -> list:
         """Generate samples using Euler ODE integration.
 
         Args:
@@ -130,9 +136,14 @@ class FlowMatching:
             model_kwargs: Conditioning information
             device: Device to run on
             progress: Whether to show progress bar
+            skip_timesteps: (DDPM compat, ignored)
+            init_image: (DDPM compat, ignored)
+            dump_steps: (DDPM compat, ignored)
+            const_noise: (DDPM compat, ignored)
+            cond_fn: Optional guidance function
 
         Returns:
-            Generated samples
+            List containing final sample (for DDPM compatibility)
         """
         if device is None:
             device = next(model.parameters()).device
@@ -165,6 +176,13 @@ class FlowMatching:
             # Predict velocity
             v = model(x, t_batch, **model_kwargs)
 
+            # Optional: apply guidance
+            if cond_fn is not None:
+                # Guidance modifies the velocity
+                grad = cond_fn(x, t_batch, **model_kwargs)
+                if grad is not None:
+                    v = v + grad
+
             # Euler step: x = x - dt * v
             x = x - dt.view(-1, 1, 1, 1) * v if x.dim() == 4 else x - dt.view(-1, 1, 1) * v
 
@@ -172,7 +190,8 @@ class FlowMatching:
         if clip_denoised:
             x = x.clamp(-1, 1)
 
-        return x
+        # Return as list for DDPM compatibility
+        return [x]
 
     @torch.no_grad()
     def ddim_sample_loop(

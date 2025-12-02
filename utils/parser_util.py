@@ -513,8 +513,15 @@ def train_args(base_cls=TrainArgs):
         base_cls: The class to use as the base class for the parser.
             You can provide a different set of default values by subclassing TrainArgs.
     """
+    from datetime import datetime
+
     parser = HfArgumentParser(base_cls)
     args: TrainArgs = parser.parse_args_into_dataclasses()[0]
+
+    # Add timestamp to save_dir if enabled
+    if getattr(args, 'add_timestamp', True) and args.save_dir:
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        args.save_dir = f"{args.save_dir}_{timestamp}"
 
     return args
 

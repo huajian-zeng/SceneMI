@@ -128,6 +128,9 @@ class TrainLoop:
         self.use_ddp = False
         self.ddp_model = self.model
 
+        # Track recent checkpoints for cleanup (keep only last 2)
+        self.recent_checkpoints = []
+
     def _init_eval_data_loader(self):
         """Initialize evaluation data loader for validation during training."""
         print("Initializing evaluation data loader...")
@@ -337,12 +340,10 @@ class TrainLoop:
             # Check for improvement and handle early stopping
             self._check_early_stopping(eval_metrics)
 
-            # Save evaluation log
-            log_file = os.path.join(
-                self.save_dir,
-                f'eval_{(self.step + self.resume_step):09d}.log'
-            )
-            with open(log_file, 'w') as f:
+            # Append evaluation log to single file
+            log_file = os.path.join(self.save_dir, 'eval.log')
+            with open(log_file, 'a') as f:
+                f.write(f'\n{"="*60}\n')
                 f.write(f'Step: {self.step + self.resume_step}\n')
                 f.write(f'Best {self.early_stop_metric}: {self.best_metric}\n')
                 f.write(f'Patience counter: {self.patience_counter}/{self.early_stop_patience}\n')
@@ -393,7 +394,7 @@ class TrainLoop:
                 self.should_stop = True
 
     def _save_best_model(self):
-        """Save the current model as the best model."""
+        """Save the current model and optimizer as the best."""
         def del_clip(state_dict):
             clip_weights = [e for e in state_dict.keys() if e.startswith('clip_model.')]
             for e in clip_weights:
@@ -411,12 +412,24 @@ class TrainLoop:
             del_clip(state_dict_avg)
             state_dict = {'model': state_dict, 'model_avg': state_dict_avg}
 
+        # Save best model
         best_model_path = bf.join(self.save_dir, "model_best.pt")
         logger.log(f"Saving best model to {best_model_path}...")
         with bf.BlobFile(best_model_path, "wb") as f:
             torch.save(state_dict, f)
 
-        # Also save best model metadata
+        # Save best optimizer
+        best_opt_path = bf.join(self.save_dir, "opt_best.pt")
+        with bf.BlobFile(best_opt_path, "wb") as f:
+            opt_state = self.opt.state_dict()
+            if self.use_fp16:
+                opt_state = {
+                    'opt': opt_state,
+                    'scaler': self.scaler.state_dict(),
+                }
+            torch.save(opt_state, f)
+
+        # Save best model metadata
         best_meta_path = bf.join(self.save_dir, "model_best_meta.txt")
         with open(best_meta_path, 'w') as f:
             f.write(f'step: {self.step + self.resume_step}\n')
@@ -664,40 +677,38 @@ class TrainLoop:
         return f"model{(self.step+self.resume_step):09d}.pt"
 
     def save(self):
-        def save_checkpoint():
-            def del_clip(state_dict):
-                # Do not save CLIP weights
-                clip_weights = [
-                    e for e in state_dict.keys() if e.startswith('clip_model.')
-                ]
-                for e in clip_weights:
-                    del state_dict[e]
+        def del_clip(state_dict):
+            # Do not save CLIP weights
+            clip_weights = [
+                e for e in state_dict.keys() if e.startswith('clip_model.')
+            ]
+            for e in clip_weights:
+                del state_dict[e]
 
-            if self.use_fp16:
-                state_dict = self.model.state_dict()
-            else:
-                state_dict = self.mp_trainer.master_params_to_state_dict(
-                    self.mp_trainer.master_params)
-            del_clip(state_dict)
+        if self.use_fp16:
+            state_dict = self.model.state_dict()
+        else:
+            state_dict = self.mp_trainer.master_params_to_state_dict(
+                self.mp_trainer.master_params)
+        del_clip(state_dict)
 
-            if self.args.avg_model_beta > 0:
-                # save both the model and the average model
-                state_dict_avg = self.model_avg.state_dict()
-                del_clip(state_dict_avg)
-                state_dict = {'model': state_dict, 'model_avg': state_dict_avg}
+        if self.args.avg_model_beta > 0:
+            # save both the model and the average model
+            state_dict_avg = self.model_avg.state_dict()
+            del_clip(state_dict_avg)
+            state_dict = {'model': state_dict, 'model_avg': state_dict_avg}
 
-            logger.log(f"saving model...")
-            filename = self.ckpt_file_name()
-            with bf.BlobFile(bf.join(self.save_dir, filename), "wb") as f:
-                torch.save(state_dict, f)
+        # Save model checkpoint
+        logger.log(f"saving model...")
+        model_filename = self.ckpt_file_name()
+        model_path = bf.join(self.save_dir, model_filename)
+        with bf.BlobFile(model_path, "wb") as f:
+            torch.save(state_dict, f)
 
-        save_checkpoint()
-
-        with bf.BlobFile(
-                bf.join(self.save_dir,
-                        f"opt{(self.step+self.resume_step):09d}.pt"),
-                "wb",
-        ) as f:
+        # Save optimizer checkpoint
+        opt_filename = f"opt{(self.step+self.resume_step):09d}.pt"
+        opt_path = bf.join(self.save_dir, opt_filename)
+        with bf.BlobFile(opt_path, "wb") as f:
             opt_state = self.opt.state_dict()
             if self.use_fp16:
                 # with fp16 we also save the state dict
@@ -705,8 +716,18 @@ class TrainLoop:
                     'opt': opt_state,
                     'scaler': self.scaler.state_dict(),
                 }
-
             torch.save(opt_state, f)
+
+        # Track and cleanup old checkpoints (keep only last 1)
+        self.recent_checkpoints.append((model_path, opt_path))
+        while len(self.recent_checkpoints) > 1:
+            old_model_path, old_opt_path = self.recent_checkpoints.pop(0)
+            # Only delete if not the best model
+            if bf.exists(old_model_path) and 'best' not in old_model_path:
+                logger.log(f"removing old checkpoint: {old_model_path}")
+                bf.remove(old_model_path)
+            if bf.exists(old_opt_path) and 'best' not in old_opt_path:
+                bf.remove(old_opt_path)
 
 
 def compute_norms(params):
