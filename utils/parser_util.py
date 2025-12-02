@@ -184,7 +184,7 @@ class TrainingOptions:
     batch_size: int = field(default=64,
                             metadata={"help": "Batch size during training."})
     train_platform_type: str = field(
-        default='TensorboardPlatform',
+        default='WandbPlatform',
         metadata={
             "help":
             "Choose platform to log results. NoPlatform means no logging.",
@@ -227,11 +227,34 @@ class TrainingOptions:
         metadata={
             "help": "If -1, will use all samples in the specified split."
         })
+    early_stop_patience: int = field(
+        default=5,
+        metadata={
+            "help": "Number of evaluations without improvement before stopping. Set to 0 to disable early stopping."
+        })
+    early_stop_metric: str = field(
+        default='mse',
+        metadata={
+            "help": "Metric to monitor for early stopping. Options: mse, diversity, smoothness, gt_correlation"
+        })
+    early_stop_min_delta: float = field(
+        default=0.0,
+        metadata={
+            "help": "Minimum change in monitored metric to qualify as an improvement."
+        })
+    early_stop_mode: str = field(
+        default='min',
+        metadata={
+            "help": "Whether to minimize ('min') or maximize ('max') the early_stop_metric."
+        })
     log_interval: int = field(default=1_000,
                               metadata={"help": "Log losses each N steps"})
     save_interval: int = field(
         default=10_000,
         metadata={"help": "Save checkpoints and run evaluation each N steps"})
+    add_timestamp: bool = field(
+        default=True,
+        metadata={"help": "Add timestamp to save_dir to distinguish different runs."})
     num_steps: int = field(
         default=1_200_000,
         metadata={
