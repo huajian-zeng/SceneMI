@@ -383,6 +383,7 @@ def load_dataset(args, max_frames, n_frames):
         hands_only=args.hands_only,
         obj_only=args.obj_only,
         text_detailed=args.text_detailed,
+        wrist_only=getattr(args, 'wrist_only', False),
     )
     data = get_dataset_loader(conf, shuffle=args.random_order)
     data.fixed_length = n_frames

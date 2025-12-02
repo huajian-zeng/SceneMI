@@ -54,6 +54,7 @@ def main():
         obj_only=args.obj_only,
         use_pca=args.use_pca,
         motion_enc_frames=args.motion_enc_frames,
+        wrist_only=getattr(args, 'wrist_only', False),
     )
 
     data = get_dataset_loader(data_conf)

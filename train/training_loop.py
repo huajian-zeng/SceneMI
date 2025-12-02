@@ -154,6 +154,7 @@ class TrainLoop:
             obj_only=getattr(self.args, 'obj_only', False),
             use_pca=getattr(self.args, 'use_pca', True),
             motion_enc_frames=getattr(self.args, 'motion_enc_frames', 0),
+            wrist_only=getattr(self.args, 'wrist_only', False),
         )
         try:
             self.eval_data_loader = get_dataset_loader(eval_conf, shuffle=False)

@@ -71,10 +71,13 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
     if args.dataset == 'humanml' or args.dataset == 'grab':
         data_rep = 'hml_vec'
         nfeats = 1
-        if args.drop_redundant:
+        if getattr(args, 'wrist_only', False):
+            # 27D wrist-only representation
+            njoints = 27
+        elif args.drop_redundant:
             njoints =  81 #67 # 4 + 21 * 3
         else:
-            njoints = 117 
+            njoints = 117
             if args.use_contacts:
                 njoints += 42
     elif args.dataset == 'kit':

@@ -418,6 +418,7 @@ def main():
         proj_matrix_name=args.proj_matrix_name,
         motion_enc_frames=args.motion_enc_frames,
         text_detailed=getattr(args, 'text_detailed', False),
+        wrist_only=getattr(args, 'wrist_only', False),
     )
 
     data = get_dataset_loader(data_conf)

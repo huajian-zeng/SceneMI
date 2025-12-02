@@ -155,6 +155,7 @@ class DataOptions:
     hands_only: bool = field(default=False, metadata={"help": "Use hands_only to omit object"})
     obj_only: bool = field(default=False, metadata={"help": "Use obj_only to omit hands"})
     pre_grasp: bool = field(default=False, metadata={"help": "Use pre_grasp to only learn approach and grasp"})
+    wrist_only: bool = field(default=False, metadata={"help": "Use wrist_only for 27D representation (wrist pos/rot + object pose)"})
     use_contacts: bool = field(default=False, metadata={"help": "Use binary contact prediction."})
     obj_enc: bool = field(default=False, metadata={"help": "Use bps based object encoding"})
     traj_only: bool = field(default=False,metadata={"help": "Use trajectory model."})
