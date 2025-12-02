@@ -12,8 +12,19 @@ class _motion(ModelOptions, DataOptions, DiffusionOptions, TrainingOptions,
     predict_xstart: bool = True
     grad_clip: float = 1.
     avg_model_beta: float = 0.9999
-    save_interval: int = 100_000
+    save_interval: int = 10_000
     num_steps: int = 400_000
+
+    # Evaluation during training
+    eval_during_training: bool = True
+    eval_num_samples: int = 32
+    eval_batch_size: int = 16
+
+    # Early stopping
+    early_stop_patience: int = 5  # Set to 0 to disable
+    early_stop_metric: str = 'mse'
+    early_stop_min_delta: float = 0.0
+    early_stop_mode: str = 'min'  # 'min' or 'max'
 
 
 @dataclass
@@ -24,8 +35,19 @@ class _traj(ModelOptions, DataOptions, DiffusionOptions, TrainingOptions,
     grad_clip: float = 1.
     avg_model_beta: float = 0.9999
     batch_size: int = 64
-    save_interval: int = 100_000
+    save_interval: int = 10_000
     num_steps: int = 400_000
+
+    # Evaluation during training
+    eval_during_training: bool = True
+    eval_num_samples: int = 32
+    eval_batch_size: int = 16
+
+    # Early stopping
+    early_stop_patience: int = 5  # Set to 0 to disable
+    early_stop_metric: str = 'mse'
+    early_stop_min_delta: float = 0.0
+    early_stop_mode: str = 'min'  # 'min' or 'max'
 
 
 @dataclass

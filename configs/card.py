@@ -13,6 +13,16 @@ class diffh2o_grasp(
 ):
     save_dir: str = 'save/diffh2o_grasp'
 
+# Grasp with Flow Matching
+@dataclass
+class diffh2o_grasp_flow(
+        data.diffh2o_grasp,
+        model.traj_unet_adagn_swx,
+):
+    save_dir: str = 'save/diffh2o_grasp_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+
 ## Interaction
 # Coupled hand and object motion
 @dataclass

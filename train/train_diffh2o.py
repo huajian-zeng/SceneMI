@@ -5,6 +5,7 @@ Train a diffusion model on images.
 
 import os
 import json
+from datetime import datetime
 from pprint import pprint
 from utils.fixseed import fixseed
 from utils.parser_util import train_args
@@ -17,6 +18,11 @@ from configs import card
 
 def main():
     args = train_args(base_cls=card.diffh2o_full)
+
+    # Add timestamp to save_dir if enabled
+    if getattr(args, 'add_timestamp', True) and args.save_dir:
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        args.save_dir = f"{args.save_dir}_{timestamp}"
 
     pprint(args.__dict__)
     fixseed(args.seed)

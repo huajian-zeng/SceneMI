@@ -22,6 +22,10 @@ from utils.parser_util import TrainingOptions
 from utils.model_util import load_model_wo_clip
 from torch import nn
 
+# Imports for evaluation during training
+from data_loaders.get_data import DatasetConfig, get_dataset_loader
+from scipy.spatial.distance import pdist
+
 
 class TrainLoop:
     def __init__(self, args: TrainingOptions, train_platform, model: nn.Module,
@@ -93,13 +97,67 @@ class TrainLoop:
         if torch.cuda.is_available() and dist_util.dev() != 'cpu':
             self.device = torch.device(dist_util.dev())
 
-        self.schedule_sampler_type = 'uniform'
-        self.schedule_sampler = create_named_schedule_sampler(
-            self.schedule_sampler_type, diffusion)
+        # Check if using FlowMatching (continuous time, no discrete timesteps)
+        self.is_flow_matching = not hasattr(diffusion, 'num_timesteps')
+
+        if self.is_flow_matching:
+            # FlowMatching samples time uniformly internally
+            self.schedule_sampler = None
+            self.schedule_sampler_type = None
+        else:
+            self.schedule_sampler_type = 'uniform'
+            self.schedule_sampler = create_named_schedule_sampler(
+                self.schedule_sampler_type, diffusion)
+
         self.eval_wrapper, self.eval_data, self.eval_gt_data = None, None, None
+
+        # Initialize evaluation data loader if eval_during_training is enabled
+        self.eval_data_loader = None
+        if getattr(args, 'eval_during_training', False) and args.dataset == 'grab':
+            self._init_eval_data_loader()
+
+        # Early stopping state
+        self.early_stop_patience = getattr(args, 'early_stop_patience', 5)
+        self.early_stop_metric = getattr(args, 'early_stop_metric', 'mse')
+        self.early_stop_min_delta = getattr(args, 'early_stop_min_delta', 0.0)
+        self.early_stop_mode = getattr(args, 'early_stop_mode', 'min')
+        self.best_metric = float('inf') if self.early_stop_mode == 'min' else float('-inf')
+        self.patience_counter = 0
+        self.should_stop = False
 
         self.use_ddp = False
         self.ddp_model = self.model
+
+    def _init_eval_data_loader(self):
+        """Initialize evaluation data loader for validation during training."""
+        print("Initializing evaluation data loader...")
+        eval_conf = DatasetConfig(
+            name=self.args.dataset,
+            batch_size=min(self.args.eval_batch_size, 16),  # Smaller batch for eval
+            num_frames=self.args.num_frames,
+            split='test',  # Use test split for evaluation
+            use_abs3d=self.args.abs_3d,
+            traject_only=getattr(self.args, 'traj_only', False),
+            use_random_projection=getattr(self.args, 'use_random_proj', False),
+            random_projection_scale=getattr(self.args, 'random_proj_scale', 10),
+            std_scale_shift=getattr(self.args, 'std_scale_shift', (1.0, 0.0)),
+            drop_redundant=getattr(self.args, 'drop_redundant', False),
+            data_repr=getattr(self.args, 'data_repr', 'diffh2o_representation_full'),
+            mean_name=getattr(self.args, 'mean_name', 'Mean_diffh2o_full.npy'),
+            std_name=getattr(self.args, 'std_name', 'Std_diffh2o_full.npy'),
+            proj_matrix_name=getattr(self.args, 'proj_matrix_name', 'rand_proj_diffh2o_full.npy'),
+            hands_only=getattr(self.args, 'hands_only', False),
+            pre_grasp=getattr(self.args, 'pre_grasp', False),
+            obj_only=getattr(self.args, 'obj_only', False),
+            use_pca=getattr(self.args, 'use_pca', True),
+            motion_enc_frames=getattr(self.args, 'motion_enc_frames', 0),
+        )
+        try:
+            self.eval_data_loader = get_dataset_loader(eval_conf, shuffle=False)
+            print(f"Evaluation data loader initialized with {len(self.eval_data_loader.dataset)} samples")
+        except Exception as e:
+            print(f"Warning: Failed to initialize evaluation data loader: {e}")
+            self.eval_data_loader = None
 
     def _load_and_sync_parameters(self):
         resume_checkpoint = find_resume_checkpoint() or self.resume_checkpoint
@@ -169,6 +227,12 @@ class TrainLoop:
                         self.step + self.resume_step < self.lr_anneal_steps):
                     break
 
+                # Check for early stopping
+                if self.should_stop:
+                    print(f'\nEarly stopping at step {self.step + self.resume_step}')
+                    print(f'Best {self.early_stop_metric}: {self.best_metric}')
+                    break
+
                 if self.args.drop_redundant:
                     non_redundant_idcs = np.concatenate([np.arange(0, 3), np.arange(63, 66), np.arange(126, 186), np.arange(motion.shape[1]-15, motion.shape[1])])
                     motion_target = motion.clone()
@@ -201,20 +265,294 @@ class TrainLoop:
                 if self.step % self.save_interval == 0:
                     self.save()
                     self.model.eval()
+                    if self.args.avg_model_beta > 0 and self.model_avg is not None:
+                        self.model_avg.eval()
+
+                    # Run evaluation during training if enabled
+                    self.evaluate()
+
                     self.model.train()
+                    if self.args.avg_model_beta > 0 and self.model_avg is not None:
+                        self.model_avg.train()
+
+                    # Check for early stopping after evaluation
+                    if self.should_stop:
+                        print(f'\nEarly stopping at step {self.step + self.resume_step}')
+                        print(f'Best {self.early_stop_metric}: {self.best_metric}')
+                        return
 
                     # Run for a finite amount of time in integration tests.
                     if os.environ.get("DIFFUSION_TRAINING_TEST",
                                       "") and self.step > 0:
                         return
                 self.step += 1
+
+            # Check for early stopping at epoch end
+            if self.should_stop:
+                break
+
             if not (not self.lr_anneal_steps
                     or self.step + self.resume_step < self.lr_anneal_steps):
                 break
+
         # Save the last checkpoint if it wasn't already saved.
         if (self.step - 1) % self.save_interval != 0:
             self.save()
+            self.evaluate()
 
+        # Print final summary
+        if self.should_stop:
+            print(f'\n{"="*60}')
+            print(f'Training stopped early at step {self.step + self.resume_step}')
+            print(f'Best model saved with {self.early_stop_metric}: {self.best_metric}')
+            print(f'{"="*60}')
+
+    def evaluate(self):
+        """Run evaluation during training if enabled."""
+        if not getattr(self.args, 'eval_during_training', False):
+            return
+
+        if self.eval_data_loader is None:
+            return
+
+        start_eval = time.time()
+        print(f'\n{"="*60}')
+        print(f'Running evaluation at step {self.step + self.resume_step}')
+        print(f'{"="*60}')
+
+        try:
+            eval_metrics = self._run_evaluation()
+
+            # Report metrics to train_platform
+            for metric_name, metric_value in eval_metrics.items():
+                if isinstance(metric_value, (int, float, np.floating)):
+                    self.train_platform.report_scalar(
+                        name=metric_name,
+                        value=float(metric_value),
+                        iteration=self.step + self.resume_step,
+                        group_name='Eval'
+                    )
+                    print(f'  {metric_name}: {metric_value:.6f}')
+
+            # Check for improvement and handle early stopping
+            self._check_early_stopping(eval_metrics)
+
+            # Save evaluation log
+            log_file = os.path.join(
+                self.save_dir,
+                f'eval_{(self.step + self.resume_step):09d}.log'
+            )
+            with open(log_file, 'w') as f:
+                f.write(f'Step: {self.step + self.resume_step}\n')
+                f.write(f'Best {self.early_stop_metric}: {self.best_metric}\n')
+                f.write(f'Patience counter: {self.patience_counter}/{self.early_stop_patience}\n')
+                for k, v in eval_metrics.items():
+                    f.write(f'{k}: {v}\n')
+
+        except Exception as e:
+            print(f'Warning: Evaluation failed with error: {e}')
+            import traceback
+            traceback.print_exc()
+
+        end_eval = time.time()
+        print(f'Evaluation time: {(end_eval - start_eval) / 60:.2f} min')
+        print(f'{"="*60}\n')
+
+    def _check_early_stopping(self, eval_metrics):
+        """Check if the monitored metric has improved and handle early stopping."""
+        if self.early_stop_patience <= 0:
+            return  # Early stopping disabled
+
+        current_metric = eval_metrics.get(self.early_stop_metric)
+        if current_metric is None:
+            print(f'Warning: Early stop metric "{self.early_stop_metric}" not found in eval_metrics')
+            return
+
+        # Check if metric improved
+        improved = False
+        if self.early_stop_mode == 'min':
+            if current_metric < self.best_metric - self.early_stop_min_delta:
+                improved = True
+        else:  # mode == 'max'
+            if current_metric > self.best_metric + self.early_stop_min_delta:
+                improved = True
+
+        if improved:
+            print(f'  [Best] {self.early_stop_metric} improved: {self.best_metric:.6f} -> {current_metric:.6f}')
+            self.best_metric = current_metric
+            self.patience_counter = 0
+            # Save best model
+            self._save_best_model()
+        else:
+            self.patience_counter += 1
+            print(f'  [No improvement] {self.early_stop_metric}: {current_metric:.6f} (best: {self.best_metric:.6f})')
+            print(f'  Patience: {self.patience_counter}/{self.early_stop_patience}')
+
+            if self.patience_counter >= self.early_stop_patience:
+                print(f'\n  Early stopping triggered after {self.patience_counter} evaluations without improvement')
+                self.should_stop = True
+
+    def _save_best_model(self):
+        """Save the current model as the best model."""
+        def del_clip(state_dict):
+            clip_weights = [e for e in state_dict.keys() if e.startswith('clip_model.')]
+            for e in clip_weights:
+                del state_dict[e]
+
+        if self.use_fp16:
+            state_dict = self.model.state_dict()
+        else:
+            state_dict = self.mp_trainer.master_params_to_state_dict(
+                self.mp_trainer.master_params)
+        del_clip(state_dict)
+
+        if self.args.avg_model_beta > 0 and self.model_avg is not None:
+            state_dict_avg = self.model_avg.state_dict()
+            del_clip(state_dict_avg)
+            state_dict = {'model': state_dict, 'model_avg': state_dict_avg}
+
+        best_model_path = bf.join(self.save_dir, "model_best.pt")
+        logger.log(f"Saving best model to {best_model_path}...")
+        with bf.BlobFile(best_model_path, "wb") as f:
+            torch.save(state_dict, f)
+
+        # Also save best model metadata
+        best_meta_path = bf.join(self.save_dir, "model_best_meta.txt")
+        with open(best_meta_path, 'w') as f:
+            f.write(f'step: {self.step + self.resume_step}\n')
+            f.write(f'metric: {self.early_stop_metric}\n')
+            f.write(f'value: {self.best_metric}\n')
+
+    def _run_evaluation(self):
+        """
+        Generate samples and compute evaluation metrics.
+        Returns a dictionary of metric names to values.
+        """
+        eval_metrics = {}
+
+        # Get model for evaluation (use EMA model if available)
+        model_for_eval = self.model_avg if (
+            self.args.avg_model_beta > 0 and self.model_avg is not None
+        ) else self.model
+
+        # Number of samples to generate for evaluation
+        num_eval_samples = min(
+            getattr(self.args, 'eval_num_samples', 32),
+            len(self.eval_data_loader.dataset)
+        )
+        num_batches = (num_eval_samples + self.args.eval_batch_size - 1) // self.args.eval_batch_size
+
+        all_samples = []
+        all_gt = []
+        all_lengths = []
+
+        eval_iter = iter(self.eval_data_loader)
+
+        with torch.no_grad():
+            for batch_idx in range(min(num_batches, len(self.eval_data_loader))):
+                try:
+                    motion_gt, cond = next(eval_iter)
+                except StopIteration:
+                    break
+
+                # Move data to device
+                motion_gt = motion_gt.to(self.device)
+                cond['y'] = {
+                    key: val.to(self.device) if torch.is_tensor(val) else val
+                    for key, val in cond['y'].items()
+                }
+
+                # Get motion dimensions
+                batch_size = motion_gt.shape[0]
+                n_frames = motion_gt.shape[-1]
+
+                # Pass necessary functions to diffusion
+                self.diffusion.data_get_mean_fn = self.data.dataset.t2m_dataset.get_std_mean
+                self.diffusion.data_transform_fn = self.data.dataset.t2m_dataset.transform_th
+                self.diffusion.data_inv_transform_fn = self.data.dataset.t2m_dataset.inv_transform_th
+
+                # Generate samples - different interface for FlowMatching vs DDPM
+                if self.is_flow_matching:
+                    # FlowMatching has simpler interface
+                    sample = self.diffusion.p_sample_loop(
+                        model_for_eval,
+                        (batch_size, model_for_eval.njoints, model_for_eval.nfeats, n_frames),
+                        clip_denoised=False,
+                        model_kwargs=cond,
+                        device=self.device,
+                        progress=False,
+                    )
+                else:
+                    # DDPM interface
+                    sample = self.diffusion.p_sample_loop(
+                        model_for_eval,
+                        (batch_size, model_for_eval.njoints, model_for_eval.nfeats, n_frames),
+                        clip_denoised=False,
+                        model_kwargs=cond,
+                        skip_timesteps=0,
+                        init_image=None,
+                        progress=False,
+                        dump_steps=None,
+                        noise=None,
+                        const_noise=False,
+                        cond_fn=None,
+                    )
+
+                # Handle sample output format
+                if isinstance(sample, list):
+                    sample = sample[-1]  # Take final sample
+
+                all_samples.append(sample.cpu().numpy())
+                all_gt.append(motion_gt.cpu().numpy())
+                all_lengths.append(cond['y'].get('lengths', torch.tensor([n_frames] * batch_size)).cpu().numpy())
+
+        if len(all_samples) == 0:
+            return {'eval_error': 1.0}
+
+        # Concatenate all samples
+        all_samples = np.concatenate(all_samples, axis=0)
+        all_gt = np.concatenate(all_gt, axis=0)
+        all_lengths = np.concatenate(all_lengths, axis=0)
+
+        # Compute metrics
+        # 1. MSE between generated and ground truth (in normalized space)
+        mse = np.mean((all_samples - all_gt) ** 2)
+        eval_metrics['mse'] = mse
+
+        # 2. Diversity: average pairwise distance between generated samples
+        # Flatten samples for diversity calculation
+        num_samples = min(all_samples.shape[0], 100)  # Limit for speed
+        samples_flat = all_samples[:num_samples].reshape(num_samples, -1)
+
+        if num_samples > 1:
+            pairwise_distances = pdist(samples_flat, metric='euclidean')
+            diversity = np.mean(pairwise_distances)
+            eval_metrics['diversity'] = diversity
+
+        # 3. Per-frame variance (higher = more diverse motion)
+        frame_variance = np.mean(np.var(all_samples, axis=0))
+        eval_metrics['frame_variance'] = frame_variance
+
+        # 4. Trajectory smoothness (lower = smoother)
+        # Compute velocity and acceleration norms
+        velocities = np.diff(all_samples, axis=-1)  # Along time dimension
+        accelerations = np.diff(velocities, axis=-1)
+        smoothness = np.mean(np.abs(accelerations))
+        eval_metrics['smoothness'] = smoothness
+
+        # 5. GT comparison metrics
+        # Correlation with ground truth
+        samples_flat_all = all_samples.reshape(all_samples.shape[0], -1)
+        gt_flat_all = all_gt.reshape(all_gt.shape[0], -1)
+        correlations = []
+        for i in range(min(len(samples_flat_all), len(gt_flat_all))):
+            corr = np.corrcoef(samples_flat_all[i], gt_flat_all[i])[0, 1]
+            if not np.isnan(corr):
+                correlations.append(corr)
+        if correlations:
+            eval_metrics['gt_correlation'] = np.mean(correlations)
+
+        return eval_metrics
 
     def run_step(self, batch, cond):
         self.forward_backward(batch, cond)
@@ -268,8 +606,14 @@ class TrainLoop:
             micro = batch
             micro_cond = cond
             last_batch = (i + self.microbatch) >= batch.shape[0]
-            t, weights = self.schedule_sampler.sample(micro.shape[0],
-                                                      dist_util.dev())
+
+            # For FlowMatching, time is sampled internally; for DDPM, use schedule_sampler
+            if self.is_flow_matching:
+                t = None  # FlowMatching samples t ~ U(0,1) internally
+                weights = torch.ones(micro.shape[0], device=dist_util.dev())
+            else:
+                t, weights = self.schedule_sampler.sample(micro.shape[0],
+                                                          dist_util.dev())
 
             # forward pass
             with amp.autocast(enabled=self.use_fp16, dtype=torch.float16):
@@ -277,7 +621,7 @@ class TrainLoop:
                     self.diffusion.training_losses,
                     self.ddp_model,
                     micro,  # [bs, ch, image_size, image_size]
-                    t,  # [bs](int) sampled timesteps
+                    t,  # [bs](int) sampled timesteps or None for FlowMatching
                     model_kwargs=micro_cond,
                     dataset=self.data.dataset)
 
@@ -287,7 +631,7 @@ class TrainLoop:
                     with self.ddp_model.no_sync():
                         losses = compute_losses()
 
-                if isinstance(self.schedule_sampler, LossAwareSampler):
+                if not self.is_flow_matching and isinstance(self.schedule_sampler, LossAwareSampler):
                     self.schedule_sampler.update_with_local_losses(
                         t, losses["loss"].detach())
 
@@ -408,7 +752,9 @@ def log_loss_dict(diffusion, ts, losses):
     for key, values in losses.items():
         logger.logkv_mean(key, values.mean().item())
         # Log the quantiles (four quartiles, in particular).
-        for sub_t, sub_loss in zip(ts.cpu().numpy(),
-                                   values.detach().cpu().numpy()):
-            quartile = int(4 * sub_t / diffusion.num_timesteps)
-            logger.logkv_mean(f"{key}_q{quartile}", sub_loss)
+        # Skip quartile logging for FlowMatching (ts is None or diffusion has no num_timesteps)
+        if ts is not None and hasattr(diffusion, 'num_timesteps'):
+            for sub_t, sub_loss in zip(ts.cpu().numpy(),
+                                       values.detach().cpu().numpy()):
+                quartile = int(4 * sub_t / diffusion.num_timesteps)
+                logger.logkv_mean(f"{key}_q{quartile}", sub_loss)
