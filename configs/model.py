@@ -22,9 +22,9 @@ class _motion(ModelOptions, DataOptions, DiffusionOptions, TrainingOptions,
 
     # Early stopping
     early_stop_patience: int = 5  # Set to 0 to disable
-    early_stop_metric: str = 'mse'
+    early_stop_metric: str = 'mse_corr_combined'  # Combined: low MSE + high correlation
     early_stop_min_delta: float = 0.0
-    early_stop_mode: str = 'min'  # 'min' or 'max'
+    early_stop_mode: str = 'min'  # 'min' for mse_corr_combined
 
 
 @dataclass
@@ -45,9 +45,9 @@ class _traj(ModelOptions, DataOptions, DiffusionOptions, TrainingOptions,
 
     # Early stopping
     early_stop_patience: int = 5  # Set to 0 to disable
-    early_stop_metric: str = 'mse'
+    early_stop_metric: str = 'mse_corr_combined'  # Combined: low MSE + high correlation
     early_stop_min_delta: float = 0.0
-    early_stop_mode: str = 'min'  # 'min' or 'max'
+    early_stop_mode: str = 'min'  # 'min' for mse_corr_combined
 
 
 @dataclass

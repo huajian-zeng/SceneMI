@@ -50,6 +50,7 @@ class DatasetConfig:
     mean_name: str = ''
     std_name: str = ''
     proj_matrix_name: str = ''
+    wrist_only: bool = False
 
 
 def get_dataset(conf: DatasetConfig):
@@ -68,9 +69,9 @@ def get_dataset(conf: DatasetConfig):
                        std_scale_shift=conf.std_scale_shift,
                        drop_redundant=conf.drop_redundant,
                        use_pca=conf.use_pca,
-                       pre_grasp = conf.pre_grasp,
-                       hands_only = conf.hands_only,
-                       obj_only = conf.obj_only,
+                       pre_grasp=conf.pre_grasp,
+                       hands_only=conf.hands_only,
+                       obj_only=conf.obj_only,
                        use_contacts=conf.use_contacts,
                        data_repr=conf.data_repr,
                        mean_name=conf.mean_name,
@@ -78,6 +79,7 @@ def get_dataset(conf: DatasetConfig):
                        proj_matrix_name=conf.proj_matrix_name,
                        motion_enc_frames=conf.motion_enc_frames,
                        text_detailed=conf.text_detailed,
+                       wrist_only=conf.wrist_only,
                        )
     else:
         raise NotImplementedError()

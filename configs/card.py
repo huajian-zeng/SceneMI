@@ -86,3 +86,21 @@ class diffh2o_full_detailed_flow(
     save_dir: str = 'save/diffh2o_full_detailed_flow'
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
+
+### Wrist-only 27D model
+@dataclass
+class diffh2o_wrist27d(
+        data.diffh2o_wrist27d,
+        model.traj_unet_adagn_swx,
+):
+    save_dir: str = 'save/diffh2o_wrist27d'
+
+# Wrist-only 27D with Flow Matching
+@dataclass
+class diffh2o_wrist27d_flow(
+        data.diffh2o_wrist27d,
+        model.traj_unet_adagn_swx,
+):
+    save_dir: str = 'save/diffh2o_wrist27d_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50

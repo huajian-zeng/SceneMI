@@ -155,6 +155,7 @@ class DataOptions:
     hands_only: bool = field(default=False, metadata={"help": "Use hands_only to omit object"})
     obj_only: bool = field(default=False, metadata={"help": "Use obj_only to omit hands"})
     pre_grasp: bool = field(default=False, metadata={"help": "Use pre_grasp to only learn approach and grasp"})
+    wrist_only: bool = field(default=False, metadata={"help": "Use wrist_only for 27D representation (wrist pos/rot + object pose)"})
     use_contacts: bool = field(default=False, metadata={"help": "Use binary contact prediction."})
     obj_enc: bool = field(default=False, metadata={"help": "Use bps based object encoding"})
     traj_only: bool = field(default=False,metadata={"help": "Use trajectory model."})
@@ -233,9 +234,9 @@ class TrainingOptions:
             "help": "Number of evaluations without improvement before stopping. Set to 0 to disable early stopping."
         })
     early_stop_metric: str = field(
-        default='mse',
+        default='mse_corr_combined',
         metadata={
-            "help": "Metric to monitor for early stopping. Options: mse, diversity, smoothness, gt_correlation"
+            "help": "Metric to monitor for early stopping. Options: mse, diversity, smoothness, gt_correlation, mse_corr_combined (recommended)"
         })
     early_stop_min_delta: float = field(
         default=0.0,
@@ -513,8 +514,15 @@ def train_args(base_cls=TrainArgs):
         base_cls: The class to use as the base class for the parser.
             You can provide a different set of default values by subclassing TrainArgs.
     """
+    from datetime import datetime
+
     parser = HfArgumentParser(base_cls)
     args: TrainArgs = parser.parse_args_into_dataclasses()[0]
+
+    # Add timestamp to save_dir if enabled
+    if getattr(args, 'add_timestamp', True) and args.save_dir:
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        args.save_dir = f"{args.save_dir}_{timestamp}"
 
     return args
 
@@ -557,6 +565,10 @@ def parse_and_load_from_model(parser: HfArgumentParser,
     for cls in [DataOptions, ModelOptions, DiffusionOptions, TrainingOptions]: # EvaluationOptions
         for field in fields(cls):
             args_to_overwrite.append(field.name)
+
+    # Additional fields from GenerateOptions that affect model architecture
+    additional_fields = ['motion_enc_frames']
+    args_to_overwrite.extend(additional_fields)
 
     # load args from model
     if model_path is not None:

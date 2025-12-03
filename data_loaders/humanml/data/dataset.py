@@ -42,7 +42,8 @@ class Text2MotionDatasetV2(data.Dataset):
                  drop_redundant=False,
                  proj_matrix_name='',
                  hands_only=False,
-                 motion_enc_frames=0):
+                 motion_enc_frames=0,
+                 wrist_only=False):
         self.opt = opt
         self.w_vectorizer = w_vectorizer
 
@@ -53,6 +54,17 @@ class Text2MotionDatasetV2(data.Dataset):
         self.use_rand_proj = use_rand_proj
         self.traject_only = traject_only
         self.hands_only = hands_only
+        self.wrist_only = wrist_only
+
+        # Wrist-only 27D indices from 117D representation
+        # pos_left(0-3), pos_right(3-6), orient_l(30-36), orient_r(60-66), obj(108-117)
+        if wrist_only:
+            self.wrist_only_idcs = np.concatenate([
+                np.arange(0, 6),       # pos_left + pos_right
+                np.arange(30, 36),     # global_orient_l
+                np.arange(60, 66),     # global_orient_r
+                np.arange(108, 117),   # object_pose
+            ])
 
         self.mode = mode
         self.bps = np.load(pjoin(opt.data_root, 'bps_enc.npy'),allow_pickle=True)
@@ -183,14 +195,19 @@ class Text2MotionDatasetV2(data.Dataset):
 
         self.max_length = length
 
-    def get_std_mean(self, traject_only=None, drop_redundant=None):
+    def get_std_mean(self, traject_only=None, drop_redundant=None, wrist_only=None):
 
         if traject_only is None:
             traject_only = self.traject_only
         if drop_redundant is None:
             drop_redundant = self.drop_redundant
+        if wrist_only is None:
+            wrist_only = self.wrist_only
 
-        if traject_only:
+        if wrist_only:
+            std = self.std[self.wrist_only_idcs]
+            mean = self.mean[self.wrist_only_idcs]
+        elif traject_only:
             std = self.std[self.traj_only_idcs]
             mean = self.mean[self.traj_only_idcs]
         elif drop_redundant:
@@ -272,7 +289,9 @@ class Text2MotionDatasetV2(data.Dataset):
 
         # NOTE: if used for training trajectory model, discard all but the first 4 values
         motion_full = motion.copy()
-        if self.traject_only:
+        if self.wrist_only:
+            motion = motion[:, self.wrist_only_idcs]
+        elif self.traject_only:
             motion = motion[:, self.traj_only_idcs]
 
         if self.drop_redundant:
@@ -381,9 +400,10 @@ class HumanML3D(data.Dataset):
                  mean_name='',
                  std_name='',
                  proj_matrix_name='',
-                 hands_only = False,
-                 text_detailed = False,
+                 hands_only=False,
+                 text_detailed=False,
                  motion_enc_frames=0,
+                 wrist_only=False,
                  **kwargs):
         self.mode = mode
 
@@ -415,6 +435,7 @@ class HumanML3D(data.Dataset):
         self.augment_type = augment_type
         self.std_scale_shift = std_scale_shift
         self.drop_redundant = drop_redundant
+        self.wrist_only = wrist_only
 
         if self.use_rand_proj:
             if self.random_proj_scale == 10:
@@ -458,7 +479,8 @@ class HumanML3D(data.Dataset):
             drop_redundant=self.drop_redundant,
             proj_matrix_name=proj_matrix_name,
             hands_only=hands_only,
-            motion_enc_frames=motion_enc_frames)
+            motion_enc_frames=motion_enc_frames,
+            wrist_only=self.wrist_only)
         # End test
         self.num_actions = 1  # dummy placeholder
 

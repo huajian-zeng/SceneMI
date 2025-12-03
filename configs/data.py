@@ -90,3 +90,19 @@ class mdm_full(grab_motion_rel_pca):
     mean_name: str = 'Mean_diffh2o_full.npy'
     std_name: str = 'Std_diffh2o_full.npy'
     proj_matrix_name: str = ''
+
+### Wrist-only 27D representation
+@dataclass
+class diffh2o_wrist27d(grab_motion_rel):
+    traj_only: bool = False
+    hands_only: bool = False
+    wrist_only: bool = True
+    use_random_proj: bool = False
+    use_pca: bool = False
+    obj_enc: bool = True
+    motion_enc_frames: int = 0
+    text_detailed: bool = False
+    data_repr: str = 'diffh2o_representation_grasp'
+    mean_name: str = 'Mean_diffh2o_grasp.npy'
+    std_name: str = 'Std_diffh2o_grasp.npy'
+    proj_matrix_name: str = ''
