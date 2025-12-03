@@ -131,7 +131,8 @@ def build_hand_vertices(
     if pos_is_transl:
         transl = pos.astype(np.float32)
     else:
-        transl = (pos - base_joint).astype(np.float32)
+        # transl = (pos - base_joint).astype(np.float32)
+        transl = pos.astype(np.float32)
     output = layer(
         hand_pose=torch.tensor(pca_pose, dtype=torch.float32).view(1, -1),
         global_orient=torch.tensor(rot_vec, dtype=torch.float32).view(1, 3),
@@ -142,10 +143,28 @@ def build_hand_vertices(
 
 def main(args: argparse.Namespace):
     dataset_type = args.dataset.lower()
+    seq_path = Path(args.seq_path)
+
+    # Infer data_root from seq_path if it's a full path containing data_repr
+    if args.data_root is None:
+        # Check if seq_path contains the data_repr folder
+        if seq_path.is_file() or seq_path.suffix == ".npy":
+            # seq_path is like: <data_root>/<data_repr>/<seq_id>.npy
+            parent = seq_path.parent
+            if parent.name == args.data_repr:
+                inferred_root = parent.parent
+                print(f"Inferred data_root from seq_path: {inferred_root}")
+                args.data_root = str(inferred_root)
+        # Fall back to defaults if inference failed
+        if args.data_root is None:
+            if dataset_type == "grab":
+                args.data_root = "dataset/GRAB_HANDS"
+            elif dataset_type == "egodex":
+                args.data_root = "dataset/EGODEX_HANDS"
+
     data_root = Path(args.data_root)
     seq_root = data_root / args.data_repr
 
-    seq_path = Path(args.seq_path)
     if not seq_path.suffix:
         seq_path = seq_root / f"{seq_path.name}.npy"
     if not seq_path.exists():
@@ -190,7 +209,10 @@ def main(args: argparse.Namespace):
         obj_mesh_path = assets_root / "contact_meshes" / f"{obj_name}.ply"
     elif dataset_type == "egodex":
         # EgoDex object meshes are in meshes_pointmap folder
+        # Check both subdirectory and flat structure
         obj_mesh_path = data_root / "meshes_pointmap" / seq_name / f"{seq_name}_mesh_world.ply"
+        if not obj_mesh_path.exists():
+            obj_mesh_path = data_root / "meshes_pointmap" / f"{seq_name}_mesh_world.ply"
 
     if not obj_mesh_path.exists():
         raise FileNotFoundError(f"Object mesh not found at {obj_mesh_path}")
@@ -204,10 +226,11 @@ def main(args: argparse.Namespace):
         # Apply same coordinate transformation as in preprocessing
         coord_transform = get_egodex_to_grab_transform()
         obj_base_vertices = obj_base_vertices @ coord_transform.T
-        # Center the mesh (preprocessing uses centroid as anchor)
-        mesh_centroid = obj_base_vertices.mean(axis=0)
+        # Update trimesh vertices and use its centroid (consistent with preprocessing)
+        obj_tm.vertices = obj_base_vertices
+        mesh_centroid = obj_tm.centroid.copy()
         obj_base_vertices = obj_base_vertices - mesh_centroid
-        print(f"Transformed and centered EgoDex mesh")
+        print(f"Transformed and centered EgoDex mesh (centroid: {mesh_centroid})")
 
     # Load hand templates based on dataset type
     left_template: Optional[np.ndarray] = None
@@ -466,11 +489,7 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    # Set default data_root based on dataset type if not specified
-    if args.data_root is None:
-        if args.dataset == "grab":
-            args.data_root = "dataset/GRAB_HANDS"
-        elif args.dataset == "egodex":
-            args.data_root = "dataset/EGODEX_HANDS"
+    # data_root inference/defaults are handled in main() to support
+    # inferring from seq_path when it's a full path
 
     main(args)

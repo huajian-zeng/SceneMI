@@ -35,6 +35,16 @@ from scipy.spatial.transform import Rotation as R
 import smplx
 from tqdm import tqdm
 
+# Suppress smplx MANO shape coefficient warning (printed to stdout, not warnings module)
+import contextlib
+import io
+
+@contextlib.contextmanager
+def suppress_stdout():
+    """Temporarily suppress stdout to hide smplx warnings."""
+    with contextlib.redirect_stdout(io.StringIO()):
+        yield
+
 
 def get_egodex_to_grab_transform() -> np.ndarray:
     """Get 3x3 rotation matrix to transform EgoDex coordinates to GRAB coordinates.
@@ -237,15 +247,16 @@ class MANOFitter(nn.Module):
         self.num_pca = num_pca
         self.is_rhand = is_rhand
 
-        self.mano = smplx.create(
-            str(mano_root),
-            model_type='mano',
-            is_rhand=is_rhand,
-            use_pca=True,
-            num_pca_comps=num_pca,
-            flat_hand_mean=True,
-            batch_size=batch_size,
-        ).to(device)
+        with suppress_stdout():
+            self.mano = smplx.create(
+                str(mano_root),
+                model_type='mano',
+                is_rhand=is_rhand,
+                use_pca=True,
+                num_pca_comps=num_pca,
+                flat_hand_mean=True,
+                batch_size=batch_size,
+            ).to(device)
 
         for param in self.mano.parameters():
             param.requires_grad = False
@@ -283,6 +294,205 @@ class MANOFitter(nn.Module):
             self.transl.data = torch.tensor(transl, dtype=torch.float32, device=self.device)
 
 
+class MANOBatchFitter(nn.Module):
+    """Batch optimize MANO parameters to fit target joint positions for multiple frames."""
+
+    def __init__(
+        self,
+        mano_root: Path,
+        is_rhand: bool,
+        batch_size: int,
+        num_pca: int = 24,
+        device: str = 'cuda',
+    ):
+        super().__init__()
+        self.device = device
+        self.num_pca = num_pca
+        self.is_rhand = is_rhand
+        self.batch_size = batch_size
+
+        with suppress_stdout():
+            self.mano = smplx.create(
+                str(mano_root),
+                model_type='mano',
+                is_rhand=is_rhand,
+                use_pca=True,
+                num_pca_comps=num_pca,
+                flat_hand_mean=True,
+                batch_size=batch_size,
+            ).to(device)
+
+        for param in self.mano.parameters():
+            param.requires_grad = False
+
+        self.hand_pose = nn.Parameter(torch.zeros(batch_size, num_pca, device=device))
+        self.global_orient = nn.Parameter(torch.zeros(batch_size, 3, device=device))
+        self.transl = nn.Parameter(torch.zeros(batch_size, 3, device=device))
+
+    def forward(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        output = self.mano(
+            hand_pose=self.hand_pose,
+            global_orient=self.global_orient,
+            transl=self.transl,
+        )
+        return output.joints, output.vertices
+
+    def get_params(self) -> Dict[str, np.ndarray]:
+        return {
+            'hand_pose': self.hand_pose.detach().cpu().numpy(),
+            'global_orient': self.global_orient.detach().cpu().numpy(),
+            'transl': self.transl.detach().cpu().numpy(),
+        }
+
+
+def fit_mano_batch(
+    target_joints: np.ndarray,
+    init_orients: np.ndarray,
+    init_transls: np.ndarray,
+    mano_root: Path,
+    is_rhand: bool,
+    num_pca: int = 24,
+    num_iters: int = 300,
+    lr: float = 0.01,
+    device: str = 'cuda',
+    temporal_weight: float = 0.1,
+    init_poses: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fit MANO parameters to target joint positions for multiple frames in batch.
+
+    Uses two-stage optimization:
+    - Stage 1: High temporal weight for global consistency (30% of iterations)
+    - Stage 2: Lower temporal weight for per-frame refinement (70% of iterations)
+
+    Args:
+        target_joints: (T, J, 3) target joint positions
+        init_orients: (T, 3) initial global orientations (axis-angle)
+        init_transls: (T, 3) initial translations
+        mano_root: Path to MANO model
+        is_rhand: Whether fitting right hand
+        num_pca: Number of PCA components
+        num_iters: Number of optimization iterations
+        lr: Learning rate
+        device: Device to use
+        temporal_weight: Weight for temporal smoothness loss
+        init_poses: (T, num_pca) initial hand poses (optional, from quick sequential init)
+
+    Returns:
+        hand_pose: (T, num_pca) optimized hand poses
+        global_orient: (T, 3) optimized global orientations
+        transl: (T, 3) optimized translations
+    """
+    T = target_joints.shape[0]
+    J = target_joints.shape[1]
+
+    fitter = MANOBatchFitter(mano_root, is_rhand, batch_size=T, num_pca=num_pca, device=device)
+
+    # Initialize parameters
+    fitter.transl.data = torch.tensor(init_transls, dtype=torch.float32, device=device)
+    fitter.global_orient.data = torch.tensor(init_orients, dtype=torch.float32, device=device)
+    if init_poses is not None:
+        fitter.hand_pose.data = torch.tensor(init_poses, dtype=torch.float32, device=device)
+
+    target_all = torch.tensor(target_joints, dtype=torch.float32, device=device)  # (T, J, 3)
+
+    # Joint weights
+    weights = torch.ones(J, device=device)
+    if J > 0:
+        weights[0] = 5.0  # wrist
+    for idx in [3, 6, 9, 12, 15]:  # distal joints
+        if idx < J:
+            weights[idx] = 2.0
+    for idx in [16, 17, 18, 19, 20]:  # fingertips
+        if idx < J:
+            weights[idx] = 3.0
+
+    optimizer = optim.Adam(fitter.parameters(), lr=lr)
+
+    best_loss = float('inf')
+    best_params = None
+
+    # Two-stage optimization
+    stage1_iters = int(num_iters * 0.3)  # 30% for global consistency
+    stage2_iters = num_iters - stage1_iters  # 70% for refinement
+
+    with torch.enable_grad():
+        # Stage 1: High temporal weight for global consistency
+        for _ in range(stage1_iters):
+            optimizer.zero_grad()
+            pred_joints, pred_vertices = fitter()
+
+            pred_fingertips = pred_vertices[:, MANO_FINGERTIP_VERTICES, :]
+            pred_all = torch.cat([pred_joints, pred_fingertips], dim=1)
+
+            diff = (pred_all[:, :J] - target_all) ** 2
+            weighted_diff = diff * weights.view(1, -1, 1)
+            joint_loss = weighted_diff.mean()
+
+            reg_loss = 0.001 * (fitter.hand_pose ** 2).mean()
+
+            # Higher temporal weight in stage 1
+            if T > 1:
+                pose_diff = fitter.hand_pose[1:] - fitter.hand_pose[:-1]
+                orient_diff = fitter.global_orient[1:] - fitter.global_orient[:-1]
+                transl_diff = fitter.transl[1:] - fitter.transl[:-1]
+                temporal_loss = (temporal_weight * 3.0) * (
+                    (pose_diff ** 2).mean() +
+                    (orient_diff ** 2).mean() +
+                    (transl_diff ** 2).mean()
+                )
+            else:
+                temporal_loss = 0.0
+
+            total_loss = joint_loss + reg_loss + temporal_loss
+            total_loss.backward()
+            optimizer.step()
+
+            if joint_loss.item() < best_loss:
+                best_loss = joint_loss.item()
+                best_params = fitter.get_params()
+
+        # Stage 2: Lower temporal weight for per-frame refinement
+        for _ in range(stage2_iters):
+            optimizer.zero_grad()
+            pred_joints, pred_vertices = fitter()
+
+            pred_fingertips = pred_vertices[:, MANO_FINGERTIP_VERTICES, :]
+            pred_all = torch.cat([pred_joints, pred_fingertips], dim=1)
+
+            diff = (pred_all[:, :J] - target_all) ** 2
+            weighted_diff = diff * weights.view(1, -1, 1)
+            joint_loss = weighted_diff.mean()
+
+            reg_loss = 0.001 * (fitter.hand_pose ** 2).mean()
+
+            # Lower temporal weight in stage 2
+            if T > 1 and temporal_weight > 0:
+                pose_diff = fitter.hand_pose[1:] - fitter.hand_pose[:-1]
+                orient_diff = fitter.global_orient[1:] - fitter.global_orient[:-1]
+                transl_diff = fitter.transl[1:] - fitter.transl[:-1]
+                temporal_loss = (temporal_weight * 0.5) * (
+                    (pose_diff ** 2).mean() +
+                    (orient_diff ** 2).mean() +
+                    (transl_diff ** 2).mean()
+                )
+            else:
+                temporal_loss = 0.0
+
+            total_loss = joint_loss + reg_loss + temporal_loss
+            total_loss.backward()
+            optimizer.step()
+
+            if joint_loss.item() < best_loss:
+                best_loss = joint_loss.item()
+                best_params = fitter.get_params()
+
+    if best_params is not None:
+        return best_params['hand_pose'], best_params['global_orient'], best_params['transl']
+
+    params = fitter.get_params()
+    return params['hand_pose'], params['global_orient'], params['transl']
+
+
 def fit_mano_to_joints(
     target_joints: np.ndarray,
     mano_root: Path,
@@ -295,7 +505,10 @@ def fit_mano_to_joints(
     init_orient: Optional[np.ndarray] = None,
     verbose: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Fit MANO parameters to target joint positions (16 MANO joints + 5 fingertips) for a single frame."""
+    """Fit MANO parameters to target joint positions (16 MANO joints + 5 fingertips) for a single frame.
+
+    Note: For processing multiple frames, use fit_mano_batch() for better performance.
+    """
     fitter = MANOFitter(mano_root, is_rhand, num_pca, batch_size=1, device=device)
 
     if init_transl is not None:
@@ -368,8 +581,26 @@ def fit_sequence(
     num_pca: int = 24,
     num_iters: int = 300,
     device: str = 'cuda',
+    use_batch: bool = True,
+    batch_size: int = 0,
+    temporal_weight: float = 0.1,
 ) -> Dict[str, np.ndarray]:
-    """Fit MANO to an entire sequence of EgoDex frames (joints + fingertips)."""
+    """Fit MANO to an entire sequence of EgoDex frames (joints + fingertips).
+
+    Args:
+        h5_path: Path to EgoDex HDF5 file
+        frame_indices: Array of frame indices to process
+        mano_root: Path to MANO model
+        num_pca: Number of PCA components
+        num_iters: Number of optimization iterations
+        device: Device to use
+        use_batch: If True, use batch fitting (much faster). If False, use per-frame fitting.
+        batch_size: Maximum batch size for batch fitting. 0 means process all frames at once.
+        temporal_weight: Weight for temporal smoothness loss in batch mode.
+
+    Returns:
+        Dictionary with fitted MANO parameters for both hands.
+    """
     T = len(frame_indices)
 
     left_joints = load_egodex_joints(
@@ -391,53 +622,157 @@ def fit_sequence(
         'right_transl': np.zeros((T, 3), dtype=np.float32),
     }
 
-    print(f'Fitting MANO to {T} frames...')
+    print(f'Fitting MANO to {T} frames (batch={use_batch})...')
 
-    prev_orient = None
-    prev_transl = None
-    for t in tqdm(range(T), desc='Left hand'):
-        wrist_rot = left_wrist_tf[t, :3, :3]
-        init_orient = R.from_matrix(wrist_rot).as_rotvec() if prev_orient is None else prev_orient
-        init_transl = left_joints[t, 0] if prev_transl is None else prev_transl
+    if use_batch:
+        # Batch fitting mode - process all frames at once (or in chunks)
+        actual_batch_size = batch_size if batch_size > 0 else T
 
-        hand_pose, global_orient, transl, _ = fit_mano_to_joints(
-            left_joints[t],
-            mano_root,
-            is_rhand=False,
-            num_pca=num_pca,
-            num_iters=num_iters,
-            device=device,
-            init_transl=init_transl,
-            init_orient=init_orient,
-        )
-        results['left_hand_pose'][t] = hand_pose
-        results['left_global_orient'][t] = global_orient
-        results['left_transl'][t] = transl
-        prev_orient = global_orient
-        prev_transl = transl
+        # Quick sequential initialization (few iterations per frame to build chained init)
+        # This replicates the per-frame initialization advantage
+        quick_iters = 30  # Just enough to get reasonable init
 
-    prev_orient = None
-    prev_transl = None
-    for t in tqdm(range(T), desc='Right hand'):
-        wrist_rot = right_wrist_tf[t, :3, :3]
-        init_orient = R.from_matrix(wrist_rot).as_rotvec() if prev_orient is None else prev_orient
-        init_transl = right_joints[t, 0] if prev_transl is None else prev_transl
+        # Left hand quick init
+        left_init_poses = np.zeros((T, num_pca), dtype=np.float32)
+        left_init_orients = np.zeros((T, 3), dtype=np.float32)
+        left_init_transls = np.zeros((T, 3), dtype=np.float32)
 
-        hand_pose, global_orient, transl, _ = fit_mano_to_joints(
-            right_joints[t],
-            mano_root,
-            is_rhand=True,
-            num_pca=num_pca,
-            num_iters=num_iters,
-            device=device,
-            init_transl=init_transl,
-            init_orient=init_orient,
-        )
-        results['right_hand_pose'][t] = hand_pose
-        results['right_global_orient'][t] = global_orient
-        results['right_transl'][t] = transl
-        prev_orient = global_orient
-        prev_transl = transl
+        prev_orient = None
+        prev_transl = None
+        for t in tqdm(range(T), desc='Left hand (init)'):
+            wrist_rot = left_wrist_tf[t, :3, :3]
+            init_orient = R.from_matrix(wrist_rot).as_rotvec() if prev_orient is None else prev_orient
+            init_transl = left_joints[t, 0] if prev_transl is None else prev_transl
+
+            hand_pose, global_orient, transl, _ = fit_mano_to_joints(
+                left_joints[t],
+                mano_root,
+                is_rhand=False,
+                num_pca=num_pca,
+                num_iters=quick_iters,
+                device=device,
+                init_transl=init_transl,
+                init_orient=init_orient,
+            )
+            left_init_poses[t] = hand_pose
+            left_init_orients[t] = global_orient
+            left_init_transls[t] = transl
+            prev_orient = global_orient
+            prev_transl = transl
+
+        # Right hand quick init
+        right_init_poses = np.zeros((T, num_pca), dtype=np.float32)
+        right_init_orients = np.zeros((T, 3), dtype=np.float32)
+        right_init_transls = np.zeros((T, 3), dtype=np.float32)
+
+        prev_orient = None
+        prev_transl = None
+        for t in tqdm(range(T), desc='Right hand (init)'):
+            wrist_rot = right_wrist_tf[t, :3, :3]
+            init_orient = R.from_matrix(wrist_rot).as_rotvec() if prev_orient is None else prev_orient
+            init_transl = right_joints[t, 0] if prev_transl is None else prev_transl
+
+            hand_pose, global_orient, transl, _ = fit_mano_to_joints(
+                right_joints[t],
+                mano_root,
+                is_rhand=True,
+                num_pca=num_pca,
+                num_iters=quick_iters,
+                device=device,
+                init_transl=init_transl,
+                init_orient=init_orient,
+            )
+            right_init_poses[t] = hand_pose
+            right_init_orients[t] = global_orient
+            right_init_transls[t] = transl
+            prev_orient = global_orient
+            prev_transl = transl
+
+        # Process left hand in batches with good initialization
+        for start in tqdm(range(0, T, actual_batch_size), desc='Left hand (batch)'):
+            end = min(start + actual_batch_size, T)
+            hand_pose, global_orient, transl = fit_mano_batch(
+                left_joints[start:end],
+                left_init_orients[start:end],
+                left_init_transls[start:end],
+                mano_root,
+                is_rhand=False,
+                num_pca=num_pca,
+                num_iters=num_iters,
+                device=device,
+                temporal_weight=temporal_weight,
+                init_poses=left_init_poses[start:end],
+            )
+            results['left_hand_pose'][start:end] = hand_pose
+            results['left_global_orient'][start:end] = global_orient
+            results['left_transl'][start:end] = transl
+
+        # Process right hand in batches with good initialization
+        for start in tqdm(range(0, T, actual_batch_size), desc='Right hand (batch)'):
+            end = min(start + actual_batch_size, T)
+            hand_pose, global_orient, transl = fit_mano_batch(
+                right_joints[start:end],
+                right_init_orients[start:end],
+                right_init_transls[start:end],
+                mano_root,
+                is_rhand=True,
+                num_pca=num_pca,
+                num_iters=num_iters,
+                device=device,
+                temporal_weight=temporal_weight,
+                init_poses=right_init_poses[start:end],
+            )
+            results['right_hand_pose'][start:end] = hand_pose
+            results['right_global_orient'][start:end] = global_orient
+            results['right_transl'][start:end] = transl
+
+    else:
+        # Sequential fitting mode (original behavior)
+        prev_orient = None
+        prev_transl = None
+        for t in tqdm(range(T), desc='Left hand'):
+            wrist_rot = left_wrist_tf[t, :3, :3]
+            init_orient = R.from_matrix(wrist_rot).as_rotvec() if prev_orient is None else prev_orient
+            init_transl = left_joints[t, 0] if prev_transl is None else prev_transl
+
+            hand_pose, global_orient, transl, _ = fit_mano_to_joints(
+                left_joints[t],
+                mano_root,
+                is_rhand=False,
+                num_pca=num_pca,
+                num_iters=num_iters,
+                device=device,
+                init_transl=init_transl,
+                init_orient=init_orient,
+            )
+            results['left_hand_pose'][t] = hand_pose
+            results['left_global_orient'][t] = global_orient
+            results['left_transl'][t] = transl
+            prev_orient = global_orient
+            prev_transl = transl
+
+        prev_orient = None
+        prev_transl = None
+        for t in tqdm(range(T), desc='Right hand'):
+            wrist_rot = right_wrist_tf[t, :3, :3]
+            init_orient = R.from_matrix(wrist_rot).as_rotvec() if prev_orient is None else prev_orient
+            init_transl = right_joints[t, 0] if prev_transl is None else prev_transl
+
+            hand_pose, global_orient, transl, _ = fit_mano_to_joints(
+                right_joints[t],
+                mano_root,
+                is_rhand=True,
+                num_pca=num_pca,
+                num_iters=num_iters,
+                device=device,
+                init_transl=init_transl,
+                init_orient=init_orient,
+            )
+            results['right_hand_pose'][t] = hand_pose
+            results['right_global_orient'][t] = global_orient
+            results['right_transl'][t] = transl
+            prev_orient = global_orient
+            prev_transl = transl
 
     return results
 
@@ -542,15 +877,16 @@ def get_mano_joints(
     """
     T = len(hand_pose)
 
-    mano = smplx.create(
-        str(mano_root),
-        model_type='mano',
-        is_rhand=is_rhand,
-        use_pca=True,
-        num_pca_comps=num_pca,
-        flat_hand_mean=True,
-        batch_size=T,
-    )
+    with suppress_stdout():
+        mano = smplx.create(
+            str(mano_root),
+            model_type='mano',
+            is_rhand=is_rhand,
+            use_pca=True,
+            num_pca_comps=num_pca,
+            flat_hand_mean=True,
+            batch_size=T,
+        )
 
     with torch.no_grad():
         output = mano(
@@ -578,9 +914,22 @@ def fit_mano_from_meta(
     num_pca: int = 24,
     num_iters: int = 300,
     device: str = 'cuda',
+    use_batch: bool = True,
+    batch_size: int = 0,
+    temporal_weight: float = 0.1,
 ) -> Dict[str, np.ndarray]:
     """
     Run MANO fitting for a metadata entry.
+
+    Args:
+        meta: Metadata dictionary containing hdf5_path and downsample_step
+        mano_root: Path to MANO model
+        num_pca: Number of PCA components
+        num_iters: Number of optimization iterations
+        device: Device to use
+        use_batch: If True, use batch fitting (much faster)
+        batch_size: Maximum batch size for batch fitting. 0 means all frames at once.
+        temporal_weight: Weight for temporal smoothness loss in batch mode
 
     Returns a dict containing MANO parameters along with frame indices and downsample step.
     """
@@ -601,6 +950,9 @@ def fit_mano_from_meta(
         num_pca=num_pca,
         num_iters=num_iters,
         device=device,
+        use_batch=use_batch,
+        batch_size=batch_size,
+        temporal_weight=temporal_weight,
     )
     fits['frame_indices'] = frame_indices
     fits['downsample_step'] = step
@@ -760,6 +1112,9 @@ def main(args: argparse.Namespace):
                     num_pca=args.mano_num_pca,
                     num_iters=args.mano_num_iters,
                     device=fit_device,
+                    use_batch=not args.no_batch,
+                    batch_size=args.mano_batch_size,
+                    temporal_weight=args.temporal_weight,
                 )
                 np.savez(mano_path, **mano_fits)
             else:
@@ -794,6 +1149,9 @@ def main(args: argparse.Namespace):
         'mano_num_pca': args.mano_num_pca,
         'mano_num_iters': args.mano_num_iters,
         'mano_device': fit_device,
+        'use_batch': not args.no_batch,
+        'mano_batch_size': args.mano_batch_size,
+        'temporal_weight': args.temporal_weight,
         'sequences': processed,
     }
     with (out_root / 'preprocess_log.json').open('w') as f:
@@ -814,4 +1172,7 @@ if __name__ == '__main__':
     parser.add_argument('--mano_num_pca', type=int, default=24, help='Number of PCA components for MANO fitting')
     parser.add_argument('--mano_num_iters', type=int, default=300, help='Optimization iterations per frame for MANO fitting')
     parser.add_argument('--mano_device', type=int, default=0, help='GPU device id for MANO fitting (-1 for CPU)')
+    parser.add_argument('--no_batch', action='store_true', help='Disable batch MANO fitting (use slower per-frame fitting)')
+    parser.add_argument('--mano_batch_size', type=int, default=0, help='Batch size for MANO fitting (0 = all frames at once)')
+    parser.add_argument('--temporal_weight', type=float, default=0.1, help='Temporal smoothness weight for batch MANO fitting')
     main(parser.parse_args())
