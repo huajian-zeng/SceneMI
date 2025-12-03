@@ -234,9 +234,9 @@ class TrainingOptions:
             "help": "Number of evaluations without improvement before stopping. Set to 0 to disable early stopping."
         })
     early_stop_metric: str = field(
-        default='mse',
+        default='mse_corr_combined',
         metadata={
-            "help": "Metric to monitor for early stopping. Options: mse, diversity, smoothness, gt_correlation"
+            "help": "Metric to monitor for early stopping. Options: mse, diversity, smoothness, gt_correlation, mse_corr_combined (recommended)"
         })
     early_stop_min_delta: float = field(
         default=0.0,
@@ -565,6 +565,10 @@ def parse_and_load_from_model(parser: HfArgumentParser,
     for cls in [DataOptions, ModelOptions, DiffusionOptions, TrainingOptions]: # EvaluationOptions
         for field in fields(cls):
             args_to_overwrite.append(field.name)
+
+    # Additional fields from GenerateOptions that affect model architecture
+    additional_fields = ['motion_enc_frames']
+    args_to_overwrite.extend(additional_fields)
 
     # load args from model
     if model_path is not None:

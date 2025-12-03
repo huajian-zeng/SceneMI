@@ -566,6 +566,15 @@ class TrainLoop:
         if correlations:
             eval_metrics['gt_correlation'] = np.mean(correlations)
 
+        # 6. Combined metric: mse / (gt_correlation + eps)
+        # Lower is better: want low MSE AND high correlation
+        if 'gt_correlation' in eval_metrics and eval_metrics['gt_correlation'] > 0:
+            # Normalize MSE to similar scale as correlation (0-1 range typically)
+            # Use log(1 + mse) to handle large MSE values
+            mse_normalized = np.log1p(eval_metrics['mse'])
+            # Combined: lower is better (low MSE, high correlation)
+            eval_metrics['mse_corr_combined'] = mse_normalized / (eval_metrics['gt_correlation'] + 1e-6)
+
         return eval_metrics
 
     def run_step(self, batch, cond):
