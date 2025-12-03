@@ -244,32 +244,50 @@ def main(args: argparse.Namespace) -> None:
 
     saved = []
     skipped = []
-    for frame_idx in frame_indices:
-        frame = _load_frame(mp4_path, frame_idx)
-        mask, score = _run_sam3(frame, prompt)
+    # Build search ranges: for each sample point, search from that point up to (but not including) the next sample point
+    num_indices = len(frame_indices)
+    for i, target_idx in enumerate(frame_indices):
+        # Determine the upper bound for searching (exclusive)
+        if i + 1 < num_indices:
+            upper_bound = frame_indices[i + 1]
+        else:
+            # Last sample point: allow searching up to transition_frame_idx (inclusive)
+            upper_bound = (transition_frame_idx + 1) if transition_frame_idx is not None else (target_idx + 1)
 
-        # Skip frame if no mask found (object occluded or not detected)
-        if mask is None:
-            skipped.append(frame_idx)
-            continue
+        # Try frames from target_idx to upper_bound - 1
+        found = False
+        for try_idx in range(target_idx, upper_bound):
+            frame = _load_frame(mp4_path, try_idx)
+            mask, score = _run_sam3(frame, prompt)
 
-        vis = _visualize_mask(frame, mask)
+            if mask is not None:
+                # Found a valid mask
+                if try_idx != target_idx:
+                    print(f"[frame {target_idx:05d}] no mask, found at frame {try_idx:05d} instead")
+                vis = _visualize_mask(frame, mask)
 
-        prefix = f"{seq_id}_frame{frame_idx:05d}"
-        frame_path = out_dir / f"{prefix}.png"
-        vis_path = out_dir / f"{prefix}_seg.png"
-        mask_path = out_dir / f"{prefix}_mask.png"
+                prefix = f"{seq_id}_frame{try_idx:05d}"
+                frame_path = out_dir / f"{prefix}.png"
+                vis_path = out_dir / f"{prefix}_seg.png"
+                mask_path = out_dir / f"{prefix}_mask.png"
 
-        cv2.imwrite(str(frame_path), frame)
-        cv2.imwrite(str(vis_path), vis)
-        cv2.imwrite(str(mask_path), (mask * 255).astype(np.uint8))
+                cv2.imwrite(str(frame_path), frame)
+                cv2.imwrite(str(vis_path), vis)
+                cv2.imwrite(str(mask_path), (mask * 255).astype(np.uint8))
 
-        saved.append((frame_idx, score, frame_path, vis_path, mask_path))
+                saved.append((try_idx, score, frame_path, vis_path, mask_path))
+                found = True
+                break
+
+        if not found:
+            skipped.append((target_idx, upper_bound - 1))
 
     print(f"Prompt='{prompt}'")
     print(f"Transition frame idx (raw fps): {transition_frame_idx}")
     if skipped:
-        print(f"Skipped {len(skipped)} frames (no mask found): {skipped}")
+        print(f"Skipped {len(skipped)} sample point(s) (no mask found in search range):")
+        for target_idx, last_tried in skipped:
+            print(f"  - target frame {target_idx:05d}, searched up to frame {last_tried:05d}")
     for frame_idx, score, frame_path, vis_path, mask_path in saved:
         print(f"[frame {frame_idx:05d}] score={score:.3f} frame={frame_path} vis={vis_path} mask={mask_path}")
 
