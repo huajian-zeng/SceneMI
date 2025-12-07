@@ -78,9 +78,21 @@ def parse_seq_info_grab(seq_id: str, mapping: Dict[str, str]) -> Tuple[str, str,
     return seq_name, subject, obj_name
 
 
-def parse_seq_info_egodex(seq_id: str) -> Tuple[str, None, str]:
-    """Parse sequence info for EgoDex dataset (no subject, seq_name is the id)."""
-    return seq_id, None, seq_id
+def parse_seq_info_egodex(seq_id: str, category: Optional[str] = None) -> Tuple[str, None, str, Optional[str]]:
+    """Parse sequence info for EgoDex dataset (no subject, seq_name is the id).
+
+    Args:
+        seq_id: Sequence ID (e.g., '0' or 'add_remove_lid_0')
+        category: Optional category from hierarchical path
+
+    Returns:
+        (seq_name, subject, obj_name, category)
+    """
+    if category:
+        seq_name = f"{category}_{seq_id}"
+    else:
+        seq_name = seq_id
+    return seq_name, None, seq_name, category
 
 
 def make_mano(
@@ -149,11 +161,19 @@ def main(args: argparse.Namespace):
     if args.data_root is None:
         # Check if seq_path contains the data_repr folder
         if seq_path.is_file() or seq_path.suffix == ".npy":
-            # seq_path is like: <data_root>/<data_repr>/<seq_id>.npy
+            # seq_path can be:
+            # - Flat: <data_root>/<data_repr>/<seq_id>.npy
+            # - Hierarchical: <data_root>/<data_repr>/<category>/<index>.npy
             parent = seq_path.parent
             if parent.name == args.data_repr:
+                # Flat structure
                 inferred_root = parent.parent
                 print(f"Inferred data_root from seq_path: {inferred_root}")
+                args.data_root = str(inferred_root)
+            elif parent.parent.name == args.data_repr:
+                # Hierarchical structure
+                inferred_root = parent.parent.parent
+                print(f"Inferred data_root from seq_path (hierarchical): {inferred_root}")
                 args.data_root = str(inferred_root)
         # Fall back to defaults if inference failed
         if args.data_root is None:
@@ -172,12 +192,19 @@ def main(args: argparse.Namespace):
 
     seq_id = seq_path.stem
 
+    # Detect hierarchical structure for EgoDex: data_repr/category/index.npy
+    egodex_category = None
+    if dataset_type == "egodex":
+        # Check if parent is not the data_repr folder (hierarchical structure)
+        if seq_path.parent.name != args.data_repr:
+            egodex_category = seq_path.parent.name
+
     # Parse sequence info based on dataset type
     if dataset_type == "grab":
         mapping = load_name_map(Path(args.file_names))
         seq_name, subject, obj_name = parse_seq_info_grab(seq_id, mapping)
     elif dataset_type == "egodex":
-        seq_name, subject, obj_name = parse_seq_info_egodex(seq_id)
+        seq_name, subject, obj_name, egodex_category = parse_seq_info_egodex(seq_id, egodex_category)
     else:
         raise ValueError(f"Unknown dataset type: {dataset_type}. Use 'grab' or 'egodex'.")
 
@@ -209,10 +236,27 @@ def main(args: argparse.Namespace):
         obj_mesh_path = assets_root / "contact_meshes" / f"{obj_name}.ply"
     elif dataset_type == "egodex":
         # EgoDex object meshes are in meshes_pointmap folder
-        # Check both subdirectory and flat structure
-        obj_mesh_path = data_root / "meshes_pointmap" / seq_name / f"{seq_name}_mesh_world.ply"
-        if not obj_mesh_path.exists():
-            obj_mesh_path = data_root / "meshes_pointmap" / f"{seq_name}_mesh_world.ply"
+        # Try hierarchical structure first: meshes_pointmap/category/index_mesh_world.ply
+        obj_mesh_path = None
+        mesh_candidates = []
+
+        if egodex_category:
+            # Hierarchical: meshes_pointmap/category/index_mesh_world.ply
+            mesh_candidates.append(data_root / "meshes_pointmap" / egodex_category / f"{seq_id}_mesh_world.ply")
+
+        # Legacy flat structures
+        mesh_candidates.extend([
+            data_root / "meshes_pointmap" / seq_name / f"{seq_name}_mesh_world.ply",
+            data_root / "meshes_pointmap" / f"{seq_name}_mesh_world.ply",
+        ])
+
+        for candidate in mesh_candidates:
+            if candidate.exists():
+                obj_mesh_path = candidate
+                break
+
+        if obj_mesh_path is None:
+            obj_mesh_path = mesh_candidates[0]  # For error message
 
     if not obj_mesh_path.exists():
         raise FileNotFoundError(f"Object mesh not found at {obj_mesh_path}")

@@ -821,11 +821,22 @@ def compute_sdf(
     return d_flat.reshape(T, J)
 
 
-def load_object_mesh(mesh_dir: Path, seq_id: str) -> Tuple[trimesh.Trimesh, np.ndarray, np.ndarray]:
+def load_object_mesh(
+    mesh_dir: Path,
+    seq_id: str,
+    category: Optional[str] = None,
+    index: Optional[str] = None,
+) -> Tuple[trimesh.Trimesh, np.ndarray, np.ndarray]:
     """
     Load object mesh and its world pose from the SAM-3D pipeline output.
 
     Applies coordinate transformation from EgoDex to GRAB coordinate system.
+
+    Args:
+        mesh_dir: Base directory for meshes
+        seq_id: Sequence ID (e.g., 'basic_pick_place_0')
+        category: Optional category name for hierarchical structure
+        index: Optional index for hierarchical structure
 
     Returns:
         mesh: Trimesh object in canonical frame (transformed to GRAB coords)
@@ -836,10 +847,17 @@ def load_object_mesh(mesh_dir: Path, seq_id: str) -> Tuple[trimesh.Trimesh, np.n
         FileNotFoundError: If no mesh file is found for the sequence
     """
     # Try different mesh file patterns
-    mesh_candidates = [
+    mesh_candidates = []
+
+    # Hierarchical structure: meshes_pointmap/category/index_mesh_world.ply
+    if category and index:
+        mesh_candidates.append(mesh_dir / category / f'{index}_mesh_world.ply')
+
+    # Legacy flat structures
+    mesh_candidates.extend([
         mesh_dir / f'{seq_id}_mesh_world.ply',
         mesh_dir / seq_id / f'{seq_id}_mesh_world.ply',
-    ]
+    ])
 
     for path in mesh_candidates:
         if path.exists():
@@ -965,9 +983,20 @@ def process_episode_from_meta(
     mesh_dir: Path,
     mano_root: Path,
     grasp_len: int = 50,
+    category: Optional[str] = None,
+    index: Optional[str] = None,
 ) -> Tuple[str, np.ndarray, np.ndarray, np.ndarray, int, int]:
     """
     Process a single EgoDex episode using MANO fits and object mesh.
+
+    Args:
+        meta: Metadata dictionary
+        mano_fits: MANO fitting results
+        mesh_dir: Directory containing object meshes
+        mano_root: Path to MANO model
+        grasp_len: Target length for grasp interpolation
+        category: Optional category name for hierarchical structure
+        index: Optional index for hierarchical structure
 
     Returns:
         seq_id, full_seq, grasp_interp, inter_seq, transition_idx, end_idx
@@ -984,7 +1013,7 @@ def process_episode_from_meta(
         )
 
     # Load object mesh
-    obj_mesh, obj_pos, obj_rot = load_object_mesh(mesh_dir, seq_id)
+    obj_mesh, obj_pos, obj_rot = load_object_mesh(mesh_dir, seq_id, category=category, index=index)
 
     # Get MANO joints for SDF computation
     left_joints = get_mano_joints(
@@ -1047,10 +1076,43 @@ def process_episode_from_meta(
 
 
 def list_meta_jsons(sep_dir: Path) -> List[Path]:
-    """List all metadata JSON files in separating_idcs directory."""
+    """List all metadata JSON files in separating_idcs directory.
+
+    Supports both flat structure (legacy):
+        separating_idcs/category_index.json
+
+    And hierarchical structure (new):
+        separating_idcs/category/index.json
+    """
     if not sep_dir.exists():
         return []
+
+    # Try hierarchical structure first (category/index.json)
+    hierarchical = sorted(sep_dir.glob('*/*.json'))
+    if hierarchical:
+        return hierarchical
+
+    # Fall back to flat structure (category_index.json)
     return sorted(sep_dir.glob('*.json'))
+
+
+def _detect_path_structure(meta_path: Path, sep_dir: Path) -> Tuple[Optional[str], Optional[str], bool]:
+    """Detect whether meta_path uses hierarchical or flat structure.
+
+    Returns:
+        (category, index, is_hierarchical)
+        - For hierarchical (sep_dir/category/index.json): ('category', 'index', True)
+        - For flat (sep_dir/category_index.json): (None, None, False)
+    """
+    # Check if parent is sep_dir (flat) or a subdirectory (hierarchical)
+    if meta_path.parent == sep_dir:
+        # Flat structure: category_index.json
+        return None, None, False
+    else:
+        # Hierarchical structure: category/index.json
+        category = meta_path.parent.name
+        index = meta_path.stem
+        return category, index, True
 
 
 def main(args: argparse.Namespace):
@@ -1095,17 +1157,34 @@ def main(args: argparse.Namespace):
             with meta_path.open('r') as f:
                 meta = json.load(f)
 
-            seq_id = meta.get('sequence_name', meta_path.stem)
+            # Detect path structure
+            category, index, is_hierarchical = _detect_path_structure(meta_path, sep_dir)
 
-            # Load MANO fits
-            mano_path = mano_dir / f'{seq_id}_mano.npz'
+            if is_hierarchical:
+                seq_id = f'{category}_{index}'
+            else:
+                seq_id = meta.get('sequence_name', meta_path.stem)
+                # Try to extract category/index from seq_id for legacy compatibility
+                if '_' in seq_id:
+                    parts = seq_id.rsplit('_', 1)
+                    if len(parts) == 2 and parts[1].isdigit():
+                        category, index = parts[0], parts[1]
+
+            # Determine MANO path based on structure
+            if is_hierarchical:
+                mano_subdir = mano_dir / category
+                mano_subdir.mkdir(parents=True, exist_ok=True)
+                mano_path = mano_subdir / f'{index}_mano.npz'
+            else:
+                mano_path = mano_dir / f'{seq_id}_mano.npz'
+
             need_fit = args.force_refit or not mano_path.exists()
             if need_fit:
                 if args.skip_mano_fit:
                     print(f'[WARN] MANO fits missing for {seq_id} and fitting is disabled; skipping.')
                     continue
                 print(f'Fitting MANO for {seq_id} -> {mano_path}')
-                mano_dir.mkdir(parents=True, exist_ok=True)
+                mano_path.parent.mkdir(parents=True, exist_ok=True)
                 mano_fits = fit_mano_from_meta(
                     meta,
                     mano_root,
@@ -1120,20 +1199,33 @@ def main(args: argparse.Namespace):
             else:
                 mano_fits = dict(np.load(mano_path))
 
-            seq_id, full_seq, grasp_seq_interp, inter_seq, transition_idx, _ = process_episode_from_meta(
+            seq_id_out, full_seq, grasp_seq_interp, inter_seq, transition_idx, _ = process_episode_from_meta(
                 meta,
                 mano_fits,
                 mesh_dir,
                 mano_root,
                 grasp_len=args.grasp_len,
+                category=category,
+                index=index,
             )
         except Exception as exc:
             print(f'[WARN] Skipping {meta_path}: {exc}')
             continue
 
-        np.save(full_dir / f'{seq_id}.npy', full_seq)
-        np.save(grasp_dir / f'{seq_id}.npy', grasp_seq_interp)
-        np.save(inter_dir / f'{seq_id}.npy', inter_seq)
+        # Save outputs with hierarchical structure if applicable
+        if is_hierarchical:
+            out_full_dir = full_dir / category
+            out_grasp_dir = grasp_dir / category
+            out_inter_dir = inter_dir / category
+            for d in [out_full_dir, out_grasp_dir, out_inter_dir]:
+                d.mkdir(parents=True, exist_ok=True)
+            np.save(out_full_dir / f'{index}.npy', full_seq)
+            np.save(out_grasp_dir / f'{index}.npy', grasp_seq_interp)
+            np.save(out_inter_dir / f'{index}.npy', inter_seq)
+        else:
+            np.save(full_dir / f'{seq_id}.npy', full_seq)
+            np.save(grasp_dir / f'{seq_id}.npy', grasp_seq_interp)
+            np.save(inter_dir / f'{seq_id}.npy', inter_seq)
 
         processed.append(seq_id)
         print(

@@ -55,7 +55,9 @@ import contextlib
 import io
 import json
 import os
+import signal
 import sys
+import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -204,6 +206,9 @@ class PipelineConfig:
     skip_existing: bool = True
     save_intermediates: bool = False
     verbose: bool = True
+    mano_only: bool = False  # If True, only fit MANO (skip SAM3, depth, SAM-3D)
+    num_workers: int = 1  # Number of parallel workers for mano_only mode
+    gpu_ids: List[int] = field(default_factory=list)  # GPU IDs for multi-GPU parallel processing
 
 
 # =============================================================================
@@ -937,6 +942,234 @@ def process_sam3d_reconstruction(
     )
 
     return mesh, cam_ext
+
+
+# =============================================================================
+# Intermediate File Saving (for visualization/debugging)
+# =============================================================================
+
+def save_combined_ply(
+    out_path: Path,
+    mesh_xyz: np.ndarray,
+    joints_xyz: np.ndarray,
+    cloud_xyz: Optional[np.ndarray] = None,
+    mesh_col: Tuple[int, int, int] = (255, 255, 0),
+    cloud_col: Tuple[int, int, int] = (160, 160, 160),
+) -> None:
+    """Save a combined PLY file with mesh vertices, joints, and optional point cloud.
+
+    Args:
+        out_path: Output path for the PLY file
+        mesh_xyz: (N, 3) mesh vertex positions
+        joints_xyz: (J, 3) joint positions
+        cloud_xyz: Optional (M, 3) point cloud positions
+        mesh_col: RGB color for mesh vertices
+        cloud_col: RGB color for point cloud
+    """
+    pts = []
+    cols = []
+
+    # Add point cloud (gray)
+    if cloud_xyz is not None and cloud_xyz.size > 0:
+        pts.append(cloud_xyz)
+        cols.append(np.tile(np.array(cloud_col, dtype=np.uint8), (cloud_xyz.shape[0], 1)))
+
+    # Add mesh vertices (yellow)
+    if mesh_xyz.size > 0:
+        pts.append(mesh_xyz)
+        cols.append(np.tile(np.array(mesh_col, dtype=np.uint8), (mesh_xyz.shape[0], 1)))
+
+    # Add joints with per-finger colors
+    if joints_xyz.size > 0:
+        joint_cols = get_joint_colors(joints_xyz.shape[0])
+        pts.append(joints_xyz)
+        cols.append(joint_cols)
+
+    if pts:
+        pts_all = np.concatenate(pts, axis=0)
+        cols_all = np.concatenate(cols, axis=0)
+    else:
+        pts_all = np.zeros((0, 3), dtype=np.float32)
+        cols_all = np.zeros((0, 3), dtype=np.uint8)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="ascii") as f:
+        f.write("ply\nformat ascii 1.0\n")
+        f.write(f"element vertex {pts_all.shape[0]}\n")
+        f.write("property float x\nproperty float y\nproperty float z\n")
+        f.write("property uchar red\nproperty uchar green\nproperty uchar blue\n")
+        f.write("end_header\n")
+        for (x, y, z), (r, g, b) in zip(pts_all, cols_all):
+            f.write(f"{float(x)} {float(y)} {float(z)} {int(r)} {int(g)} {int(b)}\n")
+
+
+def get_joint_colors(num_joints: int) -> np.ndarray:
+    """Generate colors for hand joints based on finger assignment."""
+    # Color scheme: different color per finger
+    finger_colors = {
+        'thumb': [238, 130, 238],    # violet
+        'index': [255, 99, 71],      # tomato
+        'middle': [230, 245, 250],   # azure
+        'ring': [173, 255, 47],      # green-yellow
+        'little': [0, 152, 191],     # cyan
+        'wrist': [255, 0, 0],        # red
+    }
+
+    cols = []
+    for i in range(num_joints):
+        # Map joint index to finger (assuming standard MANO joint order)
+        if i == 0:
+            cols.append(finger_colors['wrist'])
+        elif i in [1, 2, 3, 16]:  # index
+            cols.append(finger_colors['index'])
+        elif i in [4, 5, 6, 17]:  # middle
+            cols.append(finger_colors['middle'])
+        elif i in [7, 8, 9, 18]:  # little/pinky
+            cols.append(finger_colors['little'])
+        elif i in [10, 11, 12, 19]:  # ring
+            cols.append(finger_colors['ring'])
+        elif i in [13, 14, 15, 20]:  # thumb
+            cols.append(finger_colors['thumb'])
+        else:
+            cols.append(finger_colors['wrist'])
+
+    return np.array(cols, dtype=np.uint8)
+
+
+def pointmap_to_world_cloud(
+    pointmaps: Dict[int, np.ndarray],
+    masks: Dict[int, np.ndarray],
+    h5_path: Path,
+    downsample: int = 4,
+) -> np.ndarray:
+    """Convert pointmaps to world coordinate point cloud.
+
+    Args:
+        pointmaps: Dict mapping frame_idx to (H, W, 3) pointmaps in camera coords
+        masks: Dict mapping frame_idx to (H, W) binary masks
+        h5_path: Path to HDF5 file for camera extrinsics
+        downsample: Downsample factor for point cloud
+
+    Returns:
+        cloud_world: (N, 3) point cloud in world coordinates
+    """
+    if not pointmaps:
+        return np.zeros((0, 3), dtype=np.float32)
+
+    with h5py.File(h5_path, 'r') as root:
+        cam_ext_all = np.asarray(root["/transforms/camera"], dtype=np.float32)
+
+    all_points = []
+
+    for frame_idx, pointmap in pointmaps.items():
+        # Get camera extrinsics for this frame
+        max_idx = cam_ext_all.shape[0] - 1
+        cam_idx = min(frame_idx, max_idx)
+        cam_ext = cam_ext_all[cam_idx]
+
+        # Get mask if available
+        H, W = pointmap.shape[:2]
+        if frame_idx in masks:
+            mask = masks[frame_idx]
+            if mask.shape != (H, W):
+                mask = cv2.resize(mask, (W, H), interpolation=cv2.INTER_NEAREST)
+        else:
+            mask = np.ones((H, W), dtype=np.uint8)
+
+        # Extract valid points (downsample for efficiency)
+        valid = np.isfinite(pointmap).all(axis=-1) & (mask > 0)
+        ys, xs = np.where(valid)
+
+        # Downsample
+        if downsample > 1:
+            indices = np.arange(0, len(ys), downsample)
+            ys, xs = ys[indices], xs[indices]
+
+        if len(ys) == 0:
+            continue
+
+        points_cam = pointmap[ys, xs]  # (N, 3)
+
+        # Transform to world coordinates
+        homo = np.concatenate([points_cam, np.ones((points_cam.shape[0], 1), dtype=np.float32)], axis=1)
+        points_world = (cam_ext @ homo.T).T[:, :3]
+
+        all_points.append(points_world)
+
+    if all_points:
+        return np.concatenate(all_points, axis=0).astype(np.float32)
+    return np.zeros((0, 3), dtype=np.float32)
+
+
+def get_joints_at_frame(
+    h5_path: Path,
+    frame_idx: int,
+) -> np.ndarray:
+    """Load all hand joint positions at a specific frame in world coordinates.
+
+    Returns:
+        joints: (42, 3) array of joint positions (21 left + 21 right)
+    """
+    all_joint_names = (
+        EGODEX_TO_MANO_LEFT + EGODEX_FINGERTIPS_LEFT +
+        EGODEX_TO_MANO_RIGHT + EGODEX_FINGERTIPS_RIGHT
+    )
+
+    with h5py.File(h5_path, 'r') as root:
+        joints = []
+        for name in all_joint_names:
+            tf = root[f'/transforms/{name}'][frame_idx]
+            pos = tf[:3, 3]
+            joints.append(pos)
+
+    joints = np.array(joints, dtype=np.float32)
+    # Transform to GRAB coordinate system
+    joints = transform_points(joints, EGODEX_TO_GRAB_TRANSFORM)
+    return joints
+
+
+def save_intermediate_visualization(
+    seq_id: str,
+    out_dir: Path,
+    obj_mesh: trimesh.Trimesh,
+    pointmaps: Dict[int, np.ndarray],
+    masks: Dict[int, np.ndarray],
+    h5_path: Path,
+    frame_idx: int,
+    verbose: bool = True,
+) -> None:
+    """Save intermediate visualization PLY with cloud, mesh, and joints.
+
+    All data is transformed to GRAB coordinate system for consistency with
+    the final DiffH2O representation.
+
+    Saves: {seq_id}/{seq_id}_cloud_mesh_joint_world.ply
+    """
+    seq_out_dir = out_dir / seq_id
+    seq_out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Get mesh vertices and transform from ARKit world to GRAB coords
+    # (obj_mesh from process_sam3d_reconstruction is in ARKit world coords)
+    mesh_xyz = np.asarray(obj_mesh.vertices, dtype=np.float32)
+    mesh_xyz = transform_points(mesh_xyz, EGODEX_TO_GRAB_TRANSFORM)
+
+    # Get point cloud from pointmaps (transform from camera to ARKit world, then to GRAB coords)
+    cloud_world = pointmap_to_world_cloud(pointmaps, masks, h5_path, downsample=4)
+    if cloud_world.size > 0:
+        cloud_world = transform_points(cloud_world, EGODEX_TO_GRAB_TRANSFORM)
+
+    # Get joints at the specified frame (already transformed to GRAB coords in get_joints_at_frame)
+    joints_world = get_joints_at_frame(h5_path, frame_idx)
+
+    # Save combined PLY
+    out_path = seq_out_dir / f"{seq_id}_cloud_mesh_joint_world.ply"
+    save_combined_ply(out_path, mesh_xyz, joints_world, cloud_world)
+
+    if verbose:
+        print(f"  Saved intermediate visualization to {out_path}")
+        print(f"    - Mesh vertices: {mesh_xyz.shape[0]}")
+        print(f"    - Point cloud: {cloud_world.shape[0]}")
+        print(f"    - Joints: {joints_world.shape[0]}")
 
 
 # =============================================================================
@@ -1685,7 +1918,7 @@ class EgodexPipeline:
         self.config = config
         self.model_manager = ModelManager(config)
 
-        # Create output directories
+        # Create output directories (base dirs only, subdirs created per sequence)
         self.out_root = config.out_root
         self.sep_dir = self.out_root / "separating_idcs"
         self.mesh_dir = self.out_root / "meshes_pointmap"
@@ -1694,9 +1927,26 @@ class EgodexPipeline:
         self.grasp_dir = self.out_root / "diffh2o_representation_grasp"
         self.inter_dir = self.out_root / "diffh2o_representation_interaction"
 
+        # Only create base directories, subdirs created on demand
         for d in [self.sep_dir, self.mesh_dir, self.mano_dir,
                   self.full_dir, self.grasp_dir, self.inter_dir]:
             d.mkdir(parents=True, exist_ok=True)
+
+    def _get_output_path(self, base_dir: Path, category: str, index: str, suffix: str) -> Path:
+        """Get output path with category/index structure.
+
+        Args:
+            base_dir: Base output directory (e.g., self.sep_dir)
+            category: Category name (e.g., 'basic_pick_place')
+            index: Sequence index (e.g., '0')
+            suffix: File suffix (e.g., '.json', '.npy', '_mano.npz')
+
+        Returns:
+            Full path like base_dir/category/index{suffix}
+        """
+        out_dir = base_dir / category
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return out_dir / f"{index}{suffix}"
 
     def discover_sequences(self) -> List[Path]:
         """Find all HDF5 files to process."""
@@ -1737,17 +1987,25 @@ class EgodexPipeline:
             print(f"[WARN] Unknown step '{self.config.resume_from}', starting from beginning")
             return 0
 
-    def check_existing(self, seq_id: str) -> bool:
+    def check_existing(self, category: str, index: str) -> bool:
         """Check if sequence has already been processed."""
         if not self.config.skip_existing:
             return False
-        return (self.full_dir / f"{seq_id}.npy").exists()
+        if self.config.mano_only:
+            # For mano_only mode, check if MANO fits exist
+            mano_path = self._get_output_path(self.mano_dir, category, index, "_mano.npz")
+            return mano_path.exists()
+        # For full pipeline, check if final representation exists
+        full_path = self._get_output_path(self.full_dir, category, index, ".npy")
+        return full_path.exists()
 
     def process_sequence(self, h5_path: Path) -> bool:
         """Process a single sequence through all pipeline steps."""
-        seq_id = f"{h5_path.parent.name}_{h5_path.stem}"
+        category = h5_path.parent.name  # e.g., 'basic_pick_place'
+        index = h5_path.stem  # e.g., '0'
+        seq_id = f"{category}_{index}"  # For logging
 
-        if self.check_existing(seq_id):
+        if self.check_existing(category, index):
             if self.config.verbose:
                 print(f"[SKIP] {seq_id} already exists")
             return True
@@ -1765,21 +2023,59 @@ class EgodexPipeline:
         mano_fits = None
 
         try:
-            # Step 1: Metadata extraction
-            if start_step <= 0:
+            # Step 1: Metadata extraction (always needed for MANO fitting)
+            meta_path = self._get_output_path(self.sep_dir, category, index, ".json")
+            if start_step <= 0 or not meta_path.exists():
                 if self.config.verbose:
                     print("[Step 1/6] Extracting metadata...")
                 meta = extract_metadata(h5_path, self.config)
 
                 # Save metadata
-                meta_path = self.sep_dir / f"{seq_id}.json"
                 with meta_path.open("w") as f:
                     json.dump(meta, f, indent=2)
             else:
                 # Load existing metadata
-                meta_path = self.sep_dir / f"{seq_id}.json"
                 with meta_path.open("r") as f:
                     meta = json.load(f)
+
+            # If mano_only mode, skip steps 2-4 and jump to MANO fitting
+            if self.config.mano_only:
+                if self.config.verbose:
+                    print("[MANO-ONLY MODE] Skipping SAM3, Depth-Anything, SAM-3D...")
+
+                # MANO fitting
+                if self.config.verbose:
+                    print("[MANO] Fitting MANO parameters...")
+
+                h5_path_for_mano = Path(meta['hdf5_path'])
+                step = int(meta.get('downsample_step', 1))
+
+                with h5py.File(h5_path_for_mano, 'r') as root:
+                    n_frames = root['/transforms/leftHand'].shape[0]
+                frame_indices = np.arange(0, n_frames, step)
+
+                mano_fits = fit_mano_sequence(
+                    self.model_manager,
+                    h5_path_for_mano,
+                    frame_indices,
+                    verbose=self.config.verbose,
+                    use_batch=self.config.mano_use_batch,
+                    batch_size=self.config.mano_batch_size,
+                    temporal_weight=self.config.mano_temporal_weight,
+                )
+                mano_fits['frame_indices'] = frame_indices
+                mano_fits['downsample_step'] = step
+
+                # Save MANO fits
+                mano_path = self._get_output_path(self.mano_dir, category, index, "_mano.npz")
+                np.savez(mano_path, **mano_fits)
+
+                if self.config.verbose:
+                    print(f"[SUCCESS] {seq_id}: MANO fits saved to {mano_path}")
+
+                return True
+
+            # Full pipeline: Steps 2-6
 
             # Step 2: SAM3 segmentation
             if start_step <= 1:
@@ -1798,6 +2094,7 @@ class EgodexPipeline:
                 )
 
             # Step 4: SAM-3D reconstruction
+            mesh_path = self._get_output_path(self.mesh_dir, category, index, "_mesh_world.ply")
             if start_step <= 3:
                 if self.config.verbose:
                     print("[Step 4/6] Running SAM-3D reconstruction...")
@@ -1806,31 +2103,49 @@ class EgodexPipeline:
                 )
 
                 # Save mesh
-                mesh_path = self.mesh_dir / f"{seq_id}_mesh_world.ply"
                 obj_mesh.export(str(mesh_path))
+
+                # Save intermediate visualization if requested
+                if self.config.save_intermediates:
+                    if self.config.verbose:
+                        print("  Saving intermediate visualization...")
+                    frame_idx = meta.get('transition_frame_idx', 0)
+                    # Use category/index structure for intermediate files too
+                    vis_out_dir = self.mesh_dir / category
+                    vis_out_dir.mkdir(parents=True, exist_ok=True)
+                    save_intermediate_visualization(
+                        seq_id=index,
+                        out_dir=vis_out_dir,
+                        obj_mesh=obj_mesh,
+                        pointmaps=pointmaps,
+                        masks=masks,
+                        h5_path=Path(meta['hdf5_path']),
+                        frame_idx=frame_idx,
+                        verbose=self.config.verbose,
+                    )
             else:
                 # Load existing mesh
-                mesh_path = self.mesh_dir / f"{seq_id}_mesh_world.ply"
                 if mesh_path.exists():
                     obj_mesh = trimesh.load(mesh_path, process=False)
                 else:
                     raise FileNotFoundError(f"Mesh not found: {mesh_path}")
 
             # Step 5: MANO fitting
+            mano_path = self._get_output_path(self.mano_dir, category, index, "_mano.npz")
             if start_step <= 4:
                 if self.config.verbose:
                     print("[Step 5/6] Fitting MANO parameters...")
 
-                h5_path = Path(meta['hdf5_path'])
+                h5_path_for_mano = Path(meta['hdf5_path'])
                 step = int(meta.get('downsample_step', 1))
 
-                with h5py.File(h5_path, 'r') as root:
+                with h5py.File(h5_path_for_mano, 'r') as root:
                     n_frames = root['/transforms/leftHand'].shape[0]
                 frame_indices = np.arange(0, n_frames, step)
 
                 mano_fits = fit_mano_sequence(
                     self.model_manager,
-                    h5_path,
+                    h5_path_for_mano,
                     frame_indices,
                     verbose=self.config.verbose,
                     use_batch=self.config.mano_use_batch,
@@ -1841,11 +2156,9 @@ class EgodexPipeline:
                 mano_fits['downsample_step'] = step
 
                 # Save MANO fits
-                mano_path = self.mano_dir / f"{seq_id}_mano.npz"
                 np.savez(mano_path, **mano_fits)
             else:
                 # Load existing MANO fits
-                mano_path = self.mano_dir / f"{seq_id}_mano.npz"
                 if mano_path.exists():
                     mano_fits = dict(np.load(mano_path))
                 else:
@@ -1859,10 +2172,14 @@ class EgodexPipeline:
                 self.model_manager, meta, mano_fits, obj_mesh, self.config
             )
 
-            # Save outputs
-            np.save(self.full_dir / f"{seq_id}.npy", full_seq)
-            np.save(self.grasp_dir / f"{seq_id}.npy", grasp_seq)
-            np.save(self.inter_dir / f"{seq_id}.npy", inter_seq)
+            # Save outputs with category/index structure
+            full_path = self._get_output_path(self.full_dir, category, index, ".npy")
+            grasp_path = self._get_output_path(self.grasp_dir, category, index, ".npy")
+            inter_path = self._get_output_path(self.inter_dir, category, index, ".npy")
+
+            np.save(full_path, full_seq)
+            np.save(grasp_path, grasp_seq)
+            np.save(inter_path, inter_seq)
 
             if self.config.verbose:
                 print(f"[SUCCESS] {seq_id}: full={len(full_seq)}, grasp={len(grasp_seq)}, inter={len(inter_seq)}")
@@ -1875,6 +2192,47 @@ class EgodexPipeline:
                 traceback.print_exc()
             return False
 
+    def _save_status(
+        self,
+        status: str,
+        total: int,
+        processed: List[str],
+        failed: List[str],
+        skipped: List[str],
+        start_time: float,
+    ) -> Path:
+        """Save current processing status to a JSON file."""
+        import datetime
+
+        elapsed = time.time() - start_time
+        status_data = {
+            "status": status,  # "running", "completed", "interrupted"
+            "timestamp": datetime.datetime.now().isoformat(),
+            "elapsed_seconds": round(elapsed, 2),
+            "elapsed_human": str(datetime.timedelta(seconds=int(elapsed))),
+            "data_root": str(self.config.data_root),
+            "out_root": str(self.config.out_root),
+            "mano_only": self.config.mano_only,
+            "num_workers": self.config.num_workers if self.config.mano_only else 1,
+            "gpu_ids": self.config.gpu_ids if self.config.gpu_ids else [self.config.device],
+            "total_sequences": total,
+            "num_processed": len(processed),
+            "num_failed": len(failed),
+            "num_skipped": len(skipped),
+            "num_remaining": total - len(processed) - len(failed) - len(skipped),
+            "progress_percent": round((len(processed) + len(failed) + len(skipped)) / max(total, 1) * 100, 2),
+            "processed": processed,
+            "failed": failed,
+            "skipped": skipped,
+        }
+
+        status_filename = "pipeline_status_mano.json" if self.config.mano_only else "pipeline_status.json"
+        status_path = self.out_root / status_filename
+        with status_path.open("w") as f:
+            json.dump(status_data, f, indent=2)
+
+        return status_path
+
     def run(self) -> Dict[str, Any]:
         """Run the full pipeline on all sequences."""
         sequences = self.discover_sequences()
@@ -1884,23 +2242,111 @@ class EgodexPipeline:
             print("[WARN] No sequences found. Check data_root and categories.")
             return {"processed": 0, "failed": 0, "skipped": 0}
 
-        # Check required imports
-        missing = self.model_manager.check_imports(['cv2', 'PIL', 'smplx', 'sam3', 'depth_anything_3', 'sam3d'])
+        # Check required imports based on mode
+        if self.config.mano_only:
+            missing = self.model_manager.check_imports(['smplx'])
+            print("[MODE] MANO-only: only fitting MANO parameters (skipping SAM3, Depth, SAM-3D)")
+        else:
+            missing = self.model_manager.check_imports(['cv2', 'PIL', 'smplx', 'sam3', 'depth_anything_3', 'sam3d'])
+
         if missing:
             print("[WARN] Some imports are missing:")
             for m in missing:
                 print(f"  - {m}")
 
+        # Filter out already processed sequences
+        sequences_to_process = []
+        skipped = []
+        for h5_path in sequences:
+            category = h5_path.parent.name
+            index = h5_path.stem
+            seq_id = f"{category}_{index}"
+            if self.check_existing(category, index):
+                skipped.append(seq_id)
+            else:
+                sequences_to_process.append(h5_path)
+
+        total_sequences = len(sequences)
+        print(f"Sequences to process: {len(sequences_to_process)}, skipped (existing): {len(skipped)}")
+
+        # Initialize tracking
+        start_time = time.time()
         processed = []
         failed = []
-        skipped = []
+        interrupted = False
+
+        # Save initial status
+        self._save_status("running", total_sequences, processed, failed, skipped, start_time)
+
+        # Setup signal handler for graceful interruption
+        def signal_handler(signum, frame):
+            nonlocal interrupted
+            interrupted = True
+            print("\n[INTERRUPT] Received signal, saving status and exiting...")
+
+        original_sigint = signal.signal(signal.SIGINT, signal_handler)
+        original_sigterm = signal.signal(signal.SIGTERM, signal_handler)
+
+        try:
+            # Use multiprocessing for mano_only mode with num_workers > 1
+            if self.config.mano_only and self.config.num_workers > 1 and len(sequences_to_process) > 0:
+                processed, failed = self._run_parallel_with_status(
+                    sequences_to_process, total_sequences, skipped, start_time
+                )
+            else:
+                processed, failed = self._run_sequential_with_status(
+                    sequences_to_process, total_sequences, skipped, start_time
+                )
+
+            final_status = "completed"
+
+        except KeyboardInterrupt:
+            interrupted = True
+            final_status = "interrupted"
+            print("\n[INTERRUPT] KeyboardInterrupt received")
+
+        except Exception as e:
+            final_status = "error"
+            print(f"\n[ERROR] Pipeline error: {e}")
+            if self.config.verbose:
+                traceback.print_exc()
+
+        finally:
+            # Restore signal handlers
+            signal.signal(signal.SIGINT, original_sigint)
+            signal.signal(signal.SIGTERM, original_sigterm)
+
+            # Save final status
+            status_path = self._save_status(
+                final_status, total_sequences, processed, failed, skipped, start_time
+            )
+
+            elapsed = time.time() - start_time
+            print(f"\nPipeline {final_status}:")
+            print(f"  Total: {total_sequences}")
+            print(f"  Processed: {len(processed)}")
+            print(f"  Failed: {len(failed)}")
+            print(f"  Skipped: {len(skipped)}")
+            print(f"  Remaining: {total_sequences - len(processed) - len(failed) - len(skipped)}")
+            print(f"  Elapsed: {elapsed:.1f}s")
+            print(f"  Status saved to: {status_path}")
+
+        return {
+            "status": final_status,
+            "processed": len(processed),
+            "failed": len(failed),
+            "skipped": len(skipped),
+        }
+
+    def _run_sequential(self, sequences: List[Path]) -> Tuple[List[str], List[str]]:
+        """Run processing sequentially (legacy, without status updates)."""
+        processed = []
+        failed = []
 
         for h5_path in tqdm(sequences, desc="Processing sequences"):
-            seq_id = f"{h5_path.parent.name}_{h5_path.stem}"
-
-            if self.check_existing(seq_id):
-                skipped.append(seq_id)
-                continue
+            category = h5_path.parent.name
+            index = h5_path.stem
+            seq_id = f"{category}_{index}"
 
             success = self.process_sequence(h5_path)
             if success:
@@ -1908,27 +2354,270 @@ class EgodexPipeline:
             else:
                 failed.append(seq_id)
 
-        # Save processing log
-        log = {
-            "data_root": str(self.config.data_root),
-            "out_root": str(self.config.out_root),
-            "num_processed": len(processed),
-            "num_failed": len(failed),
-            "num_skipped": len(skipped),
-            "processed": processed,
-            "failed": failed,
-            "skipped": skipped,
-        }
+        return processed, failed
 
-        with (self.out_root / "pipeline_log.json").open("w") as f:
-            json.dump(log, f, indent=2)
+    def _run_sequential_with_status(
+        self,
+        sequences: List[Path],
+        total: int,
+        skipped: List[str],
+        start_time: float,
+    ) -> Tuple[List[str], List[str]]:
+        """Run processing sequentially with periodic status updates."""
+        processed = []
+        failed = []
+        last_save_time = time.time()
+        save_interval = 60  # Save status every 60 seconds
 
-        print(f"\nPipeline complete:")
-        print(f"  Processed: {len(processed)}")
-        print(f"  Failed: {len(failed)}")
-        print(f"  Skipped: {len(skipped)}")
+        for h5_path in tqdm(sequences, desc="Processing sequences"):
+            category = h5_path.parent.name
+            index = h5_path.stem
+            seq_id = f"{category}_{index}"
 
-        return log
+            success = self.process_sequence(h5_path)
+            if success:
+                processed.append(seq_id)
+            else:
+                failed.append(seq_id)
+
+            # Periodic status save
+            if time.time() - last_save_time > save_interval:
+                self._save_status("running", total, processed, failed, skipped, start_time)
+                last_save_time = time.time()
+
+        return processed, failed
+
+    def _run_parallel(self, sequences: List[Path]) -> Tuple[List[str], List[str]]:
+        """Run processing in parallel using multiprocessing (legacy, without status updates)."""
+        import multiprocessing as mp
+
+        num_workers = min(self.config.num_workers, len(sequences))
+
+        # Determine GPU assignment
+        if self.config.gpu_ids:
+            gpu_ids = self.config.gpu_ids
+        else:
+            # Default to single GPU from --device
+            gpu_id = int(self.config.device.split(':')[-1]) if 'cuda' in self.config.device else -1
+            gpu_ids = [gpu_id] if gpu_id >= 0 else []
+
+        if gpu_ids:
+            print(f"[PARALLEL] Using {num_workers} workers across GPUs: {gpu_ids}")
+        else:
+            print(f"[PARALLEL] Using {num_workers} workers on CPU")
+
+        # Prepare arguments for worker processes
+        # Distribute workers across GPUs in round-robin fashion
+        worker_args = []
+        for i, h5_path in enumerate(sequences):
+            # Assign GPU based on sequence index
+            if gpu_ids:
+                assigned_gpu = gpu_ids[i % len(gpu_ids)]
+                device = f"cuda:{assigned_gpu}"
+            else:
+                device = "cpu"
+
+            worker_args.append((
+                str(h5_path),
+                str(self.config.out_root),
+                str(self.config.mano_root),
+                device,
+                self.config.mano_num_pca,
+                self.config.mano_num_iters,
+                self.config.mano_use_batch,
+                self.config.mano_batch_size,
+                self.config.mano_temporal_weight,
+                self.config.source_fps,
+                self.config.target_fps,
+                self.config.verbose,
+            ))
+
+        # Use spawn context for CUDA compatibility
+        ctx = mp.get_context('spawn')
+        with ctx.Pool(processes=num_workers) as pool:
+            results = list(tqdm(
+                pool.imap(_process_mano_only_worker, worker_args),
+                total=len(worker_args),
+                desc=f"Processing ({num_workers} workers)",
+            ))
+
+        processed = []
+        failed = []
+        for seq_id, success in results:
+            if success:
+                processed.append(seq_id)
+            else:
+                failed.append(seq_id)
+
+        return processed, failed
+
+    def _run_parallel_with_status(
+        self,
+        sequences: List[Path],
+        total: int,
+        skipped: List[str],
+        start_time: float,
+    ) -> Tuple[List[str], List[str]]:
+        """Run processing in parallel with periodic status updates."""
+        import multiprocessing as mp
+
+        num_workers = min(self.config.num_workers, len(sequences))
+
+        # Determine GPU assignment
+        if self.config.gpu_ids:
+            gpu_ids = self.config.gpu_ids
+        else:
+            # Default to single GPU from --device
+            gpu_id = int(self.config.device.split(':')[-1]) if 'cuda' in self.config.device else -1
+            gpu_ids = [gpu_id] if gpu_id >= 0 else []
+
+        if gpu_ids:
+            print(f"[PARALLEL] Using {num_workers} workers across GPUs: {gpu_ids}")
+        else:
+            print(f"[PARALLEL] Using {num_workers} workers on CPU")
+
+        # Prepare arguments for worker processes
+        worker_args = []
+        for i, h5_path in enumerate(sequences):
+            if gpu_ids:
+                assigned_gpu = gpu_ids[i % len(gpu_ids)]
+                device = f"cuda:{assigned_gpu}"
+            else:
+                device = "cpu"
+
+            worker_args.append((
+                str(h5_path),
+                str(self.config.out_root),
+                str(self.config.mano_root),
+                device,
+                self.config.mano_num_pca,
+                self.config.mano_num_iters,
+                self.config.mano_use_batch,
+                self.config.mano_batch_size,
+                self.config.mano_temporal_weight,
+                self.config.source_fps,
+                self.config.target_fps,
+                self.config.verbose,
+            ))
+
+        # Use spawn context for CUDA compatibility
+        ctx = mp.get_context('spawn')
+        processed = []
+        failed = []
+        last_save_time = time.time()
+        save_interval = 60  # Save status every 60 seconds
+
+        with ctx.Pool(processes=num_workers) as pool:
+            with tqdm(total=len(worker_args), desc=f"Processing ({num_workers} workers)") as pbar:
+                for seq_id, success in pool.imap(_process_mano_only_worker, worker_args):
+                    if success:
+                        processed.append(seq_id)
+                    else:
+                        failed.append(seq_id)
+                    pbar.update(1)
+
+                    # Periodic status save
+                    if time.time() - last_save_time > save_interval:
+                        self._save_status("running", total, processed, failed, skipped, start_time)
+                        last_save_time = time.time()
+
+        return processed, failed
+
+
+def _process_mano_only_worker(args: Tuple) -> Tuple[str, bool]:
+    """Worker function for parallel MANO-only processing.
+
+    This function runs in a separate process and handles a single sequence.
+    """
+    (
+        h5_path_str,
+        out_root_str,
+        mano_root_str,
+        device,
+        mano_num_pca,
+        mano_num_iters,
+        mano_use_batch,
+        mano_batch_size,
+        mano_temporal_weight,
+        source_fps,
+        target_fps,
+        verbose,
+    ) = args
+
+    h5_path = Path(h5_path_str)
+    out_root = Path(out_root_str)
+    mano_root = Path(mano_root_str)
+
+    category = h5_path.parent.name
+    index = h5_path.stem
+    seq_id = f"{category}_{index}"
+
+    try:
+        # Create output directories
+        sep_dir = out_root / "separating_idcs" / category
+        mano_dir = out_root / "mano_fits" / category
+        sep_dir.mkdir(parents=True, exist_ok=True)
+        mano_dir.mkdir(parents=True, exist_ok=True)
+
+        # Step 1: Extract metadata
+        meta_path = sep_dir / f"{index}.json"
+        if not meta_path.exists():
+            # Create a minimal config for metadata extraction
+            config = PipelineConfig(
+                source_fps=source_fps,
+                target_fps=target_fps,
+            )
+            meta = extract_metadata(h5_path, config)
+            with meta_path.open("w") as f:
+                json.dump(meta, f, indent=2)
+        else:
+            with meta_path.open("r") as f:
+                meta = json.load(f)
+
+        # Step 2: Fit MANO
+        h5_path_for_mano = Path(meta['hdf5_path'])
+        step = int(meta.get('downsample_step', 1))
+
+        with h5py.File(h5_path_for_mano, 'r') as root:
+            n_frames = root['/transforms/leftHand'].shape[0]
+        frame_indices = np.arange(0, n_frames, step)
+
+        # Create model manager for this worker
+        worker_config = PipelineConfig(
+            mano_root=mano_root,
+            device=device,
+            mano_num_pca=mano_num_pca,
+            mano_num_iters=mano_num_iters,
+            mano_use_batch=mano_use_batch,
+            mano_batch_size=mano_batch_size,
+            mano_temporal_weight=mano_temporal_weight,
+        )
+        model_manager = ModelManager(worker_config)
+
+        mano_fits = fit_mano_sequence(
+            model_manager,
+            h5_path_for_mano,
+            frame_indices,
+            verbose=False,  # Reduce output in parallel mode
+            use_batch=mano_use_batch,
+            batch_size=mano_batch_size,
+            temporal_weight=mano_temporal_weight,
+        )
+        mano_fits['frame_indices'] = frame_indices
+        mano_fits['downsample_step'] = step
+
+        # Save MANO fits
+        mano_path = mano_dir / f"{index}_mano.npz"
+        np.savez(mano_path, **mano_fits)
+
+        if verbose:
+            print(f"[SUCCESS] {seq_id}")
+
+        return seq_id, True
+
+    except Exception as e:
+        print(f"[ERROR] {seq_id}: {e}")
+        return seq_id, False
 
 
 def main():
@@ -1991,9 +2680,19 @@ def main():
     parser.add_argument("--no_skip_existing", action="store_true",
                         help="Reprocess sequences that already have outputs")
     parser.add_argument("--save_intermediates", action="store_true",
-                        help="Save intermediate files (masks, depth maps, etc.)")
+                        help="Save intermediate visualization: {seq_id}_cloud_mesh_joint_world.ply with point cloud, mesh, and joints")
     parser.add_argument("--quiet", action="store_true",
                         help="Reduce output verbosity")
+    parser.add_argument("--mano_only", action="store_true",
+                        help="Only fit MANO to joints (skip SAM3, Depth-Anything, SAM-3D). "
+                             "Outputs saved to mano_fits/category/index_mano.npz")
+    parser.add_argument("--num_workers", type=int, default=1,
+                        help="Number of parallel workers for --mano_only mode. "
+                             "Each worker uses ~500MB GPU memory. Recommended: 4-8 per GPU.")
+    parser.add_argument("--gpu_ids", type=str, default="",
+                        help="Comma-separated GPU IDs for multi-GPU parallel processing "
+                             "(e.g., '0,1' for 2 GPUs). Workers are distributed round-robin across GPUs. "
+                             "If not specified, uses --device.")
 
     args = parser.parse_args()
 
@@ -2001,6 +2700,7 @@ def main():
     device = f"cuda:{args.device}" if args.device >= 0 and torch.cuda.is_available() else "cpu"
     categories = [c.strip() for c in args.categories.split(",") if c.strip()]
     single_hdf5 = Path(args.single_hdf5) if args.single_hdf5 else None
+    gpu_ids = [int(g.strip()) for g in args.gpu_ids.split(",") if g.strip()]
 
     config = PipelineConfig(
         data_root=Path(args.data_root),
@@ -2025,10 +2725,20 @@ def main():
         skip_existing=not args.no_skip_existing,
         save_intermediates=args.save_intermediates,
         verbose=not args.quiet,
+        mano_only=args.mano_only,
+        num_workers=args.num_workers,
+        gpu_ids=gpu_ids,
     )
 
     print("EGODEX to DiffH2O Processing Pipeline")
     print("=" * 60)
+    if config.mano_only:
+        print("[MODE] MANO-only: fitting MANO parameters only")
+        if config.num_workers > 1:
+            if config.gpu_ids:
+                print(f"[PARALLEL] Using {config.num_workers} workers across GPUs: {config.gpu_ids}")
+            else:
+                print(f"[PARALLEL] Using {config.num_workers} workers on GPU {args.device}")
     if single_hdf5:
         print(f"Single file: {single_hdf5}")
     else:
