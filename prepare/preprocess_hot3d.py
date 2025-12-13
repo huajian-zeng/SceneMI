@@ -46,6 +46,34 @@ from data_loaders.mano_layer import MANOHandModel
 from projectaria_tools.core.sensor_data import TimeDomain, TimeQueryOptions
 
 
+def load_mano_shape_params(filepath: Path) -> Optional[List[float]]:
+    """Load MANO shape parameters (betas) from mano_hand_pose_trajectory.jsonl.
+
+    Same logic as HOT3D's loader_hand_poses.load_mano_shape_params().
+    Betas are constant per-recording, so we just need to find the first one.
+
+    Returns:
+        10D betas list, or None if not found.
+    """
+    if not filepath.exists():
+        return None
+
+    betas = None
+    with open(filepath, 'rb') as f:
+        for line in f:
+            hand_pose_instance = json.loads(line)
+            for handedness in ['0', '1']:
+                if (
+                    handedness in hand_pose_instance.get('hand_poses', {})
+                    and 'betas' in hand_pose_instance['hand_poses'][handedness]
+                ):
+                    betas = hand_pose_instance['hand_poses'][handedness]['betas']
+                    break
+            if betas is not None:
+                break
+    return betas
+
+
 def axis_angle_to_6d(rotvec: np.ndarray) -> np.ndarray:
     """Convert axis-angle to 6D rotation representation."""
     mat = R.from_rotvec(rotvec).as_matrix()
@@ -474,6 +502,14 @@ def main(args: argparse.Namespace):
         metadata = json.load(f)
     object_uid_to_name = dict(zip(metadata['object_uids'], metadata['object_names']))
 
+    # Load MANO shape parameters (betas) from mano_hand_pose_trajectory.jsonl
+    mano_trajectory_path = raw_path / 'mano_hand_pose_trajectory.jsonl'
+    betas = load_mano_shape_params(mano_trajectory_path)
+    if betas is not None:
+        print(f'Loaded MANO shape params (betas): {len(betas)}D')
+    else:
+        print('No MANO shape params (betas) found in this recording')
+
     # Load object meshes
     print('Loading object meshes...')
     object_meshes = {}
@@ -538,12 +574,13 @@ def main(args: argparse.Namespace):
             traceback.print_exc()
             continue
 
-    # Save log
+    # Save log (including betas for MANO shape)
     log = {
         'source_path': str(raw_path),
         'annotation_path': str(annotation_path),
         'num_processed': len(processed),
         'grasp_len': args.grasp_len,
+        'mano_betas': betas,  # 10D shape params, or None if not available
         'sequences': processed,
     }
     with open(out_root / 'preprocess_log.json', 'w') as f:

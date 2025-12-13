@@ -135,15 +135,21 @@ def make_mano(
     is_rhand: bool,
     template: Optional[np.ndarray],
     num_pca: int,
+    flat_hand_mean: bool = True,
 ):
-    """Create MANO hand model with optional custom template."""
+    """Create MANO hand model with optional custom template.
+
+    Args:
+        flat_hand_mean: If True, use flat hand as mean pose (GRAB/EgoDex).
+                        If False, use default MANO mean pose (HOT3D).
+    """
     layer = smplx.create(
         model_path,
         model_type="mano",
         is_rhand=is_rhand,
         use_pca=True,
         num_pca_comps=num_pca,
-        flat_hand_mean=True,
+        flat_hand_mean=flat_hand_mean,
         batch_size=1,
     )
     layer = layer.to(torch.float32)
@@ -163,6 +169,7 @@ def build_hand_vertices(
     global_rot6d: np.ndarray,
     pos: np.ndarray,
     pos_is_transl: bool = False,
+    betas: Optional[np.ndarray] = None,
 ):
     """Build hand mesh vertices from MANO parameters.
 
@@ -170,6 +177,7 @@ def build_hand_vertices(
         pos: Either wrist position (GRAB) or transl value (EgoDex).
         pos_is_transl: If True, pos is used directly as transl (for EgoDex).
                        If False, transl is computed as pos - base_joint (for GRAB).
+        betas: Optional 10D shape parameters. If None, uses default shape.
     """
     rot_mat = rotation_6d_to_matrix(
         torch.tensor(global_rot6d, dtype=torch.float32).view(1, 6)
@@ -178,13 +186,18 @@ def build_hand_vertices(
     if pos_is_transl:
         transl = pos.astype(np.float32)
     else:
-        # transl = (pos - base_joint).astype(np.float32)
         transl = pos.astype(np.float32)
-    output = layer(
-        hand_pose=torch.tensor(pca_pose, dtype=torch.float32).view(1, -1),
-        global_orient=torch.tensor(rot_vec, dtype=torch.float32).view(1, 3),
-        transl=torch.tensor(transl, dtype=torch.float32).view(1, 3),
-    )
+
+    # Build kwargs for MANO forward
+    mano_kwargs = {
+        'hand_pose': torch.tensor(pca_pose, dtype=torch.float32).view(1, -1),
+        'global_orient': torch.tensor(rot_vec, dtype=torch.float32).view(1, 3),
+        'transl': torch.tensor(transl, dtype=torch.float32).view(1, 3),
+    }
+    if betas is not None:
+        mano_kwargs['betas'] = torch.tensor(betas, dtype=torch.float32).view(1, -1)
+
+    output = layer(**mano_kwargs)
     return output.vertices[0].detach().cpu().numpy()
 
 
@@ -255,8 +268,13 @@ def main(args: argparse.Namespace):
 
     left_pos = data[:, :3]
     right_pos = data[:, 3:6]
-    left_pca = data[:, 6:30]
-    right_pca = data[:, 36:60]
+    # HOT3D uses 15D PCA (indices 6:21), GRAB/EgoDex use 24D PCA (indices 6:30)
+    if dataset_type == "hot3d":
+        left_pca = data[:, 6:21]   # 15D PCA for HOT3D
+        right_pca = data[:, 36:51]  # 15D PCA for HOT3D
+    else:
+        left_pca = data[:, 6:30]   # 24D PCA for GRAB/EgoDex
+        right_pca = data[:, 36:60]  # 24D PCA for GRAB/EgoDex
     left_rot6d = data[:, 30:36]
     right_rot6d = data[:, 60:66]
     left_sdf = data[:, 66:87]
@@ -267,6 +285,20 @@ def main(args: argparse.Namespace):
         .cpu()
         .numpy()
     )
+
+    # Load MANO shape parameters (betas) for HOT3D
+    mano_betas = None
+    if dataset_type == "hot3d":
+        log_path = data_root / "preprocess_log.json"
+        if log_path.exists():
+            with open(log_path, "r") as f:
+                log_data = json.load(f)
+            mano_betas = log_data.get("mano_betas")
+            if mano_betas is not None:
+                mano_betas = np.array(mano_betas, dtype=np.float32)
+                print(f"Loaded MANO betas: {len(mano_betas)}D")
+            else:
+                print("No MANO betas found in preprocess_log.json")
 
     assets_root = Path(args.assets_root)
 
@@ -404,11 +436,16 @@ def main(args: argparse.Namespace):
     # EgoDex and HOT3D: use generic MANO (templates remain None)
 
     mano_root = Path(args.mano_root)
+    # HOT3D uses default MANO mean pose (flat_hand_mean=False)
+    # GRAB/EgoDex use flat hand mean pose (flat_hand_mean=True)
+    use_flat_hand_mean = (dataset_type != "hot3d")
     mano_l, base_joint_l, faces_l = make_mano(
-        mano_root, is_rhand=False, template=left_template, num_pca=left_pca.shape[1]
+        mano_root, is_rhand=False, template=left_template, num_pca=left_pca.shape[1],
+        flat_hand_mean=use_flat_hand_mean,
     )
     mano_r, base_joint_r, faces_r = make_mano(
-        mano_root, is_rhand=True, template=right_template, num_pca=right_pca.shape[1]
+        mano_root, is_rhand=True, template=right_template, num_pca=right_pca.shape[1],
+        flat_hand_mean=use_flat_hand_mean,
     )
 
     # For EgoDex: positions are stored as transl values, not wrist positions
@@ -432,6 +469,7 @@ def main(args: argparse.Namespace):
             left_rot6d[start_idx],
             left_pos[start_idx],
             pos_is_transl=pos_is_transl,
+            betas=mano_betas,
         ),
         faces=faces_l,
         color=(220, 120, 120),
@@ -445,13 +483,14 @@ def main(args: argparse.Namespace):
             right_rot6d[start_idx],
             right_pos[start_idx],
             pos_is_transl=pos_is_transl,
+            betas=mano_betas,
         ),
         faces=faces_r,
         color=(120, 120, 220),
     )
     obj_mesh = server.scene.add_mesh_simple(
         name="object",
-        vertices=obj_base_vertices @ obj_rot[start_idx] + obj_pos[start_idx],
+        vertices=obj_base_vertices @ obj_rot[start_idx].T + obj_pos[start_idx],
         faces=obj_faces,
         color=(168, 186, 158),
     )
@@ -502,13 +541,13 @@ def main(args: argparse.Namespace):
         i = state["idx"]
         left_mesh.vertices = build_hand_vertices(
             mano_l, base_joint_l, left_pca[i], left_rot6d[i], left_pos[i],
-            pos_is_transl=pos_is_transl,
+            pos_is_transl=pos_is_transl, betas=mano_betas,
         )
         right_mesh.vertices = build_hand_vertices(
             mano_r, base_joint_r, right_pca[i], right_rot6d[i], right_pos[i],
-            pos_is_transl=pos_is_transl,
+            pos_is_transl=pos_is_transl, betas=mano_betas,
         )
-        obj_mesh.vertices = obj_base_vertices @ obj_rot[i] + obj_pos[i]
+        obj_mesh.vertices = obj_base_vertices @ obj_rot[i].T + obj_pos[i]
         obj_axis.wxyz = tf.SO3.from_matrix(obj_rot[i]).wxyz
         obj_axis.position = tuple(obj_pos[i].tolist())
         if not updating_slider.locked():
