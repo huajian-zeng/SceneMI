@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-Visualize a GRAB or EgoDex DiffH2O representation with hand meshes, the object mesh,
+Visualize a GRAB, EgoDex, or HOT3D DiffH2O representation with hand meshes, the object mesh,
 and world/object coordinate frames overlaid.
 
-Supports two dataset types:
+Supports three dataset types:
 - GRAB: Uses file_names.txt mapping, subject-specific hand templates
 - EgoDex: Uses sequence name directly, generic MANO, mesh from meshes_pointmap
+- HOT3D: Uses sequence name (P0001_xxx_object_000), generic MANO, mesh from assets
 
 Controls (Viser web UI - use buttons/slider in browser):
 - Prev (B) / Next (N) buttons: previous / next frame
@@ -17,6 +18,7 @@ Note: Keyboard shortcuts require clicking in the 3D viewport first.
 """
 
 import argparse
+import json
 import threading
 import time
 from pathlib import Path
@@ -93,6 +95,39 @@ def parse_seq_info_egodex(seq_id: str, category: Optional[str] = None) -> Tuple[
     else:
         seq_name = seq_id
     return seq_name, None, seq_name, category
+
+
+def parse_seq_info_hot3d(seq_id: str, metadata_path: Optional[Path] = None) -> Tuple[str, None, str, Optional[str]]:
+    """Parse sequence info for HOT3D dataset.
+
+    HOT3D sequence naming: P0001_4bf4e21a_aria_small_000
+    Format: <recording_id>_<interaction_id>
+    Where interaction_id contains object name.
+
+    Args:
+        seq_id: Sequence ID (e.g., 'P0001_4bf4e21a_aria_small_000')
+        metadata_path: Optional path to metadata.json for object UID lookup
+
+    Returns:
+        (seq_name, subject, obj_name, object_uid)
+    """
+    seq_name = seq_id
+    # Parse: P0001_4bf4e21a_aria_small_000 -> recording=P0001_4bf4e21a, interaction=aria_small_000
+    parts = seq_id.split("_")
+    if len(parts) >= 3:
+        # First two parts are recording ID (P0001_4bf4e21a)
+        recording_id = f"{parts[0]}_{parts[1]}"
+        # Rest is interaction_id which contains object name
+        interaction_parts = parts[2:]
+        # Object name is everything except the last part (index)
+        if len(interaction_parts) >= 2:
+            obj_name = "_".join(interaction_parts[:-1])
+        else:
+            obj_name = interaction_parts[0] if interaction_parts else "unknown"
+    else:
+        obj_name = seq_id
+
+    return seq_name, None, obj_name, None
 
 
 def make_mano(
@@ -181,6 +216,8 @@ def main(args: argparse.Namespace):
                 args.data_root = "dataset/GRAB_HANDS"
             elif dataset_type == "egodex":
                 args.data_root = "dataset/EGODEX_HANDS"
+            elif dataset_type == "hot3d":
+                args.data_root = "dataset/HOT3D_HANDS"
 
     data_root = Path(args.data_root)
     seq_root = data_root / args.data_repr
@@ -205,8 +242,10 @@ def main(args: argparse.Namespace):
         seq_name, subject, obj_name = parse_seq_info_grab(seq_id, mapping)
     elif dataset_type == "egodex":
         seq_name, subject, obj_name, egodex_category = parse_seq_info_egodex(seq_id, egodex_category)
+    elif dataset_type == "hot3d":
+        seq_name, subject, obj_name, _ = parse_seq_info_hot3d(seq_id)
     else:
-        raise ValueError(f"Unknown dataset type: {dataset_type}. Use 'grab' or 'egodex'.")
+        raise ValueError(f"Unknown dataset type: {dataset_type}. Use 'grab', 'egodex', or 'hot3d'.")
 
     print(f"Dataset: {dataset_type}, Sequence: {seq_name}")
 
@@ -257,10 +296,82 @@ def main(args: argparse.Namespace):
 
         if obj_mesh_path is None:
             obj_mesh_path = mesh_candidates[0]  # For error message
+    elif dataset_type == "hot3d":
+        # HOT3D object meshes are .glb files in assets folder
+        # Need to find object UID from preprocess_log.json or command line
+        obj_mesh_path = None
+        hot3d_assets = Path(args.hot3d_assets)
+        object_uid = args.hot3d_object_uid
+
+        # Try to find object UID from preprocess_log.json
+        if object_uid is None:
+            log_path = data_root / "preprocess_log.json"
+            if log_path.exists():
+                with open(log_path, "r") as f:
+                    log_data = json.load(f)
+                for seq_info in log_data.get("sequences", []):
+                    if seq_info.get("seq_id") == seq_id:
+                        object_uid = seq_info.get("object_uid")
+                        recorded_obj_name = seq_info.get("object_name", obj_name)
+                        print(f"Found in preprocess_log: object_uid={object_uid}, object_name={recorded_obj_name}")
+                        break
+
+        # If still no UID, try to find from annotation files
+        if object_uid is None:
+            # Extract recording_id from seq_id (e.g., P0001_4bf4e21a from P0001_4bf4e21a_aria_small_000)
+            parts = seq_id.split("_")
+            if len(parts) >= 2:
+                recording_id = f"{parts[0]}_{parts[1]}"
+                # Look for annotation in multiple possible locations
+                annotation_candidates = [
+                    data_root / "annotations" / recording_id / "annotations",
+                    Path(f"/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed/{recording_id}/annotations"),
+                ]
+                for ann_dir in annotation_candidates:
+                    if ann_dir.exists():
+                        for ann_file in ann_dir.glob("*.json"):
+                            with open(ann_file, "r") as f:
+                                ann_data = json.load(f)
+                            for interaction in ann_data.get("interactions", []):
+                                # Match by interaction_id (e.g., aria_small_000)
+                                interaction_id = interaction.get("interaction_id", "")
+                                expected_suffix = "_".join(parts[2:])
+                                if interaction_id == expected_suffix:
+                                    object_uid = interaction.get("object_id")
+                                    print(f"Found in annotation: object_uid={object_uid}")
+                                    break
+                            if object_uid:
+                                break
+                    if object_uid:
+                        break
+
+        # Build mesh path
+        if object_uid:
+            obj_mesh_path = hot3d_assets / f"{object_uid}.glb"
+        else:
+            # List available meshes and error out
+            print(f"Could not find object UID for sequence: {seq_id}")
+            print(f"Available HOT3D object meshes in {hot3d_assets}:")
+            for glb_file in sorted(hot3d_assets.glob("*.glb"))[:10]:
+                print(f"  {glb_file.name}")
+            raise ValueError(
+                f"HOT3D requires --hot3d_object_uid to specify the object mesh. "
+                f"Object name from sequence: {obj_name}"
+            )
 
     if not obj_mesh_path.exists():
         raise FileNotFoundError(f"Object mesh not found at {obj_mesh_path}")
+
+    # Load mesh (handle .glb files which may be scenes)
     obj_tm = trimesh.load(obj_mesh_path, process=False)
+    if isinstance(obj_tm, trimesh.Scene):
+        # Concatenate all geometries in the scene
+        meshes = list(obj_tm.geometry.values())
+        if meshes:
+            obj_tm = trimesh.util.concatenate(meshes)
+        else:
+            raise ValueError(f"No geometry found in {obj_mesh_path}")
+
     obj_base_vertices = np.asarray(obj_tm.vertices)
     obj_faces = np.asarray(obj_tm.faces, dtype=np.int32)
 
@@ -290,7 +401,7 @@ def main(args: argparse.Namespace):
             right_template = trimesh.load(right_template_path, process=False).vertices
         else:
             print(f"Warning: Subject templates not found, using generic MANO")
-    # EgoDex: use generic MANO (templates remain None)
+    # EgoDex and HOT3D: use generic MANO (templates remain None)
 
     mano_root = Path(args.mano_root)
     mano_l, base_joint_l, faces_l = make_mano(
@@ -301,6 +412,7 @@ def main(args: argparse.Namespace):
     )
 
     # For EgoDex: positions are stored as transl values, not wrist positions
+    # For GRAB and HOT3D: positions are wrist positions (anchored)
     pos_is_transl = (dataset_type == "egodex")
 
     start_idx = min(max(args.frame, 0), len(data) - 1)
@@ -460,14 +572,14 @@ def main(args: argparse.Namespace):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Visualize a GRAB or EgoDex representation frame-by-frame."
+        description="Visualize a GRAB, EgoDex, or HOT3D representation frame-by-frame."
     )
     parser.add_argument(
         "--dataset",
         type=str,
         default="grab",
-        choices=["grab", "egodex"],
-        help="Dataset type: 'grab' or 'egodex'.",
+        choices=["grab", "egodex", "hot3d"],
+        help="Dataset type: 'grab', 'egodex', or 'hot3d'.",
     )
     parser.add_argument(
         "--seq_path",
@@ -499,6 +611,18 @@ if __name__ == "__main__":
         type=str,
         default="assets",
         help="Root directory containing contact meshes and subject templates.",
+    )
+    parser.add_argument(
+        "--hot3d_assets",
+        type=str,
+        default="/mnt/ssd/DataSpace/Public/hot3d_data/assets",
+        help="Path to HOT3D object assets folder (contains .glb files).",
+    )
+    parser.add_argument(
+        "--hot3d_object_uid",
+        type=str,
+        default=None,
+        help="HOT3D object UID for loading the mesh (e.g., '111305855142671').",
     )
     parser.add_argument(
         "--mano_root",
