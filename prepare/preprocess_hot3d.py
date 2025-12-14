@@ -408,6 +408,8 @@ def process_interaction(
     data_provider: Hot3dDataProvider,
     obj_mesh: trimesh.Trimesh,
     grasp_len: int = 50,
+    source_fps: float = 30.0,
+    target_fps: float = 20.0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
     """Process a single interaction segment using hot3d API.
 
@@ -430,8 +432,14 @@ def process_interaction(
     # Filter timestamps to interaction range
     valid_ts = [ts for ts in all_timestamps if start_ts <= ts <= end_ts]
 
+    # Downsample to approximately target fps
+    # With source_fps=30, target_fps=20: step=round(1.5)=2, effective_fps=30/2=15fps
+    step = max(1, int(round(source_fps / target_fps)))
+    effective_fps = source_fps / step
+    valid_ts = valid_ts[::step]
+
     if len(valid_ts) < 2:
-        raise ValueError(f'Not enough frames for interaction {interaction["interaction_id"]}: got {len(valid_ts)} frames')
+        raise ValueError(f'Not enough frames for interaction {interaction["interaction_id"]}: got {len(valid_ts)} frames (step={step}, effective_fps={effective_fps:.1f})')
 
     # Compute transition index based on seconds from start
     # transition_sec and start_sec are relative to sequence start, so we compute relative offset
@@ -642,6 +650,8 @@ def main(args: argparse.Namespace):
                 data_provider,
                 object_meshes[object_id],
                 grasp_len=args.grasp_len,
+                source_fps=args.source_fps,
+                target_fps=args.target_fps,
             )
 
             seq_id = f'{seq_name}_{interaction_id}'
@@ -673,11 +683,17 @@ def main(args: argparse.Namespace):
             continue
 
     # Save log (including betas for MANO shape)
+    downsample_step = max(1, int(round(args.source_fps / args.target_fps)))
+    effective_fps = args.source_fps / downsample_step
     log = {
         'source_path': str(raw_path),
         'annotation_path': str(annotation_path),
         'num_processed': len(processed),
         'grasp_len': args.grasp_len,
+        'source_fps': args.source_fps,
+        'target_fps': args.target_fps,
+        'downsample_step': downsample_step,
+        'effective_fps': effective_fps,
         'mano_betas': betas,  # 10D shape params, or None if not available
         'sequences': processed,
     }
@@ -703,5 +719,9 @@ if __name__ == '__main__':
                         help='MANO model root')
     parser.add_argument('--grasp_len', type=int, default=50,
                         help='Target length for grasp interpolation')
+    parser.add_argument('--source_fps', type=float, default=30.0,
+                        help='Source frame rate of HOT3D Aria camera')
+    parser.add_argument('--target_fps', type=float, default=20.0,
+                        help='Target frame rate (with step=round(30/20)=2, effective_fps=15)')
 
     main(parser.parse_args())
