@@ -46,6 +46,25 @@ from data_loaders.mano_layer import MANOHandModel
 from projectaria_tools.core.sensor_data import TimeDomain, TimeQueryOptions
 
 
+def get_object_scale(object_id: str) -> float:
+    """Returns scale factor to convert GLB mesh to meters.
+
+    Most HOT3D object GLB files store vertices in millimeters.
+    Only aria_small (111305855142671) is already in meters.
+
+    Args:
+        object_id: The object UID string
+
+    Returns:
+        Scale factor (0.001 for mm->m, 1.0 for already in meters)
+    """
+    # aria_small is already in meters
+    if object_id == "111305855142671":
+        return 1.0
+    # All other objects are in millimeters
+    return 0.001
+
+
 def load_mano_shape_params(filepath: Path) -> Optional[List[float]]:
     """Load MANO shape parameters (betas) from mano_hand_pose_trajectory.jsonl.
 
@@ -523,8 +542,16 @@ def main(args: argparse.Namespace):
             else:
                 mesh = scene
             if mesh is not None:
+                # Apply scale to convert GLB units to meters
+                # Most HOT3D objects are in mm, need to scale by 0.001
+                scale = get_object_scale(obj_uid)
+                if scale != 1.0:
+                    mesh.apply_scale(scale)
                 object_meshes[obj_uid] = mesh
-                print(f'  Loaded mesh for {object_uid_to_name.get(obj_uid, "unknown")} ({obj_uid})')
+                obj_name = object_uid_to_name.get(obj_uid, "unknown")
+                extents = mesh.extents
+                print(f'  Loaded mesh for {obj_name} ({obj_uid}), '
+                      f'scale={scale}, extents=({extents[0]:.4f}, {extents[1]:.4f}, {extents[2]:.4f})m')
 
     # Process each interaction
     processed = []

@@ -38,6 +38,17 @@ from visualize.vis_utils import GENDER_MAP
 torch.set_grad_enabled(False)
 
 
+def get_object_scale(object_id: str) -> float:
+    """Returns scale factor to convert GLB mesh to meters.
+
+    Most HOT3D object GLB files store vertices in millimeters.
+    Only aria_small (111305855142671) is already in meters.
+    """
+    if object_id == "111305855142671":
+        return 1.0
+    return 0.001
+
+
 def get_egodex_to_grab_transform() -> np.ndarray:
     """Get 3x3 rotation matrix to transform EgoDex coordinates to GRAB coordinates.
 
@@ -418,6 +429,13 @@ def main(args: argparse.Namespace):
         mesh_centroid = obj_tm.centroid.copy()
         obj_base_vertices = obj_base_vertices - mesh_centroid
         print(f"Transformed and centered EgoDex mesh (centroid: {mesh_centroid})")
+
+    # For HOT3D: apply scale to convert GLB units (mm) to meters
+    if dataset_type == "hot3d" and object_uid:
+        scale = get_object_scale(object_uid)
+        if scale != 1.0:
+            obj_base_vertices = obj_base_vertices * scale
+            print(f"Applied HOT3D mesh scale: {scale} (mm -> m)")
 
     # Load hand templates based on dataset type
     left_template: Optional[np.ndarray] = None
