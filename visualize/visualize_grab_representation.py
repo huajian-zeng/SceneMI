@@ -69,6 +69,20 @@ def get_egodex_to_grab_transform() -> np.ndarray:
     return R_z_180 @ R_first
 
 
+def get_hot3d_to_grab_transform() -> np.ndarray:
+    """HOT3D -> GRAB coordinate transform.
+
+    90 degree counter-clockwise rotation around Z axis.
+    Transform: (X, Y, Z) -> (-Y, X, Z)
+    """
+    R_z_ccw_90 = np.array([
+        [0, -1, 0],
+        [1,  0, 0],
+        [0,  0, 1],
+    ], dtype=np.float32)
+    return R_z_ccw_90
+
+
 def load_name_map(path: Path) -> Dict[str, str]:
     mapping: Dict[str, str] = {}
     if not path.exists():
@@ -181,14 +195,19 @@ def build_hand_vertices(
     pos: np.ndarray,
     pos_is_transl: bool = False,
     betas: Optional[np.ndarray] = None,
+    coord_transform: Optional[np.ndarray] = None,
 ):
     """Build hand mesh vertices from MANO parameters.
 
     Args:
-        pos: Either wrist position (GRAB) or transl value (EgoDex).
-        pos_is_transl: If True, pos is used directly as transl (for EgoDex).
+        pos: Either wrist position (GRAB) or transl value (EgoDex/HOT3D).
+        pos_is_transl: If True, pos is used directly as transl (for EgoDex/HOT3D).
                        If False, transl is computed as pos - base_joint (for GRAB).
         betas: Optional 10D shape parameters. If None, uses default shape.
+        coord_transform: 3x3 rotation matrix for coordinate transformation (optional).
+            If provided, compensates for the offset between MANO's transl and wrist joint
+            that occurs when the stored transl was transformed but MANO's internal offset wasn't.
+            This is needed for HOT3D data.
     """
     rot_mat = rotation_6d_to_matrix(
         torch.tensor(global_rot6d, dtype=torch.float32).view(1, 6)
@@ -209,7 +228,21 @@ def build_hand_vertices(
         mano_kwargs['betas'] = torch.tensor(betas, dtype=torch.float32).view(1, -1)
 
     output = layer(**mano_kwargs)
-    return output.vertices[0].detach().cpu().numpy()
+    vertices = output.vertices[0].detach().cpu().numpy()
+
+    # Apply coordinate transform compensation for HOT3D
+    # The stored transl was transformed, but MANO's internal offset (from transl to wrist joint)
+    # was not. We need to correct this offset.
+    if coord_transform is not None:
+        joints = output.joints[0].detach().cpu().numpy()
+        # offset_local = joints[0] - transl (MANO's internal offset in its local frame)
+        offset_local = joints[0] - transl
+        # The correct offset should be: coord_transform @ offset_local
+        # So we need to add: (coord_transform - I) @ offset_local to vertices
+        correction = (coord_transform - np.eye(3)) @ offset_local
+        vertices = vertices + correction
+
+    return vertices
 
 
 def main(args: argparse.Namespace):
@@ -470,6 +503,10 @@ def main(args: argparse.Namespace):
     # For GRAB and HOT3D: positions are wrist positions (anchored)
     pos_is_transl = (dataset_type == "egodex")
 
+    # For HOT3D: need coordinate transform compensation for MANO offset
+    # because stored transl was transformed but MANO's internal offset wasn't
+    coord_transform = get_hot3d_to_grab_transform() if dataset_type == "hot3d" else None
+
     start_idx = min(max(args.frame, 0), len(data) - 1)
 
     server = viser.ViserServer(host=args.host, port=args.port)
@@ -488,6 +525,7 @@ def main(args: argparse.Namespace):
             left_pos[start_idx],
             pos_is_transl=pos_is_transl,
             betas=mano_betas,
+            coord_transform=coord_transform,
         ),
         faces=faces_l,
         color=(220, 120, 120),
@@ -502,6 +540,7 @@ def main(args: argparse.Namespace):
             right_pos[start_idx],
             pos_is_transl=pos_is_transl,
             betas=mano_betas,
+            coord_transform=coord_transform,
         ),
         faces=faces_r,
         color=(120, 120, 220),
@@ -559,11 +598,11 @@ def main(args: argparse.Namespace):
         i = state["idx"]
         left_mesh.vertices = build_hand_vertices(
             mano_l, base_joint_l, left_pca[i], left_rot6d[i], left_pos[i],
-            pos_is_transl=pos_is_transl, betas=mano_betas,
+            pos_is_transl=pos_is_transl, betas=mano_betas, coord_transform=coord_transform,
         )
         right_mesh.vertices = build_hand_vertices(
             mano_r, base_joint_r, right_pca[i], right_rot6d[i], right_pos[i],
-            pos_is_transl=pos_is_transl, betas=mano_betas,
+            pos_is_transl=pos_is_transl, betas=mano_betas, coord_transform=coord_transform,
         )
         obj_mesh.vertices = obj_base_vertices @ obj_rot[i].T + obj_pos[i]
         obj_axis.wxyz = tf.SO3.from_matrix(obj_rot[i]).wxyz

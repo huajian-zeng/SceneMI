@@ -46,6 +46,61 @@ from data_loaders.mano_layer import MANOHandModel
 from projectaria_tools.core.sensor_data import TimeDomain, TimeQueryOptions
 
 
+# Coordinate transformation: rotate world coordinates 90 degrees clockwise around Z axis
+# This transforms: X -> -Y, Y -> X, Z -> Z
+COORD_TRANSFORM = np.array([
+    [ 0,  -1,  0],
+    [1,  0,  0],
+    [ 0,  0,  1]
+], dtype=np.float32)
+
+
+def transform_position(pos: np.ndarray) -> np.ndarray:
+    """Transform position(s) by the coordinate transformation matrix.
+
+    Args:
+        pos: Position array of shape (3,) or (N, 3) or (T, J, 3)
+
+    Returns:
+        Transformed position(s) with same shape
+    """
+    if pos.ndim == 1:
+        return COORD_TRANSFORM @ pos
+    elif pos.ndim == 2:
+        return pos @ COORD_TRANSFORM.T
+    elif pos.ndim == 3:
+        # (T, J, 3) -> apply to last axis
+        return np.einsum('...j,ij->...i', pos, COORD_TRANSFORM)
+    else:
+        raise ValueError(f"Unsupported position shape: {pos.shape}")
+
+
+def transform_rotation(rot: np.ndarray) -> np.ndarray:
+    """Transform rotation matrix to new coordinate system.
+
+    For a rotation R that transforms from local frame to world frame:
+    v_world = R @ v_local
+
+    When world frame changes by COORD_TRANSFORM:
+    v_world_new = COORD_TRANSFORM @ v_world_old = COORD_TRANSFORM @ R_old @ v_local
+
+    So: R_new = COORD_TRANSFORM @ R_old
+
+    Args:
+        rot: Rotation matrix of shape (3, 3) or (T, 3, 3)
+
+    Returns:
+        Transformed rotation matrix with same shape
+    """
+    if rot.ndim == 2:
+        return COORD_TRANSFORM @ rot
+    elif rot.ndim == 3:
+        # (T, 3, 3) batch transform
+        return np.einsum('ij,tjk->tik', COORD_TRANSFORM, rot)
+    else:
+        raise ValueError(f"Unsupported rotation shape: {rot.shape}")
+
+
 def get_object_scale(object_id: str) -> float:
     """Returns scale factor to convert GLB mesh to meters.
 
@@ -251,6 +306,10 @@ def get_object_pose_at_timestamp(
     position = np.asarray(se3.translation()).reshape(-1).astype(np.float32)
     rotation = np.asarray(se3.rotation().to_matrix()).astype(np.float32)
 
+    # Apply coordinate transformation
+    position = transform_position(position)
+    rotation = transform_rotation(rotation)
+
     return position, rotation
 
 
@@ -302,6 +361,11 @@ def get_hand_data_at_timestamp(
             else:
                 landmarks = np.zeros((21, 3), dtype=np.float32)
 
+            # Apply coordinate transformation
+            wrist_pos = transform_position(wrist_pos)
+            wrist_rot = transform_rotation(wrist_rot)
+            landmarks = transform_position(landmarks)
+
             left_data = {
                 'pose': pose_pca,
                 'wrist_pos': wrist_pos,
@@ -323,6 +387,11 @@ def get_hand_data_at_timestamp(
                 landmarks = landmarks.squeeze(0).numpy().astype(np.float32)
             else:
                 landmarks = np.zeros((21, 3), dtype=np.float32)
+
+            # Apply coordinate transformation
+            wrist_pos = transform_position(wrist_pos)
+            wrist_rot = transform_rotation(wrist_rot)
+            landmarks = transform_position(landmarks)
 
             right_data = {
                 'pose': pose_pca,
@@ -436,6 +505,8 @@ def process_interaction(
     data = np.zeros((T, 117), dtype=np.float32)
 
     # Positions (anchored)
+    # NOTE: Using wrist_pos (transl) here. The offset between wrist_pos and landmark[0]
+    # is ~10cm due to MANO shape parameters. Visualization must account for this.
     data[:, 0:3] = left_transls - anchor
     data[:, 3:6] = right_transls - anchor
 

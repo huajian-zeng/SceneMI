@@ -109,8 +109,23 @@ def make_mano(mano_root: Path, is_rhand: bool, num_pca: int, flat_hand_mean: boo
     return layer, faces
 
 
-def build_hand_vertices(layer, pca_pose, global_rot6d, pos, betas=None):
-    """Build hand mesh vertices from MANO parameters."""
+def build_hand_vertices_and_joints(layer, pca_pose, global_rot6d, pos, betas=None, coord_transform=None):
+    """Build hand mesh vertices and joints from MANO parameters.
+
+    Args:
+        layer: MANO model layer
+        pca_pose: PCA hand pose coefficients
+        global_rot6d: 6D global orientation
+        pos: Translation (transl parameter for MANO)
+        betas: Shape parameters (optional)
+        coord_transform: 3x3 rotation matrix for coordinate transformation (optional).
+            If provided, compensates for the offset between MANO's transl and wrist joint
+            that occurs when the stored transl was transformed but MANO's internal offset wasn't.
+
+    Returns:
+        vertices: (778, 3) hand mesh vertices
+        joints: (16, 3) hand joints (wrist is index 0)
+    """
     rot_mat = rotation_6d_to_matrix(
         torch.tensor(global_rot6d, dtype=torch.float32).view(1, 6)
     )[0].numpy()
@@ -126,7 +141,28 @@ def build_hand_vertices(layer, pca_pose, global_rot6d, pos, betas=None):
         mano_kwargs['betas'] = torch.tensor(betas, dtype=torch.float32).view(1, -1)
 
     output = layer(**mano_kwargs)
-    return output.vertices[0].detach().cpu().numpy()
+    vertices = output.vertices[0].detach().cpu().numpy()
+    joints = output.joints[0].detach().cpu().numpy()
+
+    # Apply coordinate transform compensation for HOT3D
+    # The stored transl was transformed, but MANO's internal offset (from transl to wrist joint)
+    # was not. We need to correct this offset.
+    if coord_transform is not None:
+        # offset_local = joints[0] - transl (MANO's internal offset in its local frame)
+        offset_local = joints[0] - transl
+        # The correct offset should be: coord_transform @ offset_local
+        # So we need to add: (coord_transform - I) @ offset_local to vertices and joints
+        correction = (coord_transform - np.eye(3)) @ offset_local
+        vertices = vertices + correction
+        joints = joints + correction
+
+    return vertices, joints
+
+
+def build_hand_vertices(layer, pca_pose, global_rot6d, pos, betas=None, coord_transform=None):
+    """Build hand mesh vertices from MANO parameters."""
+    vertices, _ = build_hand_vertices_and_joints(layer, pca_pose, global_rot6d, pos, betas, coord_transform)
+    return vertices
 
 
 def load_dataset_sample(dataset_type: str, seq_path: Path, data_root: Path, assets_root: Path, mano_root: Path):
@@ -227,6 +263,10 @@ def load_dataset_sample(dataset_type: str, seq_path: Path, data_root: Path, asse
         obj_verts = np.asarray(obj_mesh.vertices)
         obj_faces = np.asarray(obj_mesh.faces, dtype=np.int32)
 
+    # For HOT3D, we need to apply coordinate transform compensation
+    # because the stored transl was transformed but MANO's internal offset wasn't
+    coord_transform = get_hot3d_to_grab_transform() if dataset_type == "hot3d" else None
+
     return {
         'data': data,
         'left_pos': left_pos,
@@ -245,6 +285,7 @@ def load_dataset_sample(dataset_type: str, seq_path: Path, data_root: Path, asse
         'faces_r': faces_r,
         'mano_betas': mano_betas,
         'seq_id': seq_id,
+        'coord_transform': coord_transform,
     }
 
 
@@ -367,6 +408,7 @@ def main(args: argparse.Namespace):
     for name, ds in datasets.items():
         offset = OFFSETS[name]
         colors = COLORS[name]
+        coord_tf = ds.get('coord_transform')
 
         # Left hand
         left_verts = build_hand_vertices(
@@ -375,6 +417,7 @@ def main(args: argparse.Namespace):
             ds['left_rot6d'][frame_idx],
             ds['left_pos'][frame_idx],
             betas=ds['mano_betas'],
+            coord_transform=coord_tf,
         )
         meshes[f'{name}_left'] = server.scene.add_mesh_simple(
             name=f"{name}/left_hand",
@@ -390,6 +433,7 @@ def main(args: argparse.Namespace):
             ds['right_rot6d'][frame_idx],
             ds['right_pos'][frame_idx],
             betas=ds['mano_betas'],
+            coord_transform=coord_tf,
         )
         meshes[f'{name}_right'] = server.scene.add_mesh_simple(
             name=f"{name}/right_hand",
@@ -417,6 +461,98 @@ def main(args: argparse.Namespace):
             axes_radius=0.004,
         )
 
+        # Debug: Add lines from object to RIGHT wrist for HOT3D
+        if name == 'hot3d':
+            # Get MANO wrist joint position (RIGHT HAND)
+            right_verts, right_joints = build_hand_vertices_and_joints(
+                ds['mano_r'],
+                ds['right_pca'][frame_idx],
+                ds['right_rot6d'][frame_idx],
+                ds['right_pos'][frame_idx],
+                betas=ds['mano_betas'],
+                coord_transform=coord_tf,
+            )
+            mano_wrist_pos = right_joints[0]  # MANO wrist joint (index 0)
+            stored_wrist_pos = ds['right_pos'][frame_idx]  # Stored position (transl)
+            obj_center = ds['obj_pos'][frame_idx]
+
+            # Distance calculations
+            dist_stored_to_obj = np.linalg.norm(stored_wrist_pos - obj_center)
+            dist_mano_to_obj = np.linalg.norm(mano_wrist_pos - obj_center)
+            dist_stored_to_mano = np.linalg.norm(stored_wrist_pos - mano_wrist_pos)
+
+            print(f"\n=== HOT3D Debug RIGHT HAND (Frame {frame_idx}) ===")
+            print(f"  Stored wrist_pos (transl):  {np.round(stored_wrist_pos, 4)}")
+            print(f"  MANO wrist joint:           {np.round(mano_wrist_pos, 4)}")
+            print(f"  Object center:              {np.round(obj_center, 4)}")
+            print(f"  Distance stored->obj:       {dist_stored_to_obj:.4f} m")
+            print(f"  Distance MANO_wrist->obj:   {dist_mano_to_obj:.4f} m")
+            print(f"  Distance stored->MANO:      {dist_stored_to_mano:.4f} m (this is the offset!)")
+
+            # Line from object to stored wrist position (YELLOW)
+            # Shape must be (N, 2, 3) for N line segments
+            meshes[f'{name}_line_stored'] = server.scene.add_line_segments(
+                name=f"{name}/debug/line_to_stored_wrist",
+                points=np.array([[obj_center + offset, stored_wrist_pos + offset]]),
+                colors=np.array([[255, 255, 0]]),  # Yellow
+                line_width=3.0,
+            )
+
+            # Line from object to MANO wrist joint (CYAN)
+            meshes[f'{name}_line_mano'] = server.scene.add_line_segments(
+                name=f"{name}/debug/line_to_mano_wrist",
+                points=np.array([[obj_center + offset, mano_wrist_pos + offset]]),
+                colors=np.array([[0, 255, 255]]),  # Cyan
+                line_width=3.0,
+            )
+
+            # Line from stored to MANO wrist (RED - shows the offset)
+            meshes[f'{name}_line_offset'] = server.scene.add_line_segments(
+                name=f"{name}/debug/line_offset",
+                points=np.array([[stored_wrist_pos + offset, mano_wrist_pos + offset]]),
+                colors=np.array([[255, 0, 0]]),  # Red
+                line_width=4.0,
+            )
+
+            # Add point markers
+            meshes[f'{name}_point_stored'] = server.scene.add_point_cloud(
+                name=f"{name}/debug/stored_wrist_point",
+                points=np.array([stored_wrist_pos + offset]),
+                colors=np.array([[255, 255, 0]]),  # Yellow
+                point_size=0.015,
+            )
+            meshes[f'{name}_point_mano'] = server.scene.add_point_cloud(
+                name=f"{name}/debug/mano_wrist_point",
+                points=np.array([mano_wrist_pos + offset]),
+                colors=np.array([[0, 255, 255]]),  # Cyan
+                point_size=0.015,
+            )
+            meshes[f'{name}_point_obj'] = server.scene.add_point_cloud(
+                name=f"{name}/debug/obj_center_point",
+                points=np.array([obj_center + offset]),
+                colors=np.array([[0, 255, 0]]),  # Green
+                point_size=0.015,
+            )
+
+            # Labels with distances (store handles for updating)
+            label_offset_z = 0.05
+            meshes[f'{name}_label_stored'] = server.scene.add_label(
+                name=f"{name}/debug/label_stored",
+                text=f"Stored: {dist_stored_to_obj:.3f}m",
+                position=tuple((stored_wrist_pos + offset + np.array([0, 0, label_offset_z])).tolist()),
+            )
+            meshes[f'{name}_label_mano'] = server.scene.add_label(
+                name=f"{name}/debug/label_mano",
+                text=f"MANO: {dist_mano_to_obj:.3f}m",
+                position=tuple((mano_wrist_pos + offset + np.array([0, 0, -label_offset_z])).tolist()),
+            )
+            midpoint = (stored_wrist_pos + mano_wrist_pos) / 2
+            meshes[f'{name}_label_offset'] = server.scene.add_label(
+                name=f"{name}/debug/label_offset",
+                text=f"OFFSET: {dist_stored_to_mano:.3f}m",
+                position=tuple((midpoint + offset + np.array([0.05, 0, 0])).tolist()),
+            )
+
     # GUI controls
     max_frames = max(len(ds['data']) for ds in datasets.values())
     frame_slider = server.gui.add_slider("Frame", min=0, max=max_frames-1, step=1, initial_value=0)
@@ -428,6 +564,7 @@ def main(args: argparse.Namespace):
         for name, ds in datasets.items():
             i = min(idx, len(ds['data']) - 1)
             offset = OFFSETS[name] if use_offset.value else np.zeros(3)
+            coord_tf = ds.get('coord_transform')
 
             # Update hands
             left_verts = build_hand_vertices(
@@ -436,6 +573,7 @@ def main(args: argparse.Namespace):
                 ds['left_rot6d'][i],
                 ds['left_pos'][i],
                 betas=ds['mano_betas'],
+                coord_transform=coord_tf,
             )
             meshes[f'{name}_left'].vertices = left_verts + offset
 
@@ -445,6 +583,7 @@ def main(args: argparse.Namespace):
                 ds['right_rot6d'][i],
                 ds['right_pos'][i],
                 betas=ds['mano_betas'],
+                coord_transform=coord_tf,
             )
             meshes[f'{name}_right'].vertices = right_verts + offset
 
@@ -452,6 +591,75 @@ def main(args: argparse.Namespace):
             if ds['obj_verts'] is not None and f'{name}_obj' in meshes:
                 obj_verts = ds['obj_verts'] @ ds['obj_rot'][i].T + ds['obj_pos'][i]
                 meshes[f'{name}_obj'].vertices = obj_verts + offset
+
+            # Update HOT3D debug lines (RIGHT HAND)
+            if name == 'hot3d':
+                right_verts, right_joints = build_hand_vertices_and_joints(
+                    ds['mano_r'],
+                    ds['right_pca'][i],
+                    ds['right_rot6d'][i],
+                    ds['right_pos'][i],
+                    betas=ds['mano_betas'],
+                    coord_transform=coord_tf,
+                )
+                mano_wrist_pos = right_joints[0]
+                stored_wrist_pos = ds['right_pos'][i]
+                obj_center = ds['obj_pos'][i]
+
+                # Update line segments (shape: N, 2, 3)
+                if f'{name}_line_stored' in meshes:
+                    meshes[f'{name}_line_stored'].points = np.array([[
+                        obj_center + offset, stored_wrist_pos + offset
+                    ]])
+                if f'{name}_line_mano' in meshes:
+                    meshes[f'{name}_line_mano'].points = np.array([[
+                        obj_center + offset, mano_wrist_pos + offset
+                    ]])
+                if f'{name}_line_offset' in meshes:
+                    meshes[f'{name}_line_offset'].points = np.array([[
+                        stored_wrist_pos + offset, mano_wrist_pos + offset
+                    ]])
+
+                # Update point markers
+                if f'{name}_point_stored' in meshes:
+                    meshes[f'{name}_point_stored'].points = np.array([stored_wrist_pos + offset])
+                if f'{name}_point_mano' in meshes:
+                    meshes[f'{name}_point_mano'].points = np.array([mano_wrist_pos + offset])
+                if f'{name}_point_obj' in meshes:
+                    meshes[f'{name}_point_obj'].points = np.array([obj_center + offset])
+
+                # Calculate distances
+                dist_stored_to_obj = np.linalg.norm(stored_wrist_pos - obj_center)
+                dist_mano_to_obj = np.linalg.norm(mano_wrist_pos - obj_center)
+                dist_stored_to_mano = np.linalg.norm(stored_wrist_pos - mano_wrist_pos)
+
+                # Update labels with new distances and positions
+                label_offset_z = 0.05
+                if f'{name}_label_stored' in meshes:
+                    meshes[f'{name}_label_stored'].text = f"Stored: {dist_stored_to_obj:.3f}m"
+                    meshes[f'{name}_label_stored'].position = tuple(
+                        (stored_wrist_pos + offset + np.array([0, 0, label_offset_z])).tolist()
+                    )
+                if f'{name}_label_mano' in meshes:
+                    meshes[f'{name}_label_mano'].text = f"MANO: {dist_mano_to_obj:.3f}m"
+                    meshes[f'{name}_label_mano'].position = tuple(
+                        (mano_wrist_pos + offset + np.array([0, 0, -label_offset_z])).tolist()
+                    )
+                if f'{name}_label_offset' in meshes:
+                    midpoint = (stored_wrist_pos + mano_wrist_pos) / 2
+                    meshes[f'{name}_label_offset'].text = f"OFFSET: {dist_stored_to_mano:.3f}m"
+                    meshes[f'{name}_label_offset'].position = tuple(
+                        (midpoint + offset + np.array([0.05, 0, 0])).tolist()
+                    )
+
+                # Print debug info
+                print(f"\n=== HOT3D Debug RIGHT HAND (Frame {i}) ===")
+                print(f"  Stored wrist_pos (transl):  {np.round(stored_wrist_pos, 4)}")
+                print(f"  MANO wrist joint:           {np.round(mano_wrist_pos, 4)}")
+                print(f"  Object center:              {np.round(obj_center, 4)}")
+                print(f"  Distance stored->obj:       {dist_stored_to_obj:.4f} m")
+                print(f"  Distance MANO_wrist->obj:   {dist_mano_to_obj:.4f} m")
+                print(f"  Distance stored->MANO:      {dist_stored_to_mano:.4f} m (OFFSET)")
 
         # Print frame info
         print(f"\n[Frame {idx}]")
