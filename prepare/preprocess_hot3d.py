@@ -170,6 +170,227 @@ def interpolate_rot6d(rot6d: np.ndarray, new_idx: np.ndarray, orig_idx: np.ndarr
     return matrix_to_rotation_6d(torch.tensor(mats_interp, dtype=torch.float32)).cpu().numpy()
 
 
+def interpolate_missing_positions(data: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Interpolate missing position data using linear interpolation.
+
+    Args:
+        data: (T, 3) or (T, N, 3) position array
+        valid: (T,) boolean array indicating valid frames
+
+    Returns:
+        Interpolated data with same shape
+    """
+    if valid.all():
+        return data
+
+    if not valid.any():
+        return data
+
+    T = len(valid)
+    valid_indices = np.where(valid)[0]
+
+    if data.ndim == 2:
+        result = data.copy()
+        for dim in range(data.shape[1]):
+            result[:, dim] = np.interp(
+                np.arange(T),
+                valid_indices,
+                data[valid_indices, dim]
+            )
+        return result
+
+    elif data.ndim == 3:
+        result = data.copy()
+        for j in range(data.shape[1]):
+            for dim in range(data.shape[2]):
+                result[:, j, dim] = np.interp(
+                    np.arange(T),
+                    valid_indices,
+                    data[valid_indices, j, dim]
+                )
+        return result
+
+    return data
+
+
+def interpolate_missing_rotations(rotations: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Interpolate missing rotation matrices using axis-angle interpolation.
+
+    Args:
+        rotations: (T, 3, 3) rotation matrices
+        valid: (T,) boolean array indicating valid frames
+
+    Returns:
+        Interpolated rotation matrices
+    """
+    if valid.all():
+        return rotations
+
+    if not valid.any():
+        return rotations
+
+    T = len(valid)
+    valid_indices = np.where(valid)[0]
+
+    rotvecs = np.zeros((T, 3), dtype=np.float32)
+    for t in valid_indices:
+        rotvecs[t] = R.from_matrix(rotations[t]).as_rotvec()
+
+    for dim in range(3):
+        rotvecs[:, dim] = np.interp(
+            np.arange(T),
+            valid_indices,
+            rotvecs[valid_indices, dim]
+        )
+
+    result = np.zeros_like(rotations)
+    for t in range(T):
+        result[t] = R.from_rotvec(rotvecs[t]).as_matrix()
+
+    return result
+
+
+def interpolate_missing_poses(poses: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Interpolate missing PCA pose parameters.
+
+    Args:
+        poses: (T, N) PCA coefficients
+        valid: (T,) boolean array indicating valid frames
+
+    Returns:
+        Interpolated pose parameters
+    """
+    if valid.all():
+        return poses
+
+    if not valid.any():
+        return poses
+
+    T = len(valid)
+    valid_indices = np.where(valid)[0]
+
+    result = poses.copy()
+    for dim in range(poses.shape[1]):
+        result[:, dim] = np.interp(
+            np.arange(T),
+            valid_indices,
+            poses[valid_indices, dim]
+        )
+
+    return result
+
+
+def interpolate_object_with_hand_constraint(
+    obj_positions: np.ndarray,
+    obj_rotations: np.ndarray,
+    valid_obj: np.ndarray,
+    hand_positions: np.ndarray,
+    hand_rotations: np.ndarray,
+    valid_hand: np.ndarray,
+    transition_idx: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Interpolate missing object poses using hand-object relative constraint.
+
+    During interaction phase (after transition), when hand is holding the object,
+    the relative transformation between hand and object should be stable.
+
+    Strategy:
+    1. Grasp phase (before transition): simple linear interpolation
+    2. Interaction phase (after transition):
+       - If object missing but hand valid: use relative transform from nearest valid frame
+       - If both missing: linear interpolation
+
+    Args:
+        obj_positions: (T, 3) object positions
+        obj_rotations: (T, 3, 3) object rotation matrices
+        valid_obj: (T,) validity of object data
+        hand_positions: (T, 3) hand (wrist) positions
+        hand_rotations: (T, 3, 3) hand rotation matrices
+        valid_hand: (T,) validity of hand data
+        transition_idx: frame index where grasp transitions to interaction
+
+    Returns:
+        Interpolated (obj_positions, obj_rotations)
+    """
+    T = len(valid_obj)
+
+    if valid_obj.all():
+        return obj_positions, obj_rotations
+
+    if not valid_obj.any():
+        return obj_positions, obj_rotations
+
+    result_pos = obj_positions.copy()
+    result_rot = obj_rotations.copy()
+
+    # Find frames where both hand and object are valid (for computing relative transform)
+    both_valid = valid_obj & valid_hand
+
+    # Grasp phase: simple interpolation (hand approaching object, no constraint)
+    grasp_missing = ~valid_obj[:transition_idx]
+    if grasp_missing.any() and valid_obj[:transition_idx].any():
+        valid_indices = np.where(valid_obj[:transition_idx])[0]
+        for dim in range(3):
+            result_pos[:transition_idx, dim] = np.interp(
+                np.arange(transition_idx),
+                valid_indices,
+                obj_positions[valid_indices, dim]
+            )
+        # Rotation interpolation for grasp phase
+        rotvecs = np.zeros((transition_idx, 3), dtype=np.float32)
+        for t in valid_indices:
+            rotvecs[t] = R.from_matrix(obj_rotations[t]).as_rotvec()
+        for dim in range(3):
+            rotvecs[:, dim] = np.interp(
+                np.arange(transition_idx),
+                valid_indices,
+                rotvecs[valid_indices, dim]
+            )
+        for t in range(transition_idx):
+            if not valid_obj[t]:
+                result_rot[t] = R.from_rotvec(rotvecs[t]).as_matrix()
+
+    # Interaction phase: use hand-object relative constraint
+    for t in range(transition_idx, T):
+        if valid_obj[t]:
+            continue  # Already valid
+
+        if valid_hand[t] and both_valid[transition_idx:].any():
+            # Find nearest frame where both are valid
+            both_valid_indices = np.where(both_valid[transition_idx:])[0] + transition_idx
+            nearest_ref = both_valid_indices[np.argmin(np.abs(both_valid_indices - t))]
+
+            # Compute relative transform at reference frame: T_hand_to_obj
+            # obj_pos = hand_pos + hand_rot @ rel_pos
+            # obj_rot = hand_rot @ rel_rot
+            ref_hand_pos = hand_positions[nearest_ref]
+            ref_hand_rot = hand_rotations[nearest_ref]
+            ref_obj_pos = obj_positions[nearest_ref]
+            ref_obj_rot = obj_rotations[nearest_ref]
+
+            # rel_pos = hand_rot.T @ (obj_pos - hand_pos)
+            rel_pos = ref_hand_rot.T @ (ref_obj_pos - ref_hand_pos)
+            # rel_rot = hand_rot.T @ obj_rot
+            rel_rot = ref_hand_rot.T @ ref_obj_rot
+
+            # Apply relative transform to current hand pose
+            cur_hand_pos = hand_positions[t]
+            cur_hand_rot = hand_rotations[t]
+
+            result_pos[t] = cur_hand_pos + cur_hand_rot @ rel_pos
+            result_rot[t] = cur_hand_rot @ rel_rot
+
+        else:
+            # Both missing or no reference: fall back to linear interpolation
+            valid_indices = np.where(valid_obj[transition_idx:])[0] + transition_idx
+            if len(valid_indices) > 0:
+                nearest_idx = valid_indices[np.argmin(np.abs(valid_indices - t))]
+                result_pos[t] = obj_positions[nearest_idx]
+                result_rot[t] = obj_rotations[nearest_idx]
+
+    return result_pos, result_rot
+
+
 def interpolate_grasp(data: np.ndarray, seq_len: int = 50) -> np.ndarray:
     """Interpolate grasp stage to a fixed length (linear + rotation-aware)."""
     if len(data) == 0:
@@ -462,15 +683,16 @@ def process_interaction(
     obj_positions = np.zeros((T, 3), dtype=np.float32)
     obj_rotations = np.zeros((T, 3, 3), dtype=np.float32)
 
+    # Validity tracking arrays
+    valid_left = np.zeros(T, dtype=bool)
+    valid_right = np.zeros(T, dtype=bool)
+    valid_obj = np.zeros(T, dtype=bool)
+
     # Initialize rotations to identity
     for t in range(T):
         left_orients[t] = np.eye(3)
         right_orients[t] = np.eye(3)
         obj_rotations[t] = np.eye(3)
-
-    # Track valid frames
-    valid_hand_count = 0
-    valid_obj_count = 0
 
     # Extract data for each timestamp
     for t_idx, ts in enumerate(valid_ts):
@@ -482,28 +704,82 @@ def process_interaction(
             left_poses[t_idx] = left_data['pose']
             left_orients[t_idx] = left_data['wrist_rot']
             left_joints[t_idx] = left_data['landmarks']
-            valid_hand_count += 1
+            valid_left[t_idx] = True
 
         if right_data is not None:
             right_transls[t_idx] = right_data['wrist_pos']
             right_poses[t_idx] = right_data['pose']
             right_orients[t_idx] = right_data['wrist_rot']
             right_joints[t_idx] = right_data['landmarks']
+            valid_right[t_idx] = True
 
         # Get object pose
         obj_result = get_object_pose_at_timestamp(data_provider, object_id, ts)
         if obj_result is not None:
             obj_positions[t_idx] = obj_result[0]
             obj_rotations[t_idx] = obj_result[1]
-            valid_obj_count += 1
+            valid_obj[t_idx] = True
 
-    if valid_hand_count == 0:
+    # Check minimum valid data
+    num_valid_left = valid_left.sum()
+    num_valid_right = valid_right.sum()
+    num_valid_obj = valid_obj.sum()
+
+    if num_valid_left == 0 and num_valid_right == 0:
         raise ValueError(f'No valid hand data found for interaction {interaction["interaction_id"]}')
-    if valid_obj_count == 0:
+    if num_valid_obj == 0:
         raise ValueError(f'No valid object data found for interaction {interaction["interaction_id"]}')
 
-    # Compute anchor (object position at transition)
-    anchor = obj_positions[transition_idx].copy()
+    # Report and interpolate missing frames
+    num_missing_left = T - num_valid_left
+    num_missing_right = T - num_valid_right
+    num_missing_obj = T - num_valid_obj
+
+    if num_missing_left > 0 or num_missing_right > 0 or num_missing_obj > 0:
+        print(f'    Missing frames: left={num_missing_left}/{T}, right={num_missing_right}/{T}, obj={num_missing_obj}/{T}')
+
+    # Interpolate missing hand frames (simple interpolation)
+    if num_missing_left > 0 and num_valid_left > 0:
+        left_transls = interpolate_missing_positions(left_transls, valid_left)
+        left_poses = interpolate_missing_poses(left_poses, valid_left)
+        left_orients = interpolate_missing_rotations(left_orients, valid_left)
+        left_joints = interpolate_missing_positions(left_joints, valid_left)
+
+    if num_missing_right > 0 and num_valid_right > 0:
+        right_transls = interpolate_missing_positions(right_transls, valid_right)
+        right_poses = interpolate_missing_poses(right_poses, valid_right)
+        right_orients = interpolate_missing_rotations(right_orients, valid_right)
+        right_joints = interpolate_missing_positions(right_joints, valid_right)
+
+    # Interpolate missing object frames using hand-object relative constraint
+    # Use the hand with more valid frames as the reference
+    if num_missing_obj > 0 and num_valid_obj > 0:
+        if num_valid_left >= num_valid_right and num_valid_left > 0:
+            # Use left hand as reference
+            obj_positions, obj_rotations = interpolate_object_with_hand_constraint(
+                obj_positions, obj_rotations, valid_obj,
+                left_transls, left_orients, valid_left,
+                transition_idx,
+            )
+        elif num_valid_right > 0:
+            # Use right hand as reference
+            obj_positions, obj_rotations = interpolate_object_with_hand_constraint(
+                obj_positions, obj_rotations, valid_obj,
+                right_transls, right_orients, valid_right,
+                transition_idx,
+            )
+        else:
+            # No valid hand data, fall back to simple interpolation
+            obj_positions = interpolate_missing_positions(obj_positions, valid_obj)
+            obj_rotations = interpolate_missing_rotations(obj_rotations, valid_obj)
+
+    # Compute anchor (object position at transition, ensure valid)
+    if valid_obj[transition_idx]:
+        anchor = obj_positions[transition_idx].copy()
+    else:
+        valid_obj_indices = np.where(valid_obj)[0]
+        nearest_idx = valid_obj_indices[np.argmin(np.abs(valid_obj_indices - transition_idx))]
+        anchor = obj_positions[nearest_idx].copy()
 
     # Compute SDF
     sdf_left = compute_sdf(left_joints, obj_mesh, obj_positions, obj_rotations)
