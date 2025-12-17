@@ -62,26 +62,26 @@ class FlowMatching:
         B = x_start.shape[0]
         device = x_start.device
 
-        # Sample time t ~ U(0, 1)
+        # 1. Sample time t ~ U(0, 1)
         if t is None:
             t = torch.rand(B, device=device)
 
         t = torch.clamp(t, 0.0, 1.0)
         t_expanded = t.view(-1, 1, 1, 1)
 
-        # Sample noise endpoint x1 ~ N(0, I)
+        # 2. Sample noise endpoint x1 ~ N(0, I)
         x1 = torch.randn_like(x_start)
 
-        # Linear interpolation: x_t = (1-t)*x0 + t*x1
+        # 3. Linear interpolation: x_t = (1-t)*x0 + t*x1
         x_t = (1.0 - t_expanded) * x_start + t_expanded * x1
 
-        # Target velocity: v = x1 - x0
+        # 4. Target velocity: v = x1 - x0
         v_target = x1 - x_start
 
-        # Predict velocity
+        # 5. Predict velocity
         v_pred = model(x_t, t, **model_kwargs)
 
-        # MSE loss
+        # 6. MSE loss
         loss = torch.nn.functional.mse_loss(v_pred, v_target, reduction='mean')
 
         # Endpoint reconstruction loss (helps stability)
