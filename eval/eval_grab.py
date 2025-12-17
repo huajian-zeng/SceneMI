@@ -268,7 +268,10 @@ class EvalNode:
     def get_mano_obj_seq(self, feature_vec, seq_len_eval):
 
         # get the subject and object vertices over the whole sequence from the sample
-        feature_vec = torch.tensor(feature_vec).to(self.device)
+        if isinstance(feature_vec, torch.Tensor):
+            feature_vec = feature_vec.clone().detach().to(self.device)
+        else:
+            feature_vec = torch.tensor(feature_vec).to(self.device)
 
         pos_left = feature_vec[:,:3]
         pos_right = feature_vec[:,3:6]
@@ -334,8 +337,14 @@ class EvalNode:
     
     def evaluate_handedness_and_grasp_error(self, feature_vec, feature_vec_kf, hand_l, hand_r, hand_l_kf, hand_r_kf, object_mesh, second_hand_thresh=0.05):
 
-        feature_vec = torch.tensor(feature_vec).to(self.device)
-        feature_vec_kf = torch.tensor(feature_vec).to(self.device)
+        if isinstance(feature_vec, torch.Tensor):
+            feature_vec = feature_vec.clone().detach().to(self.device)
+        else:
+            feature_vec = torch.tensor(feature_vec).to(self.device)
+        if isinstance(feature_vec_kf, torch.Tensor):
+            feature_vec_kf = feature_vec_kf.clone().detach().to(self.device)
+        else:
+            feature_vec_kf = torch.tensor(feature_vec_kf).to(self.device)
         obj_rot = rotation_6d_to_matrix(feature_vec[:1,-6:]).reshape(-1,3,3)
         obj_rot_kf = rotation_6d_to_matrix(feature_vec_kf[:1,-6:]).reshape(-1,3,3)
 
@@ -345,18 +354,23 @@ class EvalNode:
         obj_verts_kf = torch.matmul(torch.tensor(object_mesh.vertices, dtype=torch.float32).to(self.device),obj_rot_kf)
         obj_verts_kf +=  feature_vec_kf[:1,np.newaxis,-9:-6]
 
+        hand_l_verts = hand_l.vertices[:1].clone().detach() if isinstance(hand_l.vertices, torch.Tensor) else torch.tensor(hand_l.vertices[:1])
+        hand_r_verts = hand_r.vertices[:1].clone().detach() if isinstance(hand_r.vertices, torch.Tensor) else torch.tensor(hand_r.vertices[:1])
+        hand_l_kf_verts = hand_l_kf.vertices[:1].clone().detach() if isinstance(hand_l_kf.vertices, torch.Tensor) else torch.tensor(hand_l_kf.vertices[:1])
+        hand_r_kf_verts = hand_r_kf.vertices[:1].clone().detach() if isinstance(hand_r_kf.vertices, torch.Tensor) else torch.tensor(hand_r_kf.vertices[:1])
+
         l_nearest = nearest_point(
-            torch.tensor(hand_l.vertices[:1]), torch.tensor(obj_verts)
+            hand_l_verts, obj_verts.clone().detach()
         )[0].min()
         r_nearest = nearest_point(
-            torch.tensor(hand_r.vertices[:1]), torch.tensor(obj_verts)
+            hand_r_verts, obj_verts.clone().detach()
         )[0].min()
 
         l_nearest_kf = nearest_point(
-            torch.tensor(hand_l_kf.vertices[:1]), torch.tensor(obj_verts_kf)
+            hand_l_kf_verts, obj_verts_kf.clone().detach()
         )[0].min()
         r_nearest_kf = nearest_point(
-            torch.tensor(hand_r_kf.vertices[:1]), torch.tensor(obj_verts_kf)
+            hand_r_kf_verts, obj_verts_kf.clone().detach()
         )[0].min()
 
         hand_correct = 0
@@ -452,9 +466,9 @@ class EvalNode:
         obj_rot_vec = R.from_matrix(obj_rot.detach().cpu().numpy()).as_rotvec()
         obj_poses = np.concatenate((feature_vec[:,-9:-6].detach().cpu().numpy(),obj_rot_vec),axis=-1)
 
-        res_dict_l = compute_all_metrics(hand_seq_l.vertices.to(self.device), torch.tensor(self.mano_model_l.faces.astype(np.int32)).to(self.device), torch.tensor(obj_verts).to(self.device),
+        res_dict_l = compute_all_metrics(hand_seq_l.vertices.to(self.device), torch.tensor(self.mano_model_l.faces.astype(np.int32)).to(self.device), obj_verts.clone().detach(),
         torch.tensor(obj_mesh.faces.astype(np.int32)).to(self.device), torch.tensor(obj_poses).to(self.device), 0, downsampled_seq_len, device=self.device)
-        res_dict_r = compute_all_metrics(hand_seq_r.vertices.to(self.device), torch.tensor(self.mano_model_r.faces.astype(np.int32)).to(self.device), torch.tensor(obj_verts).to(self.device),
+        res_dict_r = compute_all_metrics(hand_seq_r.vertices.to(self.device), torch.tensor(self.mano_model_r.faces.astype(np.int32)).to(self.device), obj_verts.clone().detach(),
         torch.tensor(obj_mesh.faces.astype(np.int32)).to(self.device), torch.tensor(obj_poses).to(self.device),
         0, downsampled_seq_len, device=self.device)
 
