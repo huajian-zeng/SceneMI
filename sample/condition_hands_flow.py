@@ -109,35 +109,26 @@ def get_grasp_references(gt_motions, sampled_keyframes, dataset, dataset_post=No
 
 
 class CondKeyLocationsFlowMatching:
-    """Classifier guidance for Flow Matching.
+    """
+    Correct FM guidance:
+        grad = ∂(-loss) / ∂x_t
 
-    Computes gradient to steer predicted x0 toward target keyframes.
-
-    Time convention: t in [0, 1] where t=1 is noise, t=0 is data.
+    Supports:
+        - traject_only (grasp stage)
+        - full motion (interaction stage)
     """
 
     def __init__(
         self,
-        target: torch.Tensor,
-        target_mask: torch.Tensor,
+        target,
+        target_mask,
         inv_transform,
-        classifier_scale: float = 50.0,
-        use_mse_loss: bool = False,
-        use_rand_projection: bool = False,
-        cut_frame: int = 200,
-        stop_cond_from: float = 0.0,
+        classifier_scale=50.0,
+        use_mse_loss=False,
+        use_rand_projection=False,
+        cut_frame=200,
+        stop_cond_from=0.0,
     ):
-        """
-        Args:
-            target: Target keyframe values [bs, max_len, 1, feat_dim]
-            target_mask: Boolean mask for targets [bs, max_len, 1, feat_dim]
-            inv_transform: Function to transform normalized to pose space
-            classifier_scale: Gradient scale factor
-            use_mse_loss: Use MSE (True) or L1 (False) loss
-            use_rand_projection: Whether random projection is used
-            cut_frame: Maximum frame index
-            stop_cond_from: Stop guidance when t < this value
-        """
         self.target = target
         self.target_mask = target_mask
         self.inv_transform = inv_transform
@@ -147,64 +138,59 @@ class CondKeyLocationsFlowMatching:
         self.cut_frame = cut_frame
         self.stop_cond_from = stop_cond_from
 
-    def __call__(self, x, t, pred_xstart, y=None):
-        """Compute guidance gradient.
-
-        Args:
-            x: Current noisy sample x_t [bs, feat, 1, seq_len]
-            t: Current time in [0, 1]
-            pred_xstart: Predicted clean sample [bs, feat, 1, seq_len]
-            y: Conditioning dict
-
-        Returns:
-            Gradient scaled by classifier_scale
+    def __call__(self, x_t, t, y=None):
         """
-        t_val = t[0].item() if t.dim() > 0 else t.item()
-
+        x_t: noisy sample (requires_grad=True)
+        t: time
+        y: dict, may contain:
+            - grasp_model: whether running in trajectory-only mode
+        """
+        t_val = t[0].item() if t.dim() > 0 else float(t)
         if t_val < self.stop_cond_from:
-            return torch.zeros_like(x)
+            return torch.zeros_like(x_t)
 
         if y is None:
             y = {}
 
-        with torch.enable_grad():
-            # Determine if using random projection
-            is_grasp_model = y.get('grasp_model', False)
-            use_rand_proj = False if is_grasp_model else self.use_rand_projection
+        # if this is from grasp model → trajectory-only mode
+        traject_only = bool(y.get("grasp_model", False))
 
-            # Transform to pose space
-            x_pose = self.inv_transform(
-                pred_xstart.permute(0, 2, 3, 1),
-                traject_only=is_grasp_model,
-                use_rand_proj=use_rand_proj
-            )  # [bs, 1, seq_len, feat_dim]
+        # random projection only allowed in interaction stage
+        use_rand_proj = False if traject_only else self.use_rand_projection
 
-            trajec = x_pose.permute(0, 2, 1, 3)  # [bs, seq_len, 1, feat_dim]
-            batch_size = trajec.shape[0]
-            trajec = trajec[:, :, 0]  # [bs, seq_len, feat_dim]
+        # ---------------------------------------------------------
+        # 1. Transform x_t → pose-space
+        # ---------------------------------------------------------
+        # x_t is [B, C, 1, T] → permute to [B, 1, T, C]
+        x_pose = self.inv_transform(
+            x_t.permute(0, 2, 3, 1),
+            traject_only=traject_only,
+            use_rand_proj=use_rand_proj,
+        )
+        # → traj shape [B, T, D]
+        traj = x_pose.permute(0, 2, 1, 3)[:, :, 0]
 
-            # Compute loss
-            if self.use_mse_loss:
-                loss = F.mse_loss(
-                    trajec,
-                    self.target[:, :self.cut_frame, 0, :],
-                    reduction='none'
-                ) * self.target_mask[:, :self.cut_frame, 0, :]
-            else:
-                loss = F.l1_loss(
-                    trajec,
-                    self.target[:, :self.cut_frame, 0, :],
-                    reduction='none'
-                ) * self.target_mask[:, :self.cut_frame, 0, :]
+        # ---------------------------------------------------------
+        # 2. Compute masked target loss
+        # ---------------------------------------------------------
+        target = self.target[:, :self.cut_frame, 0, :]
+        mask   = self.target_mask[:, :self.cut_frame, 0, :]
 
-            loss_sum = loss.sum()
-            num_masked = self.target_mask[:, :self.cut_frame, 0, :].sum()
-            if num_masked > 0:
-                loss_sum = loss_sum / num_masked * batch_size
+        if self.use_mse_loss:
+            loss = (traj - target) ** 2
+        else:
+            loss = (traj - target).abs()
 
-            grad = torch.autograd.grad(-loss_sum, x)[0]
+        loss = (loss * mask).sum()
 
-            return grad * self.classifier_scale
+        # ---------------------------------------------------------
+        # 3. Compute guidance gradient wrt x_t
+        # ---------------------------------------------------------
+        grad = torch.autograd.grad(-loss, x_t)[0]
+
+        return grad * self.classifier_scale
+
+
 
 
 class FlowMatchingInpainter:

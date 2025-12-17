@@ -302,6 +302,7 @@ def main():
 
         if args.guidance:
             # Use flow matching specific guidance class
+            # Stage 1 (grasp): use grasp dataset's transform which has traj_only_idcs
             cond_fn_traj = CondKeyLocationsFlowMatching(
                 target=target,
                 target_mask=target_mask,
@@ -309,6 +310,7 @@ def main():
                 classifier_scale=args.classifier_scale,
                 use_mse_loss=args.gen_mse_loss,
                 use_rand_projection=False,
+                cut_frame=n_frames,
                 stop_cond_from=grasp_model_kwargs['y'].get('cond_until', 0),
             )
         else:
@@ -317,12 +319,12 @@ def main():
         sample_fn = grasp_diffusion.p_sample_loop
 
         grasp_sample = sample_fn(
-            grasp_model,
-            (args.batch_size, grasp_model.njoints, grasp_model.nfeats, n_frames),
-            clip_denoised=False,
+            model=grasp_model,
+            shape=(args.batch_size, grasp_model.njoints, grasp_model.nfeats, n_frames),
+            noise=None,
             model_kwargs=grasp_model_kwargs,
             progress=True,
-            cond_fn=cond_fn_traj,
+            cond_fn=cond_fn_traj,  # already updated to new-style cond_fn below
         )
 
         sample = grasp_sample
@@ -399,6 +401,7 @@ def main():
             target_mask = model_kwargs['y']['inpainting_mask'].permute(0, 3, 2, 1)
 
             # Use flow matching specific guidance class
+            # Stage 2 (interaction): use interaction dataset's transform
             cond_fn = CondKeyLocationsFlowMatching(
                 target=target,
                 target_mask=target_mask,
@@ -412,10 +415,10 @@ def main():
         else:
             cond_fn = None
 
-        sample = sample_fn(
-            model,
-            (args.batch_size, model.njoints, model.nfeats, n_frames_post),
-            clip_denoised=False,
+        sample = diffusion.p_sample_loop(
+            model=model,
+            shape=(args.batch_size, model.njoints, model.nfeats, n_frames_post),
+            noise=None,
             model_kwargs=model_kwargs,
             progress=True,
             cond_fn=cond_fn,
