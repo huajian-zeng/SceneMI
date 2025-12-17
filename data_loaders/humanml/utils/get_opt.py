@@ -76,7 +76,7 @@ def get_opt(opt_path, device, mode, data_repr, max_motion_length, use_abs3d=Fals
     elif opt.dataset_name == 'grab':
         opt.data_root = './dataset/GRAB_HANDS'
         opt.motion_dir = pjoin(opt.data_root, data_repr)
-        opt.joints_num = 42 
+        opt.joints_num = 42
         if hands_only:
             opt.dim_pose = 108
             opt.text_dir = pjoin(opt.data_root, 'texts_grasp')
@@ -89,6 +89,20 @@ def get_opt(opt_path, device, mode, data_repr, max_motion_length, use_abs3d=Fals
         if use_contacts:
             opt.dim_pose += 42
         opt.max_motion_length = 196
+    elif opt.dataset_name == 'hot3d':
+        opt.data_root = './dataset/HOT3D_HANDS'
+        opt.motion_dir = pjoin(opt.data_root, data_repr)
+        opt.joints_num = 42
+        if hands_only:
+            opt.dim_pose = 108
+            # Use texts_grasp extracted from texts_detailed
+            opt.text_dir = pjoin(opt.data_root, 'texts_grasp')
+        else:
+            opt.dim_pose = 117
+            opt.text_dir = pjoin(opt.data_root, 'texts_detailed')
+        if use_contacts:
+            opt.dim_pose += 42
+        opt.max_motion_length = 200
     else:
         raise KeyError('Dataset not recognized')
 

@@ -24,6 +24,45 @@ from vis_utils import GENDER_MAP, make_mano_sequence_wt
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+# HOT3D object name to mesh UID mapping
+HOT3D_OBJECT_MESH_UID = {
+    'aria_small': '111305855142671',
+    'birdhouse_toy': '195041665639898',
+    'bottle_bbq': '106434519822892',
+    'bottle_mustard': '261746112525368',
+    'bottle_ranch': '70709727230291',
+    'bowl': '194930206998778',
+    'can_parmesan': '171735388712249',
+    'can_soup': '98604936546412',
+    'can_tomato_sauce': '183136364331389',
+    'carton_milk': '125863066770940',
+    'carton_oj': '204462113746498',
+    'cellphone': '5462893327580',
+    'coffee_pot': '228358276546933',
+    'dino_toy': '208243983021975',
+    'dumbbell_5lb': '27078911029651',
+    'dvd_remote': '249541253457812',
+    'flask': '4111539686391',
+    'food_vegetables': '96945373046044',
+    'food_waffles': '253405647833885',
+    'holder_black': '232501673989606',
+    'holder_gray': '143541090750632',
+    'keyboard': '37787722328019',
+    'mouse': '265826671143948',
+    'mug_patterned': '117658302265452',
+    'mug_white': '223371871635142',
+    'plate_bamboo': '248247003992116',
+    'potato_masher': '79582884925181',
+    'puzzle_toy': '106957734975303',
+    'spatula_red': '270231216246839',
+    'spoon_wooden': '225397651484143',
+    'vase': '163340972252026',
+    'whiteboard_eraser': '258906041248094',
+    'whiteboard_marker': '238686662724712',
+}
+
+HOT3D_MESH_PATH = '/mnt/ssd/DataSpace/Public/hot3d_data/assets'
+
 
 
 hand_r_mesh_color = (121 / 255.0, 119 / 255.0, 158 / 255.0, 1.0)
@@ -44,6 +83,7 @@ def render_sequence(
     resolution='high',
     range_min=0,
     range_max=20,
+    dataset='grab',
 ):
     assert range_max > range_min, "range_max must be greater than range_min"
 
@@ -89,15 +129,22 @@ def render_sequence(
  
         range_max = min(len(texts), range_max)
 
+    # Select file names mapping based on dataset
+    if dataset == 'hot3d':
+        file_names_path = "dataset/file_names_hot3d.txt"
+    else:
+        file_names_path = "dataset/file_names.txt"
+
     id_dict = {}
-    with open("dataset/file_names.txt", "r") as file:
-        for line in file:
-            line = line.strip()
-            value, key = line.split(",", 1)
-            if vis_gt:
-                id_dict[value] = key
-            else:
-                id_dict[key] = value
+    if os.path.exists(file_names_path):
+        with open(file_names_path, "r") as file:
+            for line in file:
+                line = line.strip()
+                value, key = line.split(",", 1)
+                if vis_gt:
+                    id_dict[value] = key
+                else:
+                    id_dict[key] = value
 
 
     count = 0
@@ -110,34 +157,73 @@ def render_sequence(
                 feature_vec_in = np.load(os.path.join(pose_data_path, seq_id + ".npy"), allow_pickle=True)
             else:
                 seq_name = feature_vec_in.item()['data_id'][i]
-                seq_id = id_dict[seq_name]
+                # For HOT3D, seq_name is the same as seq_id (no mapping needed)
+                if dataset == 'hot3d':
+                    seq_id = seq_name
+                else:
+                    seq_id = id_dict[seq_name]
 
-            sbj_id = seq_name.split('_')[0]
-            obj_name = seq_name.split('_')[1]
-            intent_name = seq_name.split('_')[2]
-            data = [[seq_id,sbj_id, obj_name, intent_name]]
+            # Parse sequence name based on dataset format
+            if dataset == 'hot3d':
+                # HOT3D format: P0001_4bf4e21a_aria_small_000
+                # or P0001_10a27bf7_cellphone_000
+                parts = seq_name.split('_')
+                sbj_id = parts[0]  # P0001
+                # Object name is everything between second underscore and last underscore
+                # e.g., aria_small from P0001_4bf4e21a_aria_small_000
+                obj_name = '_'.join(parts[2:-1])
+                intent_name = parts[-1]  # 000
+            else:
+                # GRAB format: S1_ChocolateSim_C13
+                sbj_id = seq_name.split('_')[0]
+                obj_name = seq_name.split('_')[1]
+                intent_name = seq_name.split('_')[2]
 
-            sbj_vtemp_lhand = trimesh.load("assets/" + GENDER_MAP[sbj_id] + "/" + sbj_id + "_lhand.ply")
-            sbj_vtemp_rhand = trimesh.load("assets/" + GENDER_MAP[sbj_id] + "/" + sbj_id + "_rhand.ply")
+            data = [[seq_id, sbj_id, obj_name, intent_name]]
+
+            # Load hand templates based on dataset
+            if dataset == 'hot3d':
+                # HOT3D uses generic MANO hand templates
+                sbj_vtemp_lhand = None
+                sbj_vtemp_rhand = None
+            else:
+                sbj_vtemp_lhand = trimesh.load("assets/" + GENDER_MAP[sbj_id] + "/" + sbj_id + "_lhand.ply")
+                sbj_vtemp_rhand = trimesh.load("assets/" + GENDER_MAP[sbj_id] + "/" + sbj_id + "_rhand.ply")
 
             # Load MANO hand models
-            smpl_layer_lhand = SMPLLayer(
-                model_type="mano",
-                use_pca=args.is_pca,
-                v_template=sbj_vtemp_lhand.vertices,
-                flat_hand_mean=True,
-                is_rhand=False,
-                num_pca_comps=24,
-            )
-
-            smpl_layer_rhand = SMPLLayer(
-                model_type="mano",
-                use_pca=args.is_pca,
-                v_template=sbj_vtemp_rhand.vertices,
-                flat_hand_mean=True,
-                is_rhand=True,
-                num_pca_comps=24,
-            )
+            if sbj_vtemp_lhand is not None:
+                smpl_layer_lhand = SMPLLayer(
+                    model_type="mano",
+                    use_pca=args.is_pca,
+                    v_template=sbj_vtemp_lhand.vertices,
+                    flat_hand_mean=True,
+                    is_rhand=False,
+                    num_pca_comps=24,
+                )
+                smpl_layer_rhand = SMPLLayer(
+                    model_type="mano",
+                    use_pca=args.is_pca,
+                    v_template=sbj_vtemp_rhand.vertices,
+                    flat_hand_mean=True,
+                    is_rhand=True,
+                    num_pca_comps=24,
+                )
+            else:
+                # HOT3D: use default MANO templates
+                smpl_layer_lhand = SMPLLayer(
+                    model_type="mano",
+                    use_pca=args.is_pca,
+                    flat_hand_mean=True,
+                    is_rhand=False,
+                    num_pca_comps=24,
+                )
+                smpl_layer_rhand = SMPLLayer(
+                    model_type="mano",
+                    use_pca=args.is_pca,
+                    flat_hand_mean=True,
+                    is_rhand=True,
+                    num_pca_comps=24,
+                )
 
             if vis_gt:
                 feature_vec = feature_vec_in
@@ -148,11 +234,30 @@ def render_sequence(
                     0
                 ]
 
-            obj_mesh = trimesh.load(
-                "assets/contact_meshes/"
-                + obj_name
-                + ".ply"
-            )
+            # Truncate to pre-grasp portion (first half of sequence)
+            if pre_grasp:
+                pre_grasp_len = feature_vec.shape[0] // 2
+                feature_vec = feature_vec[:pre_grasp_len]
+
+            # Load object mesh based on dataset
+            if dataset == 'hot3d':
+                if obj_name in HOT3D_OBJECT_MESH_UID:
+                    mesh_uid = HOT3D_OBJECT_MESH_UID[obj_name]
+                    obj_mesh_path = os.path.join(HOT3D_MESH_PATH, mesh_uid + ".glb")
+                    if os.path.exists(obj_mesh_path):
+                        obj_mesh = trimesh.load(obj_mesh_path, force='mesh')
+                    else:
+                        print(f"Warning: Object mesh not found at {obj_mesh_path}, using placeholder")
+                        obj_mesh = trimesh.creation.box(extents=[0.05, 0.05, 0.05])
+                else:
+                    print(f"Warning: Object {obj_name} not in HOT3D mapping, using placeholder")
+                    obj_mesh = trimesh.creation.box(extents=[0.05, 0.05, 0.05])
+            else:
+                obj_mesh = trimesh.load(
+                    "assets/contact_meshes/"
+                    + obj_name
+                    + ".ply"
+                )
 
             # Get object pose
             obj_verts = obj_mesh.vertices
@@ -213,13 +318,8 @@ def render_sequence(
             )
 
             # Create object sequences
-            if pre_grasp:
-                obj_verts = torch.matmul(
-                    torch.tensor(obj_verts, dtype=torch.float64), obj_rot[-1:]
-                ).numpy()
-            else:
-                obj_verts = np.matmul(obj_verts, obj_rot)
-                obj_verts += feature_vec[:, np.newaxis, -9:-6]
+            obj_verts = np.matmul(obj_verts, obj_rot)
+            obj_verts += feature_vec[:, np.newaxis, -9:-6]
 
             if not save_video:
                 obj_verts[..., 0] += count * 2.0
@@ -401,6 +501,7 @@ if __name__ == "__main__":
     parser.add_argument("--range_min", default=0, type=int, help="The index of the first sequence to be visualized")
     parser.add_argument("--range_max", default=20, type=int, help="The index of the last sequence to be visualized")
     parser.add_argument("--resolution", default="high", type=str, help="The resolution of the visualization. Either 'high', 'medium', or 'low'")
+    parser.add_argument("--dataset", default="grab", type=str, choices=["grab", "hot3d"], help="Dataset type: 'grab' or 'hot3d'")
 
     args = parser.parse_args()
 
@@ -414,4 +515,5 @@ if __name__ == "__main__":
         args.resolution,
         args.range_min,
         args.range_max,
+        args.dataset,
     )

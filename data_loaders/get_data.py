@@ -8,7 +8,9 @@ from dataclasses import dataclass
 
 
 def get_dataset_class(name):
-    from data_loaders.humanml.data.dataset import GRAB
+    from data_loaders.humanml.data.dataset import GRAB, HOT3D
+    if name == 'hot3d':
+        return HOT3D
     return GRAB
 
 
@@ -16,7 +18,7 @@ def get_collate_fn(name, hml_mode='train'):
     if hml_mode == 'gt':
         from data_loaders.humanml.data.dataset import collate_fn as t2m_eval_collate
         return t2m_eval_collate
-    if name in ["grab"]:
+    if name in ["grab", "hot3d"]:
         return t2m_collate
     else:
         return all_collate
@@ -56,7 +58,7 @@ class DatasetConfig:
 def get_dataset(conf: DatasetConfig):
     DATA = get_dataset_class(conf.name)
 
-    if conf.name in ["grab"]:
+    if conf.name in ["grab", "hot3d"]:
         dataset = DATA(split=conf.split,
                        split_set=conf.split_set,
                        num_frames=conf.num_frames,

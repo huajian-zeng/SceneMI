@@ -54,7 +54,7 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
     action_emb = 'tensor'
     if args.unconstrained:
         cond_mode = 'no_cond'
-    elif args.dataset in ['kit', 'humanml', 'grab']:
+    elif args.dataset in ['kit', 'humanml', 'grab', 'hot3d']:
         cond_mode = 'text'
     else:
         cond_mode = 'action'
@@ -68,7 +68,7 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
     njoints = 25
     nfeats = 6
 
-    if args.dataset == 'humanml' or args.dataset == 'grab':
+    if args.dataset in ['humanml', 'grab', 'hot3d']:
         data_rep = 'hml_vec'
         nfeats = 1
         if getattr(args, 'wrist_only', False):

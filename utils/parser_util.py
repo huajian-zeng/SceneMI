@@ -15,7 +15,7 @@ class BaseOptions:
     cuda: bool = field(
         default=True, metadata={"help": "Use cuda device, otherwise use CPU."})
     device: int = field(default=0, metadata={"help": "Device id to use."})
-    seed: int = field(default=10, metadata={"help": "For fixing random seed."})
+    seed: int = field(default=42, metadata={"help": "For fixing random seed."})
 
 @dataclass
 class DiffusionOptions:

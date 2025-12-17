@@ -35,7 +35,9 @@ class SanityCheckOptions(BaseOptions, DataOptions, ModelOptions, DiffusionOption
         metadata={
             "help": "Config to test",
             "choices": ['diffh2o_grasp', 'diffh2o_interaction', 'diffh2o_full', 'diffh2o_full_detailed',
-                       'diffh2o_grasp_flow', 'diffh2o_interaction_flow', 'diffh2o_full_flow', 'diffh2o_full_detailed_flow']
+                       'diffh2o_grasp_flow', 'diffh2o_interaction_flow', 'diffh2o_full_flow', 'diffh2o_full_detailed_flow',
+                       'hot3d_grasp', 'hot3d_interaction', 'hot3d_full',
+                       'hot3d_grasp_flow', 'hot3d_interaction_flow', 'hot3d_full_flow']
         })
     num_batches: int = field(
         default=5,

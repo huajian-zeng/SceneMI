@@ -16,7 +16,10 @@ from data_loaders.humanml.utils.data_utils import OBJECT_LIST_NEW, REPRESENTATIO
 from data_loaders.tensors import collate
 from eval.eval_grab import EvalNode
 from model.cfg_sampler import ClassifierFreeSampleModel
-from sample.condition_hands import CondKeyLocations, get_grasp_references
+from sample.condition_hands_flow import (
+    CondKeyLocationsFlowMatching,
+    get_grasp_references,
+)
 from utils import dist_util
 from utils.fixseed import fixseed
 from utils.generation_template import get_template
@@ -51,10 +54,13 @@ def main():
 
     args = generate_args(model_path=args.grasp_model_path)
 
-    # Ensure flow matching is enabled for grasp model
+    # Ensure flow matching is enabled for both models
     if not getattr(args, 'use_flow_matching', False):
         print("Warning: use_flow_matching not set in grasp model args, enabling it")
         args.use_flow_matching = True
+    if not getattr(args_interaction, 'use_flow_matching', False):
+        print("Warning: use_flow_matching not set in interaction model args, enabling it")
+        args_interaction.use_flow_matching = True
 
     fixseed(args.seed)
     out_path = args_interaction.output_dir
@@ -293,15 +299,15 @@ def main():
         grasp_diffusion.data_get_mean_fn = data.dataset.t2m_dataset.get_std_mean
 
         if args.guidance:
-            cond_fn_traj = CondKeyLocations(
+            # Use flow matching specific guidance class
+            cond_fn_traj = CondKeyLocationsFlowMatching(
                 target=target,
                 target_mask=target_mask,
-                transform=data.dataset.t2m_dataset.transform_th,
                 inv_transform=data.dataset.t2m_dataset.inv_transform_th,
-                abs_3d=args.abs_3d,
-                classifiler_scale=args.classifier_scale,
+                classifier_scale=args.classifier_scale,
                 use_mse_loss=args.gen_mse_loss,
                 use_rand_projection=False,
+                stop_cond_from=grasp_model_kwargs['y'].get('cond_until', 0),
             )
         else:
             cond_fn_traj = None
@@ -390,16 +396,16 @@ def main():
 
             target_mask = model_kwargs['y']['inpainting_mask'].permute(0, 3, 2, 1)
 
-            cond_fn = CondKeyLocations(
+            # Use flow matching specific guidance class
+            cond_fn = CondKeyLocationsFlowMatching(
                 target=target,
                 target_mask=target_mask,
-                transform=data_interaction.dataset.t2m_dataset.transform_th,
                 inv_transform=data_interaction.dataset.t2m_dataset.inv_transform_th,
-                abs_3d=args_interaction.abs_3d,
-                classifiler_scale=args_interaction.classifier_scale,
+                classifier_scale=args_interaction.classifier_scale,
                 use_mse_loss=args_interaction.gen_mse_loss,
                 use_rand_projection=args_interaction.use_random_proj,
                 cut_frame=n_frames_post,
+                stop_cond_from=model_kwargs['y'].get('cond_until', 0),
             )
         else:
             cond_fn = None

@@ -65,6 +65,14 @@ dataset/GRAB_HANDS/texts_grasp/
 dataset/GRAB_HANDS/*.npy
 dataset/GRAB_HANDS/*.txt
 
+dataset/HOT3D_HANDS/diffh2o_representation_full
+dataset/HOT3D_HANDS/diffh2o_representation_grasp
+dataset/HOT3D_HANDS/diffh2o_representation_interaction
+dataset/HOT3D_HANDS/texts_detailed
+dataset/HOT3D_HANDS/texts_grasp
+dataset/HOT3D_HANDS/*.npy
+dataset/HOT3D_HANDS/*.txt
+
 # Normalization Statistics
 Mean_*.npy
 Std_*.npy

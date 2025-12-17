@@ -104,3 +104,62 @@ class diffh2o_wrist27d_flow(
     save_dir: str = 'save/diffh2o_wrist27d_flow'
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
+
+
+# ============================================================================
+# HOT3D Experiment Configurations
+# ============================================================================
+
+## HOT3D Grasping
+@dataclass
+class hot3d_grasp(
+        data.hot3d_grasp,
+        model.traj_unet_adagn_swx,
+):
+    save_dir: str = 'save/hot3d_grasp'
+
+# HOT3D Grasp with Flow Matching
+@dataclass
+class hot3d_grasp_flow(
+        data.hot3d_grasp,
+        model.traj_unet_adagn_swx,
+):
+    save_dir: str = 'save/hot3d_grasp_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+
+## HOT3D Interaction
+@dataclass
+class hot3d_interaction(
+        data.hot3d_interaction,
+        model.motion_unet_adagn_xl,
+):
+    save_dir: str = 'save/hot3d_interaction'
+
+# HOT3D Interaction with Flow Matching
+@dataclass
+class hot3d_interaction_flow(
+        data.hot3d_interaction,
+        model.motion_unet_adagn_xl,
+):
+    save_dir: str = 'save/hot3d_interaction_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+
+## HOT3D Full model
+@dataclass
+class hot3d_full(
+        data.hot3d_full,
+        model.motion_unet_adagn_xl,
+):
+    save_dir: str = 'save/hot3d_full'
+
+# HOT3D Full with Flow Matching
+@dataclass
+class hot3d_full_flow(
+        data.hot3d_full,
+        model.motion_unet_adagn_xl,
+):
+    save_dir: str = 'save/hot3d_full_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50

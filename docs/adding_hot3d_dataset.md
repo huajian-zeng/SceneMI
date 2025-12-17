@@ -8,46 +8,57 @@ This document describes how to integrate the HOT3D dataset into the DiffH2O trai
 
 | Status | Task | File(s) | Notes |
 |--------|------|---------|-------|
-| [x] | Motion sequences | `diffh2o_representation_full/` | 1848 sequences |
+| [x] | Motion sequences | `diffh2o_representation_full/` | 1802 sequences (removed 46 outliers >500 frames) |
 | [x] | Grasp sequences | `diffh2o_representation_grasp/` | 50 frames each |
 | [x] | Interaction sequences | `diffh2o_representation_interaction/` | Variable length |
-| [x] | Text descriptions | `texts_detailed/` | POS-tagged format |
+| [x] | Text descriptions (detailed) | `texts_detailed/` | POS-tagged format |
+| [x] | Text descriptions (grasp) | `texts_grasp/` | Extracted from texts_detailed |
 | [x] | BPS encoding | `bps_enc.npy` | 33 objects, shape (1,1024,3) |
 | [x] | BPS mirrored | `bps_enc_mirrored.npy` | Same as bps_enc (no mirror data) |
 | [x] | BPS basis | `bps.pt` | radius=1.0 basis points |
-| [ ] | Train split | `train_objects_unseen.txt` | Sequence IDs for training |
-| [ ] | Test split | `test_objects_unseen.txt` | Sequence IDs for testing |
-| [ ] | Mean (full) | `Mean_hot3d_full.npy` | Shape (117,) |
-| [ ] | Std (full) | `Std_hot3d_full.npy` | Shape (117,) |
-| [ ] | Mean (grasp) | `Mean_hot3d_grasp.npy` | Optional, shape (117,) |
-| [ ] | Std (grasp) | `Std_hot3d_grasp.npy` | Optional, shape (117,) |
-| [ ] | Mean (interaction) | `Mean_hot3d_interaction.npy` | Optional, shape (117,) |
-| [ ] | Std (interaction) | `Std_hot3d_interaction.npy` | Optional, shape (117,) |
+| [x] | Train split | `train_objects_unseen.txt` | 1453 sequences (removed 38 outliers) |
+| [x] | Test split | `test_objects_unseen.txt` | 349 sequences (removed 8 outliers) |
+| [x] | Mean (full) | `Mean_hot3d_full.npy` | Shape (117,), 251K frames |
+| [x] | Std (full) | `Std_hot3d_full.npy` | Shape (117,), 251K frames |
+| [x] | Mean (grasp) | `Mean_hot3d_grasp.npy` | Shape (117,), 73K frames |
+| [x] | Std (grasp) | `Std_hot3d_grasp.npy` | Shape (117,), 73K frames |
+| [x] | Mean (interaction) | `Mean_hot3d_interaction.npy` | Shape (117,), 178K frames |
+| [x] | Std (interaction) | `Std_hot3d_interaction.npy` | Shape (117,), 178K frames |
 
 ### Data Files (`dataset/`)
 
 | Status | Task | File(s) | Notes |
 |--------|------|---------|-------|
-| [ ] | Dataset options | `hot3d_opt.txt` | Copy from grab_opt_objects.txt |
-| [ ] | File names mapping | `file_names.txt` or `file_names_hot3d.txt` | ID to name mapping |
+| [x] | Dataset options | `hot3d_opt.txt` | Copy from grab_opt_objects.txt |
+| [x] | File names mapping | `file_names_hot3d.txt` | 1848 entries, ID to name mapping |
 
 ### Code Modifications
 
 | Status | Task | File(s) | Notes |
 |--------|------|---------|-------|
-| [ ] | Data config | `configs/data.py` | Add hot3d_full, hot3d_grasp, etc. |
-| [ ] | Training config | `configs/card.py` | Add hot3d experiment configs |
-| [ ] | Dataset options | `data_loaders/humanml/utils/get_opt.py` | Add hot3d case |
-| [ ] | Dataset factory | `data_loaders/get_data.py` | Add HOT3D class |
-| [ ] | Dataset class | `data_loaders/humanml/data/dataset.py` | Add HOT3D class |
-| [ ] | Object lists | `data_loaders/humanml/utils/data_utils.py` | Add HOT3D objects |
+| [x] | Data config | `configs/data.py` | Added hot3d_motion_rel_pca, hot3d_grasp, hot3d_interaction, hot3d_full |
+| [x] | Training config | `configs/card.py` | Added hot3d_grasp, hot3d_interaction, hot3d_full (+ flow variants) |
+| [x] | Dataset options | `data_loaders/humanml/utils/get_opt.py` | Added hot3d case (data_root, motion_dir, text_dir, dim_pose=117, max_motion_length=200) |
+| [x] | Dataset factory | `data_loaders/get_data.py` | Added HOT3D to get_dataset_class, get_collate_fn, get_dataset |
+| [x] | Dataset class | `data_loaders/humanml/data/dataset.py` | Added HOT3D class, updated Text2MotionDatasetV2 and HumanML3D for configurable object lists |
+| [x] | Object lists | `data_loaders/humanml/utils/data_utils.py` | Added HOT3D_OBJECT_LIST, HOT3D_OBJECT_LIST_NEW, HOT3D_OBJECT_NEW2ORIGINAL_DICT |
 
 ### Validation
 
 | Status | Task | Notes |
 |--------|------|-------|
-| [ ] | Sanity check | Run `train_sanity_check.py` with HOT3D config |
-| [ ] | Training test | Run a few training iterations |
+| [x] | Sanity check (full) | Run `python -m train.train_sanity_check --config hot3d_full --device 0` |
+| [x] | Sanity check (grasp) | Run `python -m train.train_sanity_check --config hot3d_grasp --device 0` |
+| [x] | Training test | Run `python -m train.train_hot3d --device 0` |
+
+### Additional Files
+
+| Status | Task | File(s) | Notes |
+|--------|------|---------|-------|
+| [x] | Sanity check | `train/train_sanity_check.py` | Added HOT3D configs to choices |
+| [x] | Model util | `utils/model_util.py` | Added hot3d to cond_mode='text' and njoints=117 |
+| [x] | Training script (full) | `train/train_hot3d.py` | Training entry point for hot3d_full config |
+| [x] | Training script (grasp) | `train/train_hot3d_grasp.py` | Training entry point for hot3d_grasp config |
 
 ---
 
@@ -275,14 +286,15 @@ spatula_red, spoon_wooden, vase, whiteboard_eraser, whiteboard_marker
 ## Training Commands
 
 ```bash
-# Full model training
-python -m train.train_diffh2o --config hot3d_full --device 0
-
-# With Flow Matching
-python -m train.train_diffh2o --config hot3d_full_flow --device 0
-
-# Sanity check first
+# Sanity check
 python -m train.train_sanity_check --config hot3d_full --device 0
+python -m train.train_sanity_check --config hot3d_grasp --device 0
+
+# Full model training
+python -m train.train_hot3d --device 0
+
+# Grasp model training
+python -m train.train_hot3d_grasp --device 0
 ```
 
 ---

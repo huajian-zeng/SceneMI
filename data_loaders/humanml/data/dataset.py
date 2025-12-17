@@ -13,7 +13,10 @@ from torch.utils.data._utils.collate import default_collate
 from data_loaders.humanml.utils.word_vectorizer import WordVectorizer
 from data_loaders.humanml.utils.get_opt import get_opt
 from data_loaders.humanml.utils.paramUtil import *
-from data_loaders.humanml.utils.data_utils import OBJECT_LIST, OBJECT_LIST_NEW, OBJECT_NEW2ORIGINAL_DICT
+from data_loaders.humanml.utils.data_utils import (
+    OBJECT_LIST, OBJECT_LIST_NEW, OBJECT_NEW2ORIGINAL_DICT,
+    HOT3D_OBJECT_LIST
+)
 
 def collate_fn(batch):
     batch.sort(key=lambda x: x[3], reverse=True)
@@ -43,8 +46,13 @@ class Text2MotionDatasetV2(data.Dataset):
                  proj_matrix_name='',
                  hands_only=False,
                  motion_enc_frames=0,
-                 wrist_only=False):
+                 wrist_only=False,
+                 file_names_path='dataset/file_names.txt',
+                 object_list_new=None,
+                 object_new2original_dict=None,
+                 dataset_name='grab'):
         self.opt = opt
+        self.dataset_name = dataset_name
         self.w_vectorizer = w_vectorizer
 
         self.pointer = 0
@@ -55,6 +63,11 @@ class Text2MotionDatasetV2(data.Dataset):
         self.traject_only = traject_only
         self.hands_only = hands_only
         self.wrist_only = wrist_only
+
+        # Object list configuration (default to GRAB if not specified)
+        self.object_list_new = object_list_new if object_list_new is not None else OBJECT_LIST_NEW
+        self.object_new2original_dict = object_new2original_dict if object_new2original_dict is not None else OBJECT_NEW2ORIGINAL_DICT
+        self.file_names_path = file_names_path
 
         # Wrist-only 27D indices from 117D representation
         # pos_left(0-3), pos_right(3-6), orient_l(30-36), orient_r(60-66), obj(108-117)
@@ -84,7 +97,7 @@ class Text2MotionDatasetV2(data.Dataset):
                 id_list.append(line.strip())
 
         id_dict = {}
-        with open('dataset/file_names.txt', 'r') as file:
+        with open(self.file_names_path, 'r') as file:
                 # Read each line in the file
                 for line in file:
                     # Strip any leading/trailing whitespace
@@ -312,12 +325,24 @@ class Text2MotionDatasetV2(data.Dataset):
                 np.tile(motion[m_length-1],(self.max_motion_length - m_length,1))
             ],axis=0)
 
-        obj_name = [s for s in OBJECT_LIST_NEW if s in caption]
+        # Extract object name from data_id (more reliable than caption matching)
+        # HOT3D format: P{id}_{hash}_{object_name}_{seq_num}
+        # GRAB format: s{id}_{object_name}_{action}_{seq_num}
+        if self.dataset_name == 'hot3d':
+            # HOT3D: P0001_10a27bf7_cellphone_000 -> cellphone
+            # HOT3D: P0001_10a27bf7_dumbbell_5lb_000 -> dumbbell_5lb
+            parts = data_id.split('_')
+            # Object name is between index 2 and last index (seq_num)
+            obj_name_from_id = '_'.join(parts[2:-1])
+            obj_name = [obj_name_from_id]
+        else:
+            # GRAB: use caption matching
+            obj_name = [s for s in self.object_list_new if s in caption]
 
         if mirrored:
-            obj_bps = self.bps_mirrored.item()[OBJECT_NEW2ORIGINAL_DICT[obj_name[0]]]
+            obj_bps = self.bps_mirrored.item()[self.object_new2original_dict.get(obj_name[0], obj_name[0])]
         else:
-            obj_bps = self.bps.item()[OBJECT_NEW2ORIGINAL_DICT[obj_name[0]]]
+            obj_bps = self.bps.item()[self.object_new2original_dict.get(obj_name[0], obj_name[0])]
 
 
         return word_embeddings, pos_one_hots, caption, sent_len, motion, m_length, '_'.join(
@@ -369,6 +394,13 @@ class Text2MotionDatasetV2(data.Dataset):
             np.save(os.path.join(save_at, rand_proj_file), self.proj_matrix)
             np.save(os.path.join(save_at, inv_rand_proj_file),self.inv_proj_matrix)
 
+            # Subset for trajectory only mode (same as when loading)
+            if self.traject_only:
+                self.proj_matrix = self.proj_matrix[self.traj_only_idcs][:,self.traj_only_idcs]
+                self.inv_proj_matrix = self.inv_proj_matrix[self.traj_only_idcs][:,self.traj_only_idcs]
+                self.proj_matrix_th = self.proj_matrix_th[self.traj_only_idcs][:,self.traj_only_idcs]
+                self.inv_proj_matrix_th = self.inv_proj_matrix_th[self.traj_only_idcs][:,self.traj_only_idcs]
+
     def random_projection(self, motion, mode="np"):
 
         if mode == "th":
@@ -404,10 +436,12 @@ class HumanML3D(data.Dataset):
                  text_detailed=False,
                  motion_enc_frames=0,
                  wrist_only=False,
+                 file_names_path='dataset/file_names.txt',
+                 object_list_new=None,
+                 object_new2original_dict=None,
                  **kwargs):
         self.mode = mode
-
-        self.dataset_name = 't2m'
+        # dataset_name will be set from opt after get_opt() call
         self.dataname = 't2m'
 
         abs_base_path = '.'
@@ -426,6 +460,7 @@ class HumanML3D(data.Dataset):
         opt.save_root = pjoin(abs_base_path, opt.save_root)
         opt.meta_dir = './dataset'
         self.opt = opt
+        self.dataset_name = opt.dataset_name
         print('Loading dataset %s ...' % opt.dataset_name)
 
         self.absolute_3d = use_abs3d
@@ -480,7 +515,11 @@ class HumanML3D(data.Dataset):
             proj_matrix_name=proj_matrix_name,
             hands_only=hands_only,
             motion_enc_frames=motion_enc_frames,
-            wrist_only=self.wrist_only)
+            wrist_only=self.wrist_only,
+            file_names_path=file_names_path,
+            object_list_new=object_list_new,
+            object_new2original_dict=object_new2original_dict,
+            dataset_name=self.dataset_name)
         # End test
         self.num_actions = 1  # dummy placeholder
 
@@ -504,3 +543,22 @@ class GRAB(HumanML3D):
                 split="train",
                 **kwargs):
         super(GRAB, self).__init__(mode, datapath, split, **kwargs)
+
+
+# HOT3D dataset wrapper
+class HOT3D(HumanML3D):
+    def __init__(self,
+                mode,
+                datapath='./dataset/hot3d_opt.txt',
+                split="train",
+                **kwargs):
+        # HOT3D extracts object names directly from data_id (filename),
+        # so object_list_new and object_new2original_dict are not needed
+        super(HOT3D, self).__init__(
+            mode,
+            datapath,
+            split,
+            file_names_path='dataset/file_names_hot3d.txt',
+            object_list_new=None,
+            object_new2original_dict=None,
+            **kwargs)

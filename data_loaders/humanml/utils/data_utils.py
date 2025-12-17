@@ -263,3 +263,16 @@ OBJECT_NEW2ORIGINAL_DICT = {
     'apple': 'apple',
     'toothbrush': 'toothbrush'
 }
+
+# HOT3D dataset object lists (33 objects)
+# These are the BPS encoding keys used in bps_enc.npy
+# Note: HOT3D extracts object names directly from data_id (filename),
+# so no caption-to-key mapping is needed (unlike GRAB)
+HOT3D_OBJECT_LIST = [
+    'aria_small', 'birdhouse_toy', 'bottle_bbq', 'bottle_mustard', 'bottle_ranch',
+    'bowl', 'can_parmesan', 'can_soup', 'can_tomato_sauce', 'carton_milk', 'carton_oj',
+    'cellphone', 'coffee_pot', 'dino_toy', 'dumbbell_5lb', 'dvd_remote', 'flask',
+    'food_vegetables', 'food_waffles', 'holder_black', 'holder_gray', 'keyboard',
+    'mouse', 'mug_patterned', 'mug_white', 'plate_bamboo', 'potato_masher', 'puzzle_toy',
+    'spatula_red', 'spoon_wooden', 'vase', 'whiteboard_eraser', 'whiteboard_marker'
+]
