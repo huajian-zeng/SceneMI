@@ -1,19 +1,23 @@
 """
-Unified training script supporting all configs (DDPM and Flow Matching).
+Unified training script supporting all configs (DDPM, Flow Matching, and FlowMotion).
 Supports both GRAB and HOT3D datasets.
 
 Usage:
     python -m train.train --config <config_name>
 
 Examples:
-    # GRAB dataset - Flow Matching
+    # GRAB dataset - DDPM
+    python -m train.train --config diffh2o_full
+    python -m train.train --config diffh2o_full_detailed
+    python -m train.train --config diffh2o_dit_full_detailed
+
+    # GRAB dataset - Flow Matching (velocity prediction)
     python -m train.train --config diffh2o_unet_flow
     python -m train.train --config diffh2o_mdm_flow
     python -m train.train --config diffh2o_ditv3_flow
 
-    # GRAB dataset - DDPM
-    python -m train.train --config diffh2o_full
-    python -m train.train --config diffh2o_full_detailed
+    # GRAB dataset - FlowMotion (x1 target prediction, reduced jitter)
+    python -m train.train --config diffh2o_ditv3_flowmotion
 
     # HOT3D dataset
     python -m train.train --config hot3d_full

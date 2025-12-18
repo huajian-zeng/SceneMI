@@ -27,11 +27,28 @@ class ObjectContactMetrics:
         self.volume = {}
         self.depth = {}
         self.contact_ratio = {}
+        self.ivu = {}
 
         self._use_multiprocessing = use_multiprocessing
         self.device = device
         self.pool = multiprocessing.Pool(64)
         return
+
+    def compute_mesh_area(self, vertices, faces):
+        """
+        Compute the surface area of a mesh.
+        Args:
+            vertices: (N, 3) array of vertex positions
+            faces: (F, 3) array of face indices
+        Returns:
+            total surface area
+        """
+        if isinstance(vertices, torch.Tensor):
+            vertices = vertices.detach().cpu().numpy()
+        if isinstance(faces, torch.Tensor):
+            faces = faces.detach().cpu().numpy()
+        mesh = trimesh.Trimesh(vertices=vertices, faces=faces)
+        return mesh.area
 
     def compute_metrics(self, sbj_vertices, sbj_faces, obj_vertices, obj_faces, obj_poses, start_id, end_id):
         assert (len(sbj_vertices.shape) == 3)
@@ -42,13 +59,20 @@ class ObjectContactMetrics:
         volume_list = []
         depth_list = []
         ratio_list = []
+        ivu_list = []
 
         contact_frames = []
+
+        # Compute hand mesh area (using first frame as reference, assuming constant topology)
+        sbj_mesh_area = self.compute_mesh_area(sbj_vertices[0], sbj_faces)
+        # Convert mesh area from m^2 to cm^2 (multiply by 10000)
+        sbj_mesh_area_cm2 = sbj_mesh_area * 10000.0
 
         if start_id == -1 or start_id == end_id:
             volume_list = [0.0]
             depth_list = [0.0]
             ratio_list = [0.0]
+            ivu_list = [0.0]
         else:
             if self._use_multiprocessing:
                 dist_to_closest_point_list = self.pool.starmap(_pre_compute_closest_dist, zip(np.arange(start=start_id, stop=end_id), repeat(obj_faces),
@@ -68,6 +92,7 @@ class ObjectContactMetrics:
                     max_depth = 0.0
                     volume = 0.0
                     contact_ratio = 0.0
+                    ivu = 0.0
                 else:
                     if self._use_multiprocessing:
                         self._dist_to_closets_point_on_obj = dist_to_closest_point_list[frame-start_id]
@@ -84,9 +109,21 @@ class ObjectContactMetrics:
                                                             sbj_vertices=sbj_vertices[frame])
                     contact_frames.append(frame-start_id)
 
+                    # Compute IVU (Interpenetration Volume per contact Unit)
+                    # IVU = Interpenetration Volume (cm^3) / Contact Region (cm^2)
+                    # Contact Region = Contact Ratio * Mesh Area (cm^2)
+                    # Volume is in m^3, convert to cm^3 (multiply by 1e6)
+                    volume_cm3 = volume * 1e6
+                    contact_region_cm2 = contact_ratio * sbj_mesh_area_cm2
+                    if contact_region_cm2 > 0:
+                        ivu = volume_cm3 / contact_region_cm2
+                    else:
+                        ivu = 0.0
+
                 volume_list += [volume]
                 depth_list += [max_depth]
                 ratio_list += [contact_ratio]
+                ivu_list += [ivu]
 
         if len(contact_frames) == 0:
             contact_frames = [0]
@@ -109,6 +146,16 @@ class ObjectContactMetrics:
             "contact_ratio_mean": np.mean(ratio_list), "contact_ratio_contact": np.mean(np.array(ratio_list)[contact_frames]), "contact_ratio_max": np.max(ratio_list),
             "contact_ratio_mean_last_5": np.mean(ratio_list[-5:]),
             "contact_ratio_last": ratio_list[-1], "contact_frames": contact_frames_res
+        }
+
+        # IVU (Interpenetration Volume per contact Unit)
+        # Filter out zero values for meaningful statistics (only frames with both contact and penetration)
+        ivu_nonzero = [v for v in ivu_list if v > 0]
+        self.ivu = {
+            "ivu_mean": np.mean(ivu_list),
+            "ivu_contact": np.mean(np.array(ivu_list)[contact_frames]) if len(contact_frames) > 0 else 0.0,
+            "ivu_max": np.max(ivu_list),
+            "ivu_mean_nonzero": np.mean(ivu_nonzero) if len(ivu_nonzero) > 0 else 0.0,
         }
 
         jerk_pos = compute_jerk(obj_poses[:,:3])

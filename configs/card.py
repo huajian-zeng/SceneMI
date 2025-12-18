@@ -48,6 +48,14 @@ class diffh2o_full_detailed(
 ):
     save_dir: str = 'save/diffh2o_full_detailed'
 
+### Full model detailed texts with DiT (DDPM)
+@dataclass
+class diffh2o_dit_full_detailed(
+        data.diffh2o_full_detailed,
+        model.motion_dit_concatv3,
+):
+    save_dir: str = 'save/diffh2o_dit_full_detailed'
+
 ###  Baseline
 @dataclass
 class mdm_full(
@@ -226,3 +234,21 @@ class diffh2o_ditv3_xl_flow(
     save_dir: str = 'save/diffh2o_ditv3_xl_flow'
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
+
+
+# ============================================================================
+# FlowMotion: Target-Predictive CFM (predicts x1 instead of velocity)
+# ============================================================================
+
+# FlowMotion with DiT backbone (same as diffh2o_ditv3_flow but uses FlowMotion)
+@dataclass
+class diffh2o_ditv3_flowmotion(
+        data.diffh2o_full_detailed,
+        model.motion_dit_concatv3,
+):
+    save_dir: str = 'save/diffh2o_ditv3_flowmotion'
+    use_flow_matching: bool = True
+    use_flowmotion: bool = True  # Use FlowMotion (x1 prediction)
+    num_sampling_steps: int = 100
+    sigma_min: float = 0.0
+    guidance_scale: float = 2.5

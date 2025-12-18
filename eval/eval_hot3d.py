@@ -111,8 +111,9 @@ def compute_all_metrics(_vertices_sbj, _faces_sbj, _verts_obj, _faces_obj, obj_p
     volume_pred = contact_collision_metric.volume
     depth_pred = contact_collision_metric.depth
     contact_ratio_pred = contact_collision_metric.contact_ratio
+    ivu_pred = contact_collision_metric.ivu
     jerk = contact_collision_metric.jerk
-    return {**volume_pred, **depth_pred, **contact_ratio_pred, **jerk}
+    return {**volume_pred, **depth_pred, **contact_ratio_pred, **ivu_pred, **jerk}
 
 
 def nearest_point(A, B, topk=1):
@@ -210,6 +211,7 @@ class EvalNodeHOT3D:
         inter_depth = []
         inter_depth_max = []
         contact_ratio = []
+        ivu = []
         jerk_pos = []
         jerk_ang = []
         acc_glob_pos_list = []
@@ -288,6 +290,8 @@ class EvalNodeHOT3D:
                 inter_depth.append(np.mean([res_l['inter_depth_mean'] + res_r['inter_depth_mean']]) * 1e3)
                 inter_depth_max.append(np.max([res_l['inter_depth_max'], res_r['inter_depth_mean']]) * 1e3)
                 contact_ratio.append(np.mean([res_l['contact_ratio_contact'], res_r['contact_ratio_contact']]))
+                # IVU: use mean of both hands' ivu_contact (during contact frames)
+                ivu.append(np.mean([res_l['ivu_contact'], res_r['ivu_contact']]))
                 jerk_pos.append(res_l['jerk_pos'])
                 jerk_ang.append(res_l['jerk_ang'])
 
@@ -295,6 +299,7 @@ class EvalNodeHOT3D:
                 print('inter depth', np.mean([res_l['inter_depth_mean'] + res_r['inter_depth_mean']]) * 1e3)
                 print('inter depth max', np.max([res_l['inter_depth_max'], res_r['inter_depth_max']]) * 1e3)
                 print('contact ratio', np.mean([res_l['contact_ratio_contact'], res_r['contact_ratio_contact']]))
+                print('IVU', np.mean([res_l['ivu_contact'], res_r['ivu_contact']]))
 
         res_dict = {}
 
@@ -320,6 +325,7 @@ class EvalNodeHOT3D:
             res_dict['inter_depth'] = np.array(inter_depth)
             res_dict['inter_depth_max'] = np.array(inter_depth_max)
             res_dict['contact_ratio'] = np.array(contact_ratio)
+            res_dict['ivu'] = np.array(ivu)
             res_dict['jerk_pos'] = np.array(jerk_pos)
             res_dict['jerk_ang'] = np.array(jerk_ang)
             res_dict['num_contact_frames'] = np.array(num_contact_frames)
@@ -327,6 +333,7 @@ class EvalNodeHOT3D:
             res_dict['inter_volume_mean'] = np.mean(inter_volume) if inter_volume else 0
             res_dict['inter_depth_mean'] = np.mean(inter_depth) if inter_depth else 0
             res_dict['contact_ratio_mean'] = np.mean(contact_ratio) if contact_ratio else 0
+            res_dict['ivu_mean'] = np.mean(ivu) if ivu else 0
             res_dict['jerk_pos_mean'] = np.mean(jerk_pos) if jerk_pos else 0
             res_dict['jerk_ang_mean'] = np.mean(jerk_ang) if jerk_ang else 0
             res_dict['num_contact_frames_mean'] = np.mean(num_contact_frames) if num_contact_frames else 0

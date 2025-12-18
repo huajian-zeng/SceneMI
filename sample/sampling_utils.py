@@ -14,6 +14,46 @@ from data_loaders.humanml.utils.data_utils import OBJECT_LIST_NEW, REPRESENTATIO
 from utils.output_util import recover_from_ric
 
 
+# Metrics metadata: (arrow, unit, full_name)
+# arrow: down = lower is better, up = higher is better
+METRICS_INFO = {
+    # Physics metrics (penetration/collision)
+    'iv': ('down', 'mm^3', 'Inter-penetration Volume'),
+    'id': ('down', 'mm', 'Inter-penetration Depth'),
+    'id_max': ('down', 'mm', 'Max Inter-penetration Depth'),
+    'cr': ('up', '%', 'Contact Ratio'),
+    'ivu': ('down', 'cm', 'Inter-penetration Volume per contact Unit'),
+    'nc': ('up', 'frames', 'Num Contact Frames'),
+
+    # Smoothness metrics
+    'jp': ('down', 'm/s^3', 'Jerk (Position)'),
+    'ja': ('down', 'rad/s^3', 'Jerk (Angular)'),
+    't_vels': ('down', 'm/s', 'Transition Velocity'),
+    'acc_glob_pos': ('down', 'm/s^2', 'Acc (Global Pos)'),
+    'acc_loc_pos': ('down', 'm/s^2', 'Acc (Local Pos)'),
+    'acc_glob_rot': ('down', 'rad/s^2', 'Acc (Global Rot)'),
+    'acc_loc_rot': ('down', 'rad/s^2', 'Acc (Local Rot)'),
+
+    # Grasp reference metrics
+    'handedness': ('up', '%', 'Handedness Accuracy'),
+    'grasp_error': ('down', 'm', 'Grasp Reference Error'),
+
+    # Diversity
+    'od': ('up', '', 'Overall Diversity'),
+}
+
+
+def get_metric_display(key: str, value: float) -> str:
+    """Format metric with arrow and unit for display."""
+    if key in METRICS_INFO:
+        arrow, unit, name = METRICS_INFO[key]
+        arrow_symbol = 'v' if arrow == 'down' else '^'
+        unit_str = f' {unit}' if unit else ''
+        return f'{name} ({arrow_symbol}): {value:.6f}{unit_str}'
+    else:
+        return f'{key}: {value:.6f}'
+
+
 def is_hot3d_dataset(args) -> bool:
     """Check if the dataset is HOT3D."""
     dataset_name = getattr(args, 'dataset', 'grab')
@@ -138,6 +178,8 @@ def extract_metrics_from_results(res: Dict, args, metrics: Dict) -> None:
             metrics['id_max'].extend(res["inter_depth_max"])
         if 'contact_ratio' in res:
             metrics['cr'].extend(res["contact_ratio"])
+        if 'ivu' in res:
+            metrics['ivu'].extend(res["ivu"])
         if 'jerk_pos' in res:
             metrics['jp'].extend(res["jerk_pos"])
         if 'jerk_ang' in res:
@@ -308,16 +350,39 @@ def sample_flow_matching(
     shape: Tuple,
     model_kwargs: Dict,
     cond_fn=None,
+    use_guidance: bool = False,
 ) -> torch.Tensor:
-    """Run Flow Matching sampling."""
-    sample = diffusion.p_sample_loop(
-        model=model,
-        shape=shape,
-        noise=None,
-        model_kwargs=model_kwargs,
-        progress=True,
-        cond_fn=cond_fn,
-    )
+    """Run Flow Matching or FlowMotion sampling.
+
+    Automatically detects FlowMotion vs standard FlowMatching.
+
+    Note: cond_fn is accepted for compatibility but not applied yet.
+    """
+    # Check if this is FlowMotion (has use_guidance parameter)
+    is_flowmotion = hasattr(diffusion, 'get_velocity_from_x1')
+
+    if is_flowmotion:
+        # FlowMotion: use the extended interface
+        sample = diffusion.p_sample_loop(
+            model=model,
+            shape=shape,
+            noise=None,
+            model_kwargs=model_kwargs,
+            progress=True,
+            cond_fn=cond_fn,
+            use_guidance=use_guidance,
+        )
+    else:
+        # Standard FlowMatching
+        sample = diffusion.p_sample_loop(
+            model=model,
+            shape=shape,
+            noise=None,
+            model_kwargs=model_kwargs,
+            progress=True,
+            cond_fn=cond_fn,
+        )
+
     # Flow Matching returns tensor, wrap in list for compatibility
     if isinstance(sample, list):
         return sample
@@ -392,20 +457,29 @@ def save_results(
         if value:
             mean_values[key] = np.mean(value)
 
-    # Save scores
+    # Save scores (with metadata)
     with open(npy_path.replace('.npy', '_scores.txt'), 'w') as fw:
+        fw.write("# Metrics Summary\n")
+        fw.write("# Arrow: v = lower is better, ^ = higher is better\n\n")
         for key, value in mean_values.items():
-            fw.write(f'{key}: {value}\n')
+            if key in METRICS_INFO:
+                arrow, unit, name = METRICS_INFO[key]
+                arrow_symbol = 'v' if arrow == 'down' else '^'
+                unit_str = f' {unit}' if unit else ''
+                fw.write(f'{name} ({arrow_symbol}): {value:.6f}{unit_str}\n')
+            else:
+                fw.write(f'{key}: {value}\n')
 
     # Print metrics summary
-    print("\n" + "=" * 50)
+    print("\n" + "=" * 60)
     print("METRICS SUMMARY")
-    print("=" * 50)
+    print("Arrow: v = lower is better, ^ = higher is better")
+    print("=" * 60)
     for key, value in mean_values.items():
         if isinstance(value, (int, float, np.floating)):
-            print(f'{key}: {value:.6f}')
+            print(get_metric_display(key, value))
         else:
             print(f'{key}: {value}')
-    print("=" * 50)
+    print("=" * 60)
 
     return npy_path

@@ -1,5 +1,5 @@
 """
-Unified single-stage sampling script supporting both DDPM and Flow Matching.
+Unified single-stage sampling script supporting DDPM, Flow Matching, and FlowMotion.
 Works with any model architecture (UNet, MDM, DiT).
 Config is automatically loaded from model_path/args.json.
 
@@ -7,13 +7,16 @@ Usage:
     python -m sample.sample_1stage --model_path <path>
 
 Examples:
-    # Flow Matching (auto-detected from saved args)
+    # DDPM (auto-detected from saved args)
+    python -m sample.sample_1stage --model_path save/diffh2o_full/model.pt
+
+    # Flow Matching (auto-detected from saved args, velocity prediction)
     python -m sample.sample_1stage --model_path save/diffh2o_unet_flow/model.pt
     python -m sample.sample_1stage --model_path save/diffh2o_mdm_flow/model.pt
     python -m sample.sample_1stage --model_path save/diffh2o_ditv3_flow/model.pt
 
-    # DDPM (auto-detected from saved args)
-    python -m sample.sample_1stage --model_path save/diffh2o_full/model.pt
+    # FlowMotion (auto-detected from saved args, x1 target prediction, reduced jitter)
+    python -m sample.sample_1stage --model_path save/diffh2o_ditv3_flowmotion/model.pt
 
     # With options
     python -m sample.sample_1stage --model_path save/xxx/model.pt \\
@@ -114,7 +117,7 @@ def main():
     # Metrics containers (all metrics that may be returned by evaluators)
     metrics = {
         # Physics metrics
-        'iv': [], 'id': [], 'id_max': [], 'cr': [], 'jp': [], 'ja': [], 'nc': [],
+        'iv': [], 'id': [], 'id_max': [], 'cr': [], 'ivu': [], 'jp': [], 'ja': [], 'nc': [],
         # Grasp reference metrics
         't_vels': [], 'handedness': [], 'grasp_error': [],
         # Acceleration metrics (always computed for HOT3D)

@@ -9,6 +9,7 @@ from data_loaders.humanml.data.dataset import Text2MotionDatasetV2, HumanML3D
 from diffusion import gaussian_diffusion as gd
 from diffusion.respace import DiffusionConfig, SpacedDiffusion, space_timesteps
 from diffusion.flow_matching import create_flow_matching
+from diffusion.flow_motion import create_flow_motion
 from model.mdm import MDM
 from model.mdm_dit import MDM_DiT
 from model.mdm_unet import MDM_UNET
@@ -187,23 +188,34 @@ def create_gaussian_diffusion(args: FullModelOptions, data: DataLoader):
 
 
 def create_flow_matching_diffusion(args: FullModelOptions, data: DataLoader):
-    """Create Flow Matching instance (motionfm style OT formulation).
+    """Create Flow Matching or FlowMotion instance.
 
     Args:
         args: Model configuration
         data: Data loader (unused, for API compatibility)
 
     Returns:
-        FlowMatching instance
+        FlowMatching or FlowMotion instance
     """
     del data  # unused
     num_sampling_steps = getattr(args, 'num_sampling_steps', 50)
     sigma_min = getattr(args, 'sigma_min', 1e-4)
+    use_flowmotion = getattr(args, 'use_flowmotion', False)
 
-    return create_flow_matching(
-        num_sampling_steps=num_sampling_steps,
-        sigma_min=sigma_min,
-    )
+    if use_flowmotion:
+        # FlowMotion: predicts x1 directly (target-predictive CFM)
+        guidance_scale = getattr(args, 'guidance_scale', 2.5)
+        return create_flow_motion(
+            num_sampling_steps=num_sampling_steps,
+            sigma_min=sigma_min,
+            guidance_scale=guidance_scale,
+        )
+    else:
+        # Standard Flow Matching: predicts velocity
+        return create_flow_matching(
+            num_sampling_steps=num_sampling_steps,
+            sigma_min=sigma_min,
+        )
 
 
 def load_saved_model(model, model_path, use_avg: bool=True):  # use_avg_model

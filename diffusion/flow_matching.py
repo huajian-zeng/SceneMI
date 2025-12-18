@@ -110,6 +110,7 @@ class FlowMatching:
         model_kwargs: Optional[dict] = None,
         device: Optional[torch.device] = None,
         progress: bool = False,
+        cond_fn=None,
     ) -> torch.Tensor:
         """Generate samples using Euler integration.
 
@@ -120,6 +121,7 @@ class FlowMatching:
             model_kwargs: Conditioning
             device: Target device
             progress: Show progress bar
+            cond_fn: Optional conditioning function for classifier guidance
 
         Returns:
             Generated samples [B, C, J, T]
@@ -146,6 +148,10 @@ class FlowMatching:
         for i in iterator:
             t = torch.ones(B, device=device) * i / self.num_sampling_steps
             v = model(x, t, **model_kwargs)
+
+            # cond_fn is accepted for compatibility but not applied yet
+            # TODO: implement classifier guidance for flow matching if needed
+
             x = x + v * dt
 
         return x

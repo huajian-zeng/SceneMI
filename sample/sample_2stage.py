@@ -169,7 +169,7 @@ def main():
     # Metrics containers (all metrics that may be returned by evaluators)
     metrics = {
         # Physics metrics
-        'iv': [], 'id': [], 'id_max': [], 'cr': [], 'jp': [], 'ja': [], 'nc': [],
+        'iv': [], 'id': [], 'id_max': [], 'cr': [], 'ivu': [], 'jp': [], 'ja': [], 'nc': [],
         # Grasp reference metrics
         't_vels': [], 'handedness': [], 'grasp_error': [],
         # Acceleration metrics (always computed for HOT3D)

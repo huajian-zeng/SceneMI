@@ -2,6 +2,7 @@
 Unified sampling entry point.
 Dispatches to sample_1stage.py or sample_2stage.py based on arguments.
 Config is automatically loaded from model_path/args.json.
+Supports DDPM, Flow Matching, and FlowMotion (auto-detected from saved args).
 
 Usage:
     # Single-stage sampling (default)
@@ -15,6 +16,20 @@ Usage:
     python -m sample.sample --stage 1stage --model_path save/xxx/model.pt
     python -m sample.sample --stage 2stage --model_path save/xxx/model.pt \\
         --grasp_model_path save/yyy/model.pt
+
+Examples:
+    # DDPM sampling
+    python -m sample.sample --model_path save/diffh2o_full/model.pt
+
+    # Flow Matching sampling (auto-detected)
+    python -m sample.sample --model_path save/diffh2o_ditv3_flow/model.pt
+
+    # FlowMotion sampling (auto-detected, reduced jitter)
+    python -m sample.sample --model_path save/diffh2o_ditv3_flowmotion/model.pt
+
+    # With options
+    python -m sample.sample --model_path save/xxx/model.pt \\
+        --num_samples 16 --guidance_param 2.5 --physics_metrics
 
 For more options, see:
     python -m sample.sample_1stage --help
