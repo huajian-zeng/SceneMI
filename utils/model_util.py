@@ -187,24 +187,23 @@ def create_gaussian_diffusion(args: FullModelOptions, data: DataLoader):
 
 
 def create_flow_matching_diffusion(args: FullModelOptions, data: DataLoader):
-    """Create Flow Matching diffusion process.
+    """Create Flow Matching instance (motionfm style OT formulation).
 
     Args:
         args: Model configuration
-        data: Data loader
+        data: Data loader (unused, for API compatibility)
 
     Returns:
         FlowMatching instance
     """
+    del data  # unused
     num_sampling_steps = getattr(args, 'num_sampling_steps', 50)
     sigma_min = getattr(args, 'sigma_min', 1e-4)
 
-    flow_matching = create_flow_matching(
+    return create_flow_matching(
         num_sampling_steps=num_sampling_steps,
         sigma_min=sigma_min,
     )
-
-    return flow_matching
 
 
 def load_saved_model(model, model_path, use_avg: bool=True):  # use_avg_model

@@ -12,7 +12,7 @@ class _motion(ModelOptions, DataOptions, DiffusionOptions, TrainingOptions,
     predict_xstart: bool = True
     grad_clip: float = 1.
     avg_model_beta: float = 0.9999
-    save_interval: int = 10_0000
+    save_interval: int = 10_000
     num_steps: int = 400_000
 
     # Evaluation during training
@@ -35,7 +35,7 @@ class _traj(ModelOptions, DataOptions, DiffusionOptions, TrainingOptions,
     grad_clip: float = 1.
     avg_model_beta: float = 0.9999
     batch_size: int = 64
-    save_interval: int = 10_0000
+    save_interval: int = 10_000
     num_steps: int = 400_000
 
     # Evaluation during training
@@ -199,3 +199,47 @@ class traj_dit_xl(_traj_dit):
     latent_dim: int = 384
     ff_size: int = 768
     heads: int = 6
+
+
+# ============================================================================
+# Flow Matching Specific Model Configurations
+# ============================================================================
+
+@dataclass
+class motion_mdm_flow(_motion):
+    """Basic MDM for Flow Matching experiments.
+
+    Vanilla Transformer encoder without DiT modifications.
+    Same architecture as motionfm's MDM_Flow.
+    """
+    arch: str = 'trans_enc'
+    latent_dim: int = 512
+    ff_size: int = 1024
+    layers: int = 8
+    weight_decay: float = 0.0
+    use_fp16: bool = True
+    num_frames: int = 224
+
+
+@dataclass
+class motion_dit_concatv3(_motion_dit):
+    """DiT without skip connections for Flow Matching.
+
+    Uses DiTBlockConcatV2 with AdaLN but no skip connection
+    in the output module. Cleaner architecture for flow matching.
+    """
+    arch: str = 'dit_concatv3'
+    latent_dim: int = 512
+    ff_size: int = 1024
+    layers: int = 8
+    heads: int = 8
+
+
+@dataclass
+class motion_dit_concatv3_xl(_motion_dit):
+    """Large DiT without skip connections."""
+    arch: str = 'dit_concatv3'
+    layers: int = 12
+    latent_dim: int = 512
+    ff_size: int = 1024
+    heads: int = 8

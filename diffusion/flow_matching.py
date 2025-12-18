@@ -1,36 +1,33 @@
 """Flow Matching for DiffH2O
 
-Flow Matching uses a simple straight-line interpolation between data (x0) and noise (x1):
-    x_t = (1 - t) * x0 + t * x1,  where t ~ U(0, 1)
+Based on motionfm implementation with Optimal Transport (OT) path formulation.
+
+Flow Matching uses straight-line interpolation between noise (x0) and data (x1):
+    x_t = t * x1 + (1 - (1 - sigma_min) * t) * x0,  where t ~ U(0, 1)
 
 The model learns to predict the constant velocity field:
-    v = x1 - x0
+    v = x1 - (1 - sigma_min) * x0
 
-This is simpler and more stable than DDPM, with faster sampling (10-50 steps vs 1000).
-
-Time convention:
-    - t in [0, 1] where t=1 is pure noise, t=0 is clean data
-    - Sampling integrates from t=1 to t=0
-
-Reference:
-- Flow Matching for Generative Modeling (Lipman et al. 2023)
-- Conditional Flow Matching (Tong et al. 2023)
+Time convention (motionfm):
+    - t in [0, 1] where t=0 is pure noise, t=1 is clean data
+    - Sampling integrates from t=0 to t=1
 """
+
+from typing import Optional, Dict
 
 import torch
 import torch.nn as nn
-from typing import Optional, Callable, TYPE_CHECKING
+from tqdm import tqdm
 
-if TYPE_CHECKING:
-    from sample.condition_hands_flow import FlowMatchingInpainter
+from diffusion.nn import sum_flat
 
 
 class FlowMatching:
-    """Flow Matching training and sampling.
+    """Flow Matching with Optimal Transport path formulation.
 
     Args:
-        num_sampling_steps: Number of Euler steps for sampling (default: 50)
-        sigma_min: Minimum noise level for stability (default: 1e-4)
+        num_sampling_steps: Number of Euler steps for sampling
+        sigma_min: Minimum noise level for numerical stability
     """
 
     def __init__(
@@ -40,151 +37,228 @@ class FlowMatching:
     ):
         self.num_sampling_steps = num_sampling_steps
         self.sigma_min = sigma_min
+        self.l2_loss = lambda a, b: (a - b) ** 2
+
+    def masked_l2(self, a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Compute masked L2 loss."""
+        loss = self.l2_loss(a, b)
+        loss = sum_flat(loss * mask.float())
+        n_entries = a.shape[1] * a.shape[2]
+        non_zero_elements = sum_flat(mask) * n_entries
+        non_zero_elements = torch.clamp(non_zero_elements, min=1.0)
+        return loss / non_zero_elements
 
     def training_losses(
         self,
         model: nn.Module,
         x_start: torch.Tensor,
-        t: Optional[torch.Tensor] = None,
         model_kwargs: Optional[dict] = None,
         noise: Optional[torch.Tensor] = None,
-        dataset=None,
-    ) -> dict:
+    ) -> Dict[str, torch.Tensor]:
         """Compute flow matching training loss.
 
         Args:
-            model: The velocity predictor model
+            model: Velocity predictor model
             x_start: Clean data [B, C, J, T]
-            t: Continuous time in [0, 1]. If None, sample uniformly
-            model_kwargs: Conditioning information (y dict, etc.)
+            model_kwargs: Conditioning dict
+            noise: Optional noise tensor
 
         Returns:
-            Dictionary with 'loss' and other metrics
+            Dict with 'loss' and 'rot_mse'
         """
         if model_kwargs is None:
             model_kwargs = {}
 
+        mask = model_kwargs.get('y', {}).get('mask', None)
+        if mask is None:
+            mask = torch.ones(x_start.shape[0], 1, 1, x_start.shape[-1],
+                            device=x_start.device, dtype=x_start.dtype)
+
         B = x_start.shape[0]
         device = x_start.device
 
-        # 1. Sample time t ~ U(0, 1)
-        if t is None:
-            t = torch.rand(B, device=device)
-
-        t = torch.clamp(t, 0.0, 1.0)
-        t_expanded = t.view(-1, 1, 1, 1)
-
-        # 2. Sample noise endpoint x1 ~ N(0, I)
         if noise is None:
-            x1 = torch.randn_like(x_start)
-        else:
-            x1 = noise
+            noise = torch.randn_like(x_start)
 
-        # 3. Linear interpolation: x_t = (1-t)*x0 + t*x1
-        x_t = (1.0 - t_expanded) * x_start + t_expanded * x1
+        # Sample t ~ U(0, 1)
+        t = torch.rand(B, device=device, dtype=x_start.dtype)
+        t_expanded = t[:, None, None, None]
 
-        # 4. Target velocity: v = x1 - x0
-        v_target = x1 - x_start
+        # OT interpolation: x_t = t * x_start + (1 - (1 - sigma_min) * t) * noise
+        x_t = t_expanded * x_start + (1 - (1 - self.sigma_min) * t_expanded) * noise
 
-        # 5. Predict velocity
-        v_pred = model(x_t, t, **model_kwargs)
+        # Target velocity: v = x_start - (1 - sigma_min) * noise
+        target = x_start - (1 - self.sigma_min) * noise
 
-        # 6. MSE loss
-        loss = torch.nn.functional.mse_loss(v_pred, v_target, reduction='mean')
+        # Model prediction
+        model_output = model(x_t, t, **model_kwargs)
 
-        # Endpoint reconstruction loss (helps stability)
-        x0_hat = x_t - t_expanded * v_pred
-        x1_hat = x_t + (1.0 - t_expanded) * v_pred
-
-        endpoint_loss_x0 = torch.nn.functional.mse_loss(x0_hat, x_start, reduction='mean')
-        endpoint_loss_x1 = torch.nn.functional.mse_loss(x1_hat, x1, reduction='mean')
-        endpoint_loss = 0.5 * (endpoint_loss_x0 + endpoint_loss_x1)
-
-        lambda_endpoint = 0.5
-        total_loss = loss + lambda_endpoint * endpoint_loss
+        # Loss
+        rot_mse = self.masked_l2(target, model_output, mask)
 
         return {
-            'loss': total_loss,
-            'flow_mse': loss.detach(),
-            'endpoint_mse': endpoint_loss.detach(),
-            'rot_mse': loss.detach(),
+            'loss': rot_mse,
+            'rot_mse': rot_mse,
         }
 
+    @torch.no_grad()
     def p_sample_loop(
         self,
         model: nn.Module,
         shape: tuple,
         noise: Optional[torch.Tensor] = None,
         model_kwargs: Optional[dict] = None,
-        device=None,
-        progress=False,
-        cond_fn: Optional[Callable] = None,
-        inpainter=None,
-    ):
+        device: Optional[torch.device] = None,
+        progress: bool = False,
+    ) -> torch.Tensor:
+        """Generate samples using Euler integration.
+
+        Args:
+            model: Velocity predictor
+            shape: Output shape (B, C, J, T)
+            noise: Optional initial noise
+            model_kwargs: Conditioning
+            device: Target device
+            progress: Show progress bar
+
+        Returns:
+            Generated samples [B, C, J, T]
+        """
+        if device is None:
+            device = next(model.parameters()).device
+        if model_kwargs is None:
+            model_kwargs = {}
+
+        # Initialize from noise
+        if noise is None:
+            x = torch.randn(*shape, device=device)
+        else:
+            x = noise.to(device)
+
+        B = x.shape[0]
+        dt = 1.0 / self.num_sampling_steps
+
+        iterator = range(self.num_sampling_steps)
+        if progress:
+            iterator = tqdm(iterator, desc="Flow Matching Sampling")
+
+        # Euler integration from t=0 (noise) to t=1 (data)
+        for i in iterator:
+            t = torch.ones(B, device=device) * i / self.num_sampling_steps
+            v = model(x, t, **model_kwargs)
+            x = x + v * dt
+
+        return x
+
+    @torch.no_grad()
+    def p_sample_loop_with_ode(
+        self,
+        model: nn.Module,
+        shape: tuple,
+        noise: Optional[torch.Tensor] = None,
+        model_kwargs: Optional[dict] = None,
+        device: Optional[torch.device] = None,
+        rtol: float = 1e-5,
+        atol: float = 1e-5,
+    ) -> torch.Tensor:
+        """Generate samples using adaptive ODE solver (dopri5).
+
+        Args:
+            model: Velocity predictor
+            shape: Output shape
+            noise: Optional initial noise
+            model_kwargs: Conditioning
+            device: Target device
+            rtol: Relative tolerance
+            atol: Absolute tolerance
+
+        Returns:
+            Generated samples
+        """
+        try:
+            from torchdiffeq import odeint_adjoint as odeint
+        except ImportError:
+            print("torchdiffeq not installed, using Euler sampling")
+            return self.p_sample_loop(model, shape, noise, model_kwargs, device)
 
         if device is None:
             device = next(model.parameters()).device
         if model_kwargs is None:
             model_kwargs = {}
 
-        # Initial x1
-        x = torch.randn(shape, device=device) if noise is None else noise
+        if noise is None:
+            x = torch.randn(*shape, device=device)
+        else:
+            x = noise.to(device)
 
-        timesteps = torch.linspace(1.0, 0.0, self.num_sampling_steps + 1, device=device)
-        iterator = range(self.num_sampling_steps)
+        def func(t, x):
+            t_batch = t.expand(x.shape[0])
+            return model(x, t_batch, **model_kwargs)
 
-        if progress:
-            from tqdm.auto import tqdm
-            iterator = tqdm(iterator)
+        result = odeint(
+            func, x,
+            torch.tensor([0.0, 1.0], device=device, dtype=x.dtype),
+            rtol=rtol, atol=atol,
+            method='dopri5',
+            adjoint_params=(),
+        )
 
-        for i in iterator:
-            t = timesteps[i]
-            t_next = timesteps[i + 1]
-            dt = t_next - t  # negative
+        return result[-1]
 
-            t_batch = t.expand(shape[0])
+    @torch.no_grad()
+    def cal_curveness(
+        self,
+        model: nn.Module,
+        noise: torch.Tensor,
+        N: int,
+        model_kwargs: Optional[dict] = None,
+    ) -> float:
+        """Calculate curveness metric (OT path straightness).
 
-            # ---------------------------------
-            # 1. Base velocity v_theta(x_t, t)
-            # ---------------------------------
-            with torch.no_grad():
-                v = model(x, t_batch, **model_kwargs)
+        Lower = straighter trajectories = better OT approximation.
+        """
+        try:
+            from torchdiffeq import odeint_adjoint as odeint
+        except ImportError:
+            print("torchdiffeq not installed")
+            return 0.0
 
-            # ---------------------------------
-            # 2. Add gradient guidance
-            #    g = ∂ log p(y|x_t) / ∂ x_t
-            # ---------------------------------
-            if cond_fn is not None:
-                x_req = x.detach().requires_grad_(True)
-                t_req = t.expand(shape[0])
+        if model_kwargs is None:
+            model_kwargs = {}
 
-                v_req = model(x_req, t_req, **model_kwargs)
+        B = noise.shape[0]
+        device = noise.device
+        dtype = noise.dtype
 
-                # cond_fn MUST return gradient wrt x_t
-                grad = cond_fn(x_req, t_req, **model_kwargs)
+        def func(t, x):
+            return model(x, t.expand(B), **model_kwargs)
 
-                if grad is not None:
-                    grad = grad.detach()
-                    v = v + grad     # core FM guidance rule
+        # Exact solution with dopri5
+        target = odeint(
+            func, noise,
+            torch.tensor([0.0, 1.0], device=device, dtype=dtype),
+            rtol=1e-5, atol=1e-5, method='dopri5', adjoint_params=(),
+        )[-1].detach()
 
-            # ---------------------------------
-            # 3. Euler step for FM ODE
-            # ---------------------------------
-            x_next = x + dt * v
+        # Compare with Euler predictions
+        dt = 1.0 / N
+        z = noise.clone()
+        preds = []
 
-            # inpainting
-            if inpainter is not None:
-                x_next = inpainter.apply(x_next, t_next.item())
+        for i in range(N):
+            t = torch.ones(B, device=device) * i / N
+            pred = model(z, t, **model_kwargs).detach()
+            preds.append((pred - target).pow(2).mean().item())
+            z = z + pred * dt
 
-            x = x_next
+        return sum(preds) / len(preds)
 
-        return [x]
 
 def create_flow_matching(
     num_sampling_steps: int = 50,
     sigma_min: float = 1e-4,
 ) -> FlowMatching:
-    """Create a FlowMatching instance."""
+    """Create FlowMatching instance."""
     return FlowMatching(
         num_sampling_steps=num_sampling_steps,
         sigma_min=sigma_min,

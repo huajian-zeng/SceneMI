@@ -1,7 +1,7 @@
 """Flow Matching specific conditioning and inpainting.
 
 This module provides guidance and inpainting classes designed for Flow Matching,
-using continuous time t in [0, 1] where t=1 is noise and t=0 is data.
+using continuous time t in [0, 1] where t=0 is noise and t=1 is data (motionfm convention).
 """
 
 import numpy as np

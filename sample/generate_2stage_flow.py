@@ -252,13 +252,13 @@ def main():
 
         model_device = next(model.parameters()).device
 
-        # Standardized conditioning (normalized to [0, 1] for Flow Matching)
-        # In Flow Matching, t goes from 1 (noise) to 0 (data)
-        # These values represent when to stop guidance/inpainting (stop when t < value)
-        impute_slack = 0.02        # Stop guidance when t < 0.02
-        impute_until = 0.1         # Stop inpainting when t < 0.1
-        motion_cond_until = 0.02   # Stop guidance when t < 0.02
-        motion_impute_until = 0.1  # Stop inpainting when t < 0.1
+        # Standardized conditioning (normalized to [0, 1] for Flow Matching, motionfm convention)
+        # In Flow Matching, t goes from 0 (noise) to 1 (data)
+        # These values represent when to stop guidance/inpainting (stop when t > value)
+        impute_slack = 0.98        # Stop guidance when t > 0.98 (near data)
+        impute_until = 0.9         # Stop inpainting when t > 0.9 (near data)
+        motion_cond_until = 0.98   # Stop guidance when t > 0.98 (near data)
+        motion_impute_until = 0.9  # Stop inpainting when t > 0.9 (near data)
 
         target = target[..., :motion_gt_grasp.shape[1]].to(model_device)
         target_mask = target_mask[..., :motion_gt_grasp.shape[1]].to(model_device)

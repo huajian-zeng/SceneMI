@@ -186,11 +186,11 @@ def main():
 
         model_device = next(model.parameters()).device
 
-        # Flow Matching uses continuous time t in [0, 1]
-        # t=1 is noise, t=0 is data
-        # These values represent when to stop (stop when t < value)
-        motion_cond_until = 0.02      # Stop guidance when t < 0.02
-        motion_impute_until = 0.1     # Stop inpainting when t < 0.1
+        # Flow Matching uses continuous time t in [0, 1] (motionfm convention)
+        # t=0 is noise, t=1 is data
+        # These values represent when to stop (stop when t > value)
+        motion_cond_until = 0.98      # Stop guidance when t > 0.98 (near data)
+        motion_impute_until = 0.9     # Stop inpainting when t > 0.9 (near data)
 
         target = target[..., :motion_gt_grasp.shape[1]].to(model_device)
         target_mask = target_mask[..., :motion_gt_grasp.shape[1]].to(model_device)

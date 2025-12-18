@@ -487,11 +487,10 @@ class TrainLoop:
 
                 # Generate samples - different interface for FlowMatching vs DDPM
                 if self.is_flow_matching:
-                    # FlowMatching has simpler interface
+                    # FlowMatching: simplified interface
                     sample = self.diffusion.p_sample_loop(
                         model_for_eval,
                         (batch_size, model_for_eval.njoints, model_for_eval.nfeats, n_frames),
-                        clip_denoised=False,
                         model_kwargs=cond,
                         device=self.device,
                         progress=False,
@@ -632,7 +631,7 @@ class TrainLoop:
 
             # For FlowMatching, time is sampled internally; for DDPM, use schedule_sampler
             if self.is_flow_matching:
-                t = None  # FlowMatching samples t ~ U(0,1) internally
+                t = None
                 weights = torch.ones(micro.shape[0], device=dist_util.dev())
             else:
                 t, weights = self.schedule_sampler.sample(micro.shape[0],
@@ -640,13 +639,22 @@ class TrainLoop:
 
             # forward pass
             with amp.autocast(enabled=self.use_fp16, dtype=torch.float16):
-                compute_losses = functools.partial(
-                    self.diffusion.training_losses,
-                    self.ddp_model,
-                    micro,  # [bs, ch, image_size, image_size]
-                    t,  # [bs](int) sampled timesteps or None for FlowMatching
-                    model_kwargs=micro_cond,
-                    dataset=self.data.dataset)
+                if self.is_flow_matching:
+                    # FlowMatching: simplified interface
+                    compute_losses = functools.partial(
+                        self.diffusion.training_losses,
+                        self.ddp_model,
+                        micro,
+                        model_kwargs=micro_cond)
+                else:
+                    # DDPM: original interface with t and dataset
+                    compute_losses = functools.partial(
+                        self.diffusion.training_losses,
+                        self.ddp_model,
+                        micro,
+                        t,
+                        model_kwargs=micro_cond,
+                        dataset=self.data.dataset)
 
                 if last_batch or not self.use_ddp:
                     losses = compute_losses()

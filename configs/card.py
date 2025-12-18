@@ -178,3 +178,51 @@ class diffh2o_full_dit_flow(
     save_dir: str = 'save/diffh2o_full_dit_flow'
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
+
+
+# ============================================================================
+# Flow Matching Architecture Comparison Experiments (GRAB dataset, detailed text)
+# ============================================================================
+
+# Experiment 1: UNet + Flow Matching (baseline)
+@dataclass
+class diffh2o_unet_flow(
+        data.diffh2o_full_detailed,
+        model.motion_unet_adagn_xl,
+):
+    save_dir: str = 'save/diffh2o_unet_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+
+
+# Experiment 2: Basic MDM + Flow Matching (vanilla Transformer)
+@dataclass
+class diffh2o_mdm_flow(
+        data.diffh2o_full_detailed,
+        model.motion_mdm_flow,
+):
+    save_dir: str = 'save/diffh2o_mdm_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+
+
+# Experiment 3: DiT (no skip connection) + Flow Matching
+@dataclass
+class diffh2o_ditv3_flow(
+        data.diffh2o_full_detailed,
+        model.motion_dit_concatv3,
+):
+    save_dir: str = 'save/diffh2o_ditv3_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+
+
+# Larger DiT variant for comparison
+@dataclass
+class diffh2o_ditv3_xl_flow(
+        data.diffh2o_full_detailed,
+        model.motion_dit_concatv3_xl,
+):
+    save_dir: str = 'save/diffh2o_ditv3_xl_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50

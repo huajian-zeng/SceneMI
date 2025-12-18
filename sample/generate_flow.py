@@ -183,11 +183,11 @@ def main():
 
         model_device = next(model.parameters()).device
 
-        # Flow Matching uses continuous time t in [0, 1]
-        # t=1 is noise, t=0 is data
-        # These values represent when to stop (stop when t < value)
-        motion_cond_until = 0.02      # Stop guidance when t < 0.02
-        motion_impute_until = 0.1     # Stop inpainting when t < 0.1
+        # Flow Matching uses continuous time t in [0, 1] (motionfm convention)
+        # t=0 is noise, t=1 is data
+        # These values represent when to stop (stop when t > value)
+        motion_cond_until = 0.98      # Stop guidance when t > 0.98 (near data)
+        motion_impute_until = 0.9     # Stop inpainting when t > 0.9 (near data)
 
         target = target[..., :motion_gt_grasp.shape[1]].to(model_device)
         target_mask = target_mask[..., :motion_gt_grasp.shape[1]].to(model_device)
@@ -218,25 +218,18 @@ def main():
             model_kwargs['y']['cond_until'] = motion_cond_until
             model_kwargs['y']['impute_until'] = motion_impute_until
 
-            # Pass functions to the diffusion
-            diffusion.data_get_mean_fn = data.dataset.t2m_dataset.get_std_mean
-            diffusion.data_transform_fn = data.dataset.t2m_dataset.transform_th
-            diffusion.data_inv_transform_fn = data.dataset.t2m_dataset.inv_transform_th
-
-            # Flow Matching sampling (no DDPM-specific params like clip_denoised, dump_steps)
+            # Flow Matching sampling
             sample = sample_fn(
                 model=model,
                 shape=(args.batch_size, model.njoints, model.nfeats, n_frames_post),
-                noise=None,
                 model_kwargs=model_kwargs,
                 progress=True,
-                cond_fn=None,
             )
 
-            gen_eff_len = min(sample[0].shape[-1], n_frames_post)
+            gen_eff_len = min(sample.shape[-1], n_frames_post)
             print('cut the motion length to', gen_eff_len)
-            for j in range(len(sample)):
-                sample[j] = sample[j][:, :, :, :gen_eff_len]
+            sample = sample[:, :, :, :gen_eff_len]
+            sample = [sample]  # wrap for compatibility with sample_to_hand_motion
 
             num_dump_step = 1
             args.num_dump_step = num_dump_step
