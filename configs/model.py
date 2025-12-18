@@ -131,3 +131,71 @@ class traj_unet_xxs(_traj_unet):
     dim_mults: Tuple[float] = (0.0625, 0.125, 0.25, 0.5)
     unet_adagn: bool = False
     unet_zero: bool = False
+
+
+# ============================================================================
+# DiT (Diffusion Transformer) Model Configurations
+# ============================================================================
+
+@dataclass
+class _motion_dit(_motion):
+    """Base DiT motion model configuration."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_concatv2'
+    latent_dim: int = 512
+    ff_size: int = 1024
+    layers: int = 8
+    heads: int = 8
+    dropout: float = 0.1
+
+
+@dataclass
+class _traj_dit(_traj):
+    """Base DiT trajectory model configuration."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_concatv2'
+    latent_dim: int = 256
+    ff_size: int = 512
+    layers: int = 8
+    heads: int = 4
+    dropout: float = 0.1
+
+
+@dataclass
+class motion_dit(_motion_dit):
+    """Standard DiT motion model."""
+    pass
+
+
+@dataclass
+class motion_dit_xl(_motion_dit):
+    """Large DiT motion model with more layers."""
+    layers: int = 12
+
+
+@dataclass
+class motion_dit_xxl(_motion_dit):
+    """Extra large DiT motion model."""
+    layers: int = 16
+    latent_dim: int = 768
+    ff_size: int = 1536
+    heads: int = 12
+
+
+@dataclass
+class traj_dit(_traj_dit):
+    """Standard DiT trajectory model for grasp phase."""
+    pass
+
+
+@dataclass
+class traj_dit_xl(_traj_dit):
+    """Large DiT trajectory model."""
+    layers: int = 12
+    latent_dim: int = 384
+    ff_size: int = 768
+    heads: int = 6

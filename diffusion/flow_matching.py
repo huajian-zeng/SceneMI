@@ -47,6 +47,8 @@ class FlowMatching:
         x_start: torch.Tensor,
         t: Optional[torch.Tensor] = None,
         model_kwargs: Optional[dict] = None,
+        noise: Optional[torch.Tensor] = None,
+        dataset=None,
     ) -> dict:
         """Compute flow matching training loss.
 
@@ -73,7 +75,10 @@ class FlowMatching:
         t_expanded = t.view(-1, 1, 1, 1)
 
         # 2. Sample noise endpoint x1 ~ N(0, I)
-        x1 = torch.randn_like(x_start)
+        if noise is None:
+            x1 = torch.randn_like(x_start)
+        else:
+            x1 = noise
 
         # 3. Linear interpolation: x_t = (1-t)*x0 + t*x1
         x_t = (1.0 - t_expanded) * x_start + t_expanded * x1
@@ -95,7 +100,7 @@ class FlowMatching:
         endpoint_loss_x1 = torch.nn.functional.mse_loss(x1_hat, x1, reduction='mean')
         endpoint_loss = 0.5 * (endpoint_loss_x0 + endpoint_loss_x1)
 
-        lambda_endpoint = 0.1
+        lambda_endpoint = 0.5
         total_loss = loss + lambda_endpoint * endpoint_loss
 
         return {

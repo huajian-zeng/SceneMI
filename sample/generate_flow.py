@@ -183,8 +183,11 @@ def main():
 
         model_device = next(model.parameters()).device
 
-        motion_cond_until = 20
-        motion_impute_until = 100
+        # Flow Matching uses continuous time t in [0, 1]
+        # t=1 is noise, t=0 is data
+        # These values represent when to stop (stop when t < value)
+        motion_cond_until = 0.02      # Stop guidance when t < 0.02
+        motion_impute_until = 0.1     # Stop inpainting when t < 0.1
 
         target = target[..., :motion_gt_grasp.shape[1]].to(model_device)
         target_mask = target_mask[..., :motion_gt_grasp.shape[1]].to(model_device)
@@ -220,13 +223,14 @@ def main():
             diffusion.data_transform_fn = data.dataset.t2m_dataset.transform_th
             diffusion.data_inv_transform_fn = data.dataset.t2m_dataset.inv_transform_th
 
-            # Flow Matching sampling
+            # Flow Matching sampling (no DDPM-specific params like clip_denoised, dump_steps)
             sample = sample_fn(
-                model,
-                (args.batch_size, model.njoints, model.nfeats, n_frames_post),
-                clip_denoised=False,
+                model=model,
+                shape=(args.batch_size, model.njoints, model.nfeats, n_frames_post),
+                noise=None,
                 model_kwargs=model_kwargs,
                 progress=True,
+                cond_fn=None,
             )
 
             gen_eff_len = min(sample[0].shape[-1], n_frames_post)
@@ -384,6 +388,7 @@ def load_dataset(args, max_frames, n_frames):
         obj_only=args.obj_only,
         text_detailed=args.text_detailed,
         wrist_only=getattr(args, 'wrist_only', False),
+        motion_enc_frames=getattr(args, 'motion_enc_frames', 0),
     )
     data = get_dataset_loader(conf, shuffle=args.random_order)
     data.fixed_length = n_frames

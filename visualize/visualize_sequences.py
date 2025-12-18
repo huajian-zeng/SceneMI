@@ -112,22 +112,23 @@ def render_sequence(
     v.scene.remove(v.scene.origin)
 
 
-    if not vis_gt:
-        text_file = pose_data_path.replace('.npy', '.txt')
-        len_file = pose_data_path.replace('.npy', '_len.txt')
-        feature_vec_in = (
-            np.load(pose_data_path, allow_pickle=True)
-        )
+    # Load results file for both generated and GT visualization
+    # For GT visualization, we use data_id from results to load GT from dataset
+    text_file = pose_data_path.replace('.npy', '.txt')
+    len_file = pose_data_path.replace('.npy', '_len.txt')
+    feature_vec_in = (
+        np.load(pose_data_path, allow_pickle=True)
+    )
 
-        # Read in text prompts
-        with open(text_file, "r") as f:
-            texts = np.asarray([f.read().splitlines()])[0]
+    # Read in text prompts
+    with open(text_file, "r") as f:
+        texts = np.asarray([f.read().splitlines()])[0]
 
-        # Read in sequence lengths
-        with open(len_file, "r") as f:
-            lengths = np.asarray([f.read().splitlines()])[0]
- 
-        range_max = min(len(texts), range_max)
+    # Read in sequence lengths
+    with open(len_file, "r") as f:
+        lengths = np.asarray([f.read().splitlines()])[0]
+
+    range_max = min(len(texts), range_max)
 
     # Select file names mapping based on dataset
     if dataset == 'hot3d':
@@ -151,17 +152,13 @@ def render_sequence(
 
     for rep in range(num_reps):
         for i in range(range_min // num_reps, range_max // num_reps):
-            if vis_gt:
-                seq_id = str(i).zfill(6)
-                seq_name = id_dict[seq_id]
-                feature_vec_in = np.load(os.path.join(pose_data_path, seq_id + ".npy"), allow_pickle=True)
+            # Get sequence name from results file (same for both generated and GT)
+            seq_name = feature_vec_in.item()['data_id'][i]
+            # For HOT3D, seq_name is the same as seq_id (no mapping needed)
+            if dataset == 'hot3d':
+                seq_id = seq_name
             else:
-                seq_name = feature_vec_in.item()['data_id'][i]
-                # For HOT3D, seq_name is the same as seq_id (no mapping needed)
-                if dataset == 'hot3d':
-                    seq_id = seq_name
-                else:
-                    seq_id = id_dict[seq_name]
+                seq_id = id_dict[seq_name]
 
             # Parse sequence name based on dataset format
             if dataset == 'hot3d':
@@ -209,24 +206,29 @@ def render_sequence(
                     num_pca_comps=24,
                 )
             else:
-                # HOT3D: use default MANO templates
+                # HOT3D: use default MANO templates with flat_hand_mean=False
                 smpl_layer_lhand = SMPLLayer(
                     model_type="mano",
                     use_pca=args.is_pca,
-                    flat_hand_mean=True,
+                    flat_hand_mean=False,
                     is_rhand=False,
                     num_pca_comps=24,
                 )
                 smpl_layer_rhand = SMPLLayer(
                     model_type="mano",
                     use_pca=args.is_pca,
-                    flat_hand_mean=True,
+                    flat_hand_mean=False,
                     is_rhand=True,
                     num_pca_comps=24,
                 )
 
             if vis_gt:
-                feature_vec = feature_vec_in
+                # Load GT motion from dataset directory
+                if dataset == 'hot3d':
+                    gt_path = os.path.join('dataset/HOT3D_HANDS/diffh2o_representation_full', seq_name + '.npy')
+                else:
+                    gt_path = os.path.join('dataset/GRAB_HANDS/diffh2o_representation_full', seq_name + '.npy')
+                feature_vec = np.load(gt_path)
             else:
                 feature_vec = feature_vec_in.item()["motion"][
                     rep * (range_max-range_min) // num_reps + i
@@ -459,14 +461,19 @@ def render_sequence(
 
             if save_video:
                 v.run()
+                # Add _gt suffix for ground truth visualization
+                gt_suffix = "_gt" if vis_gt else ""
+                video_folder = "/ours_videos" + gt_suffix + "/"
                 v.save_video(
                     video_dir="/".join(pose_data_path.split("/")[:-1])
-                    + "/ours_videos/"
+                    + video_folder
                     + str(count).zfill(4)
+                    + gt_suffix
                     + ".mp4",
                     frame_dir="/".join(pose_data_path.split("/")[:-1])
-                    + "/ours_videos/"
-                    + str(count).zfill(4),
+                    + video_folder
+                    + str(count).zfill(4)
+                    + gt_suffix,
                     quality="high",
                     output_fps=30,
                 )

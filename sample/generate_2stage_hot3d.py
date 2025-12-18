@@ -17,6 +17,7 @@ import torch
 from data_loaders.get_data import DatasetConfig, get_dataset_loader
 from data_loaders.humanml.utils.data_utils import HOT3D_OBJECT_LIST, REPRESENTATION_IDCS
 from data_loaders.tensors import collate
+from eval.eval_hot3d import EvalNodeHOT3D
 from model.cfg_sampler import ClassifierFreeSampleModel
 from sample.condition_hands import CondKeyLocations, get_grasp_references
 from utils import dist_util
@@ -152,6 +153,9 @@ def main():
         model.to(dist_util.dev())
         model.eval()
         ###################################
+
+        # Initialize HOT3D evaluator
+        evaluator = EvalNodeHOT3D(mano_model_path=args.mano_model_path)
 
         if is_using_data:
             iterator_pre = iter(data)
@@ -347,10 +351,11 @@ def main():
         model_kwargs['y']['inpainting_mask'][:, :obj_pose_idcs[0], :, :n_frames] = True
         model_kwargs['y']['inpainted_motion'] = torch.zeros((args.num_samples,data_interaction.dataset.t2m_dataset.mean.shape[0],1,n_frames_post),dtype=torch.float32).to(model_device)
 
-        # #### TRANSFORM from pre-grasp pose transformed space to post-grasp transformed space
+        # #### Inpainted motion should be in POSE SPACE (untransformed)
+        # The diffusion code will handle transformation internally during inpainting
         model_kwargs['y']['inpainted_motion'][:,:obj_pose_idcs[0], :, :n_frames] = torch.tensor(np.array(cur_motions_grasp_pose_space)[-1]).permute(0,3,1,2)[:,:obj_pose_idcs[0],:,-n_frames:].to(model_device)
         model_kwargs['y']['inpainted_motion'][:,obj_pose_idcs[0]:, :, :n_frames] = inpaint_motion_p2p[:,obj_pose_idcs[0]:, :, :n_frames]
-        model_kwargs['y']['inpainted_motion'] = data_interaction.dataset.t2m_dataset.transform_th(model_kwargs['y']['inpainted_motion'].permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+        # NOTE: Do NOT transform here - diffusion expects pose space
 
         #####################################################
         # Load Interaction Model
@@ -474,6 +479,43 @@ def main():
 
             all_motions_downsampled.append(motions_full_ds)
 
+        #####################################################
+        # Evaluation
+        #####################################################
+        if args.gen_only_interaction:
+            res = evaluator.evaluate_seqs(
+                motions_full[:, :, :], model_kwargs['y']['data_id'], cur_lengths,
+                eval_grasp_reference=False, eval_physics=args.physics_metrics,
+                num_reps=num_reps, fps_data=15
+            )
+        elif args.gen_only_grasp:
+            pass
+        else:
+            res = evaluator.evaluate_seqs(
+                motions_full[:, :, n_frames-1:], model_kwargs['y']['data_id'], cur_lengths,
+                samples_kf=motion_gt_kf, eval_grasp_reference=args.eval_grasp_reference,
+                eval_physics=args.physics_metrics, num_reps=num_reps, fps_data=15
+            )
+            t_vels.extend(res["t_vels"])
+
+        acc_glob_pos.extend(res["acc_glob_pos"])
+        acc_loc_pos.extend(res["acc_loc_pos"])
+        acc_glob_rot.extend(res["acc_glob_rot"])
+        acc_loc_rot.extend(res["acc_loc_rot"])
+
+        if args.eval_grasp_reference:
+            handedness_accuracy.extend(res["handedness"])
+            grasp_reference_error.extend(res["grasp_error"])
+
+        if args.physics_metrics:
+            all_iv.extend(res["inter_volume"])
+            all_id.extend(res["inter_depth"])
+            all_id_max.extend(res["inter_depth_max"])
+            all_cr.extend(res["contact_ratio"])
+            all_jp.extend(res["jerk_pos"])
+            all_ja.extend(res["jerk_ang"])
+            all_nc.extend(res["num_contact_frames"])
+
         all_gt_kf.extend(motion_gt_kf.swapaxes(2,3))
 
     #####################################################
@@ -492,6 +534,8 @@ def main():
     all_data_id = all_data_id[:total_num_samples]
     all_lengths = np.concatenate(all_lengths, axis=0)[:total_num_samples]
 
+    # Compute overall diversity
+    overall_diversity = evaluator.evaluate_overall_diversity(all_motions_downsampled)
 
     result_file = f'results_{args.gen_split}_{args.split_set}.npy'
 
@@ -508,6 +552,14 @@ def main():
             'num_repetitions': args.num_repetitions,
             'gt_kf': all_gt_kf[:,:n_frames_post],
             'data_id': all_data_id,
+            'iv': all_iv,
+            'id': all_id,
+            'id_max': all_id_max,
+            'cr': all_cr,
+            'jp': all_jp,
+            'ja': all_ja,
+            'od': overall_diversity,
+            't_vels': t_vels,
             'acc_glob_pos': acc_glob_pos,
             'acc_loc_pos': acc_loc_pos,
             'acc_glob_rot': acc_glob_rot,
@@ -524,16 +576,35 @@ def main():
 
     with open(npy_path.replace('.npy', '_scores.txt'), 'w') as fw:
         mean_values = {
+            'iv': np.mean(all_iv) if all_iv else 0,
+            'id': np.mean(all_id) if all_id else 0,
+            'id_max': np.mean(all_id_max) if all_id_max else 0,
+            'cr': np.mean(all_cr) if all_cr else 0,
+            'jp': np.mean(all_jp) if all_jp else 0,
+            'ja': np.mean(all_ja) if all_ja else 0,
+            'nc': np.mean(all_nc) if all_nc else 0,
+            'od': overall_diversity,
+            't_vels': np.mean(t_vels) if t_vels else 0,
             'acc_glob_pos_mean' : np.mean(acc_glob_pos) if acc_glob_pos else 0,
             'acc_loc_pos_mean' : np.mean(acc_loc_pos) if acc_loc_pos else 0,
             'acc_glob_rot_mean' : np.mean(acc_glob_rot) if acc_glob_rot else 0,
             'acc_loc_rot_mean' : np.mean(acc_loc_rot) if acc_loc_rot else 0,
+            'handedness_accuracy': np.mean(handedness_accuracy) if handedness_accuracy else 0,
+            'grasp_reference_error': np.mean(grasp_reference_error) if grasp_reference_error else 0,
         }
         for key, value in mean_values.items():
             fw.write(f'{key}: {value}\n')
 
     abs_path = os.path.abspath(out_path)
     print(f'[Done] Results are at [{abs_path}]')
+
+    # Print metrics summary
+    print("\n" + "="*50)
+    print("METRICS SUMMARY")
+    print("="*50)
+    for key, value in mean_values.items():
+        print(f'{key}: {value:.6f}')
+    print("="*50)
 
 
 

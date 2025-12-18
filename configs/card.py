@@ -163,3 +163,18 @@ class hot3d_full_flow(
     save_dir: str = 'save/hot3d_full_flow'
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
+
+
+# ============================================================================
+# DiT + Flow Matching Experiment Configurations
+# ============================================================================
+
+# Full model with DiT + Flow Matching
+@dataclass
+class diffh2o_full_dit_flow(
+        data.diffh2o_full,
+        model.motion_dit_xl,
+):
+    save_dir: str = 'save/diffh2o_full_dit_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
