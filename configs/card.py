@@ -225,6 +225,18 @@ class diffh2o_ditv3_flow(
     num_sampling_steps: int = 50
 
 
+# DiT + Flow Matching with velocity loss (reduced jerk)
+@dataclass
+class diffh2o_ditv3_flow_smooth(
+        data.diffh2o_full_detailed,
+        model.motion_dit_concatv3,
+):
+    save_dir: str = 'save/diffh2o_ditv3_flow_smooth'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    lambda_vel: float = 1.0
+
+
 # Larger DiT variant for comparison
 @dataclass
 class diffh2o_ditv3_xl_flow(
@@ -249,6 +261,73 @@ class diffh2o_ditv3_flowmotion(
     save_dir: str = 'save/diffh2o_ditv3_flowmotion'
     use_flow_matching: bool = True
     use_flowmotion: bool = True  # Use FlowMotion (x1 prediction)
-    num_sampling_steps: int = 100
+    num_sampling_steps: int = 50
     sigma_min: float = 0.0
     guidance_scale: float = 2.5
+
+
+# ============================================================================
+# MotionFM: Full motionfm implementation with ODE solvers and inpainting
+# ============================================================================
+
+# MotionFM with DiT backbone - full motionfm features
+@dataclass
+class diffh2o_ditv3_motionfm(
+        data.diffh2o_full_detailed,
+        model.motion_dit_concatv3,
+):
+    save_dir: str = 'save/diffh2o_ditv3_motionfm'
+    use_flow_matching: bool = True
+    use_motionfm: bool = True  # Use full MotionFM implementation
+    num_sampling_steps: int = 50
+    sigma_min: float = 1e-4
+    # Loss weights (matching motionfm defaults)
+    lambda_vel: float = 1.0
+    lambda_rcxyz: float = 0.0
+    lambda_fc: float = 0.0
+    # ODE solver settings
+    ode_method: str = 'dopri5'  # euler, dopri5, euler_raw, euler_replacement_edit_till
+    ode_rtol: float = 1e-5
+    ode_atol: float = 1e-5
+
+
+# ============================================================================
+# SmoothFlow: JiT-style x-prediction with v-loss (no clipping at sampling)
+# Based on "JiT for Motion Diffusion Models" blog
+# Key: x-pred + v-loss + logit-normal time + clip only during training
+# ============================================================================
+
+# SmoothFlow with DiT backbone - JiT-style for jitter-free motion
+@dataclass
+class diffh2o_ditv3_smoothflow(
+        data.diffh2o_full_detailed,
+        model.motion_dit_concatv3,
+):
+    save_dir: str = 'save/diffh2o_ditv3_smoothflow'
+    use_flow_matching: bool = True
+    use_smoothflow: bool = True  # Use SmoothFlow (JiT-style)
+    num_sampling_steps: int = 50
+    sigma_min: float = 0.0
+    # JiT-specific settings
+    clip_tau: float = 0.05  # Clip (1-t) to this value during training
+    time_mu: float = -0.8   # Logit-normal mean (avoids t near 1)
+    time_sigma: float = 0.8 # Logit-normal std
+    guidance_scale: float = 2.5
+
+
+# SmoothFlow with temporal velocity regularization
+@dataclass
+class diffh2o_ditv3_smoothflow_velreg(
+        data.diffh2o_full_detailed,
+        model.motion_dit_concatv3,
+):
+    save_dir: str = 'save/diffh2o_ditv3_smoothflow_velreg'
+    use_flow_matching: bool = True
+    use_smoothflow: bool = True
+    num_sampling_steps: int = 100
+    sigma_min: float = 0.0
+    clip_tau: float = 0.05
+    time_mu: float = -0.8
+    time_sigma: float = 0.8
+    guidance_scale: float = 2.5
+    lambda_vel: float = 0.1  # Temporal velocity regularization

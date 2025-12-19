@@ -1,0 +1,733 @@
+"""SmoothFlow: JiT-style Flow Matching for Jitter-Free Motion Generation
+
+Based on the JiT paper "Back to Basics: Let Denoising Generative Models Denoise"
+and the blog post "JiT for Motion Diffusion Models".
+
+Key differences from standard FlowMotion:
+1. x-prediction with v-loss (not x-loss)
+2. Logit-normal time sampling instead of uniform
+3. Clipping (1-t) during training only (tau=0.05)
+4. NO clipping during sampling - this is critical for removing jitter
+
+The critical insight from JiT:
+- Clipping during sampling ruins the final denoising steps
+- This leaves residual high-frequency noise -> visible jitter
+- Solution: clip during training for stability, but sample unclipped
+
+OT path formulation:
+    z_t = t * x + (1 - t) * epsilon,  where t ~ logit-normal
+
+Velocity field:
+    v = x - epsilon
+
+JiT loss (x-pred + v-loss):
+    v_pred = (x_pred - z_t) / max(1-t, tau)  # clipped for training
+    L = ||v_pred - v_true||^2
+
+Time convention:
+    - t in [0, 1] where t=0 is pure noise, t=1 is clean data
+    - Sampling integrates from t=0 to t=1
+"""
+
+from typing import Optional, Dict
+
+import torch
+import torch.nn as nn
+from tqdm import tqdm
+
+from diffusion.nn import sum_flat
+
+
+class SmoothFlow:
+    """JiT-style Flow Matching for jitter-free motion generation.
+
+    Key features:
+    - Model predicts clean data x1 (like FlowMotion)
+    - Loss is computed in velocity space (JiT's key insight)
+    - Logit-normal time sampling avoids t near 1
+    - Clipping only during training, NOT during sampling
+
+    Args:
+        num_sampling_steps: Number of Heun steps for sampling (default: 50, matches ACMDM-JiT)
+        sigma_min: Minimum noise level (default: 0.0)
+        clip_tau: Clipping threshold for (1-t) during training (default: 0.05)
+        time_mu: Mean for logit-normal time sampling (default: -0.8)
+        time_sigma: Std for logit-normal time sampling (default: 0.8)
+        guidance_scale: Classifier-free guidance scale (default: 2.5)
+    """
+
+    def __init__(
+        self,
+        num_sampling_steps: int = 50,
+        sigma_min: float = 0.0,
+        clip_tau: float = 0.05,
+        time_mu: float = -0.8,
+        time_sigma: float = 0.8,
+        guidance_scale: float = 2.5,
+    ):
+        self.num_sampling_steps = num_sampling_steps
+        self.sigma_min = sigma_min
+        self.clip_tau = clip_tau
+        self.time_mu = time_mu
+        self.time_sigma = time_sigma
+        self.guidance_scale = guidance_scale
+        self.l2_loss = lambda a, b: (a - b) ** 2
+
+    def masked_l2(self, a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Compute masked L2 loss."""
+        loss = self.l2_loss(a, b)
+        loss = sum_flat(loss * mask.float())
+        n_entries = a.shape[1] * a.shape[2]
+        non_zero_elements = sum_flat(mask) * n_entries
+        non_zero_elements = torch.clamp(non_zero_elements, min=1.0)
+        return loss / non_zero_elements
+
+    def sample_time_logit_normal(
+        self,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor:
+        """Sample time using logit-normal distribution (JiT Trick 2).
+
+        This avoids drawing t too close to 1, where 1/(1-t) explodes.
+        logit(t) ~ N(mu, sigma^2), so t = sigmoid(normal_sample)
+
+        Args:
+            batch_size: Number of samples
+            device: Target device
+            dtype: Data type
+
+        Returns:
+            Time values t in (0, 1)
+        """
+        normal_samples = torch.randn(batch_size, device=device, dtype=dtype)
+        normal_samples = normal_samples * self.time_sigma + self.time_mu
+        t = torch.sigmoid(normal_samples)
+        return t
+
+    def sample_time_uniform(
+        self,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor:
+        """Sample time uniformly (standard approach)."""
+        return torch.rand(batch_size, device=device, dtype=dtype)
+
+    def get_z_t(
+        self,
+        x_start: torch.Tensor,
+        noise: torch.Tensor,
+        t: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute z_t using OT interpolation.
+
+        z_t = t * x + (1 - t) * epsilon
+
+        Args:
+            x_start: Clean data x [B, C, J, T]
+            noise: Gaussian noise epsilon [B, C, J, T]
+            t: Time values [B] or [B, 1, 1, 1]
+
+        Returns:
+            Interpolated z_t
+        """
+        if t.dim() == 1:
+            t = t[:, None, None, None]
+
+        # OT path: z_t = t * x + (1 - t) * epsilon
+        # Note: sigma_min=0 for simplicity (JiT uses this)
+        z_t = t * x_start + (1 - t) * noise
+        return z_t
+
+    def get_velocity_for_training(
+        self,
+        x1_pred: torch.Tensor,
+        z_t: torch.Tensor,
+        t: torch.Tensor,
+    ) -> torch.Tensor:
+        """Derive velocity from x1 prediction WITH clipping (for training).
+
+        JiT Trick 1: Clip (1-t) to prevent gradient explosion.
+        v_pred = (x1_pred - z_t) / max(1-t, tau)
+
+        Args:
+            x1_pred: Predicted clean data [B, C, J, T]
+            z_t: Current noisy state [B, C, J, T]
+            t: Time values [B] or [B, 1, 1, 1]
+
+        Returns:
+            Clipped velocity field for training
+        """
+        if t.dim() == 1:
+            t = t[:, None, None, None]
+
+        # Clip (1-t) for training stability
+        denom = 1 - t
+        denom = torch.clamp(denom, min=self.clip_tau)
+
+        v_pred = (x1_pred - z_t) / denom
+        return v_pred
+
+    def get_velocity_for_sampling(
+        self,
+        x1_pred: torch.Tensor,
+        z_t: torch.Tensor,
+        t: torch.Tensor,
+    ) -> torch.Tensor:
+        """Derive velocity from x1 prediction WITHOUT clipping (for sampling).
+
+        Critical JiT insight: Do NOT clip during sampling!
+        Clipping during sampling weakens final denoising steps -> jitter.
+
+        v = (x1_pred - z_t) / (1 - t)
+
+        Args:
+            x1_pred: Predicted clean data [B, C, J, T]
+            z_t: Current noisy state [B, C, J, T]
+            t: Time values [B] or [B, 1, 1, 1]
+
+        Returns:
+            Unclipped velocity field for sampling
+        """
+        if t.dim() == 1:
+            t = t[:, None, None, None]
+
+        # NO clipping during sampling - only prevent division by zero
+        denom = 1 - t
+        denom = torch.clamp(denom, min=1e-8)
+
+        v = (x1_pred - z_t) / denom
+        return v
+
+    def training_losses(
+        self,
+        model: nn.Module,
+        x_start: torch.Tensor,
+        model_kwargs: Optional[dict] = None,
+        noise: Optional[torch.Tensor] = None,
+        use_logit_normal_time: bool = True,
+    ) -> Dict[str, torch.Tensor]:
+        """Compute JiT-style training loss: x-prediction with v-loss.
+
+        Key difference from FlowMotion:
+        - Model still predicts x1 (clean data)
+        - But loss is computed on velocity, not x1 directly
+        - This makes the model more accurate at high t values
+
+        Loss: E[||v_pred - v_true||^2]
+        where v_pred = (x1_pred - z_t) / max(1-t, tau)
+              v_true = x - epsilon
+
+        Args:
+            model: Network that predicts x1 from (z_t, t)
+            x_start: Clean data x [B, C, J, T]
+            model_kwargs: Conditioning dict
+            noise: Optional noise tensor
+            use_logit_normal_time: Use logit-normal time sampling (recommended)
+
+        Returns:
+            Dict with 'loss', 'v_mse', 'x_mse' (for monitoring)
+        """
+        if model_kwargs is None:
+            model_kwargs = {}
+
+        mask = model_kwargs.get('y', {}).get('mask', None)
+        if mask is None:
+            mask = torch.ones(x_start.shape[0], 1, 1, x_start.shape[-1],
+                            device=x_start.device, dtype=x_start.dtype)
+
+        B = x_start.shape[0]
+        device = x_start.device
+        dtype = x_start.dtype
+
+        if noise is None:
+            noise = torch.randn_like(x_start)
+
+        # Sample time (JiT Trick 2: logit-normal to avoid t near 1)
+        if use_logit_normal_time:
+            t = self.sample_time_logit_normal(B, device, dtype)
+        else:
+            t = self.sample_time_uniform(B, device, dtype)
+
+        t_expanded = t[:, None, None, None]
+
+        # OT interpolation: z_t = t * x + (1 - t) * epsilon
+        z_t = self.get_z_t(x_start, noise, t_expanded)
+
+        # True velocity: v = x - epsilon (constant along OT path)
+        v_true = x_start - noise
+
+        # Model predicts x1 (clean data)
+        x1_pred = model(z_t, t, **model_kwargs)
+
+        # Derive velocity WITH clipping (JiT Trick 1)
+        v_pred = self.get_velocity_for_training(x1_pred, z_t, t_expanded)
+
+        # JiT loss: v-space MSE
+        v_mse = self.masked_l2(v_pred, v_true, mask)
+
+        # Also compute x-space MSE for monitoring (not used in loss)
+        x_mse = self.masked_l2(x1_pred, x_start, mask)
+
+        return {
+            'loss': v_mse,
+            'v_mse': v_mse,
+            'x_mse': x_mse,  # For monitoring only
+            'rot_mse': v_mse,  # Alias for compatibility
+        }
+
+    def training_losses_with_velocity_reg(
+        self,
+        model: nn.Module,
+        x_start: torch.Tensor,
+        model_kwargs: Optional[dict] = None,
+        noise: Optional[torch.Tensor] = None,
+        lambda_vel: float = 0.1,
+        use_logit_normal_time: bool = True,
+    ) -> Dict[str, torch.Tensor]:
+        """JiT loss with additional temporal smoothness regularization.
+
+        Adds a term that penalizes frame-to-frame velocity inconsistency
+        in the predicted motion.
+
+        Args:
+            model: Network that predicts x1
+            x_start: Clean data x [B, C, J, T]
+            model_kwargs: Conditioning dict
+            noise: Optional noise tensor
+            lambda_vel: Weight for temporal velocity loss
+            use_logit_normal_time: Use logit-normal time sampling
+
+        Returns:
+            Dict with loss terms
+        """
+        if model_kwargs is None:
+            model_kwargs = {}
+
+        mask = model_kwargs.get('y', {}).get('mask', None)
+        if mask is None:
+            mask = torch.ones(x_start.shape[0], 1, 1, x_start.shape[-1],
+                            device=x_start.device, dtype=x_start.dtype)
+
+        B = x_start.shape[0]
+        device = x_start.device
+        dtype = x_start.dtype
+
+        if noise is None:
+            noise = torch.randn_like(x_start)
+
+        # Sample time
+        if use_logit_normal_time:
+            t = self.sample_time_logit_normal(B, device, dtype)
+        else:
+            t = self.sample_time_uniform(B, device, dtype)
+
+        t_expanded = t[:, None, None, None]
+
+        # OT interpolation
+        z_t = self.get_z_t(x_start, noise, t_expanded)
+
+        # True velocity
+        v_true = x_start - noise
+
+        # Model predicts x1
+        x1_pred = model(z_t, t, **model_kwargs)
+
+        # Derive velocity with clipping
+        v_pred = self.get_velocity_for_training(x1_pred, z_t, t_expanded)
+
+        # Main JiT loss
+        v_mse = self.masked_l2(v_pred, v_true, mask)
+
+        terms = {
+            'v_mse': v_mse,
+            'x_mse': self.masked_l2(x1_pred, x_start, mask),
+        }
+
+        # Temporal velocity regularization
+        if lambda_vel > 0.0:
+            # Frame-to-frame velocity in predicted motion
+            target_temporal_vel = x_start[..., 1:] - x_start[..., :-1]
+            pred_temporal_vel = x1_pred[..., 1:] - x1_pred[..., :-1]
+            temporal_vel_mse = self.masked_l2(
+                pred_temporal_vel, target_temporal_vel, mask[..., 1:]
+            )
+            terms['temporal_vel_mse'] = temporal_vel_mse
+            terms['loss'] = v_mse + lambda_vel * temporal_vel_mse
+        else:
+            terms['loss'] = v_mse
+
+        terms['rot_mse'] = terms['loss']  # Alias for compatibility
+
+        return terms
+
+    @torch.no_grad()
+    def p_sample_loop(
+        self,
+        model: nn.Module,
+        shape: tuple,
+        noise: Optional[torch.Tensor] = None,
+        model_kwargs: Optional[dict] = None,
+        device: Optional[torch.device] = None,
+        progress: bool = False,
+        cond_fn=None,
+        use_guidance: bool = False,
+    ) -> torch.Tensor:
+        """Generate samples using Euler integration WITHOUT clipping.
+
+        Critical: No clipping during sampling! This is the key to removing jitter.
+
+        Args:
+            model: Network that predicts x1
+            shape: Output shape (B, C, J, T)
+            noise: Optional initial noise
+            model_kwargs: Conditioning dict
+            device: Target device
+            progress: Show progress bar
+            cond_fn: Optional conditioning function
+            use_guidance: Use classifier-free guidance
+
+        Returns:
+            Generated samples [B, C, J, T]
+        """
+        if device is None:
+            device = next(model.parameters()).device
+        if model_kwargs is None:
+            model_kwargs = {}
+
+        # Initialize from pure noise
+        if noise is None:
+            z = torch.randn(*shape, device=device)
+        else:
+            z = noise.to(device)
+
+        B = z.shape[0]
+        dt = 1.0 / self.num_sampling_steps
+
+        iterator = range(self.num_sampling_steps)
+        if progress:
+            iterator = tqdm(iterator, desc="SmoothFlow Sampling")
+
+        # Euler integration from t=0 (noise) to t=1 (data)
+        for i in iterator:
+            t_val = i / self.num_sampling_steps
+            t = torch.ones(B, device=device) * t_val
+            t_expanded = t[:, None, None, None]
+
+            # Model predicts x1 (clean data)
+            if use_guidance and self.guidance_scale != 1.0:
+                x1_pred = self._guided_prediction(model, z, t, model_kwargs)
+            else:
+                x1_pred = model(z, t, **model_kwargs)
+
+            # Derive velocity WITHOUT clipping (critical for jitter-free results)
+            v = self.get_velocity_for_sampling(x1_pred, z, t_expanded)
+
+            # Euler step
+            z = z + v * dt
+
+        return z
+
+    @torch.no_grad()
+    def p_sample_loop_heun(
+        self,
+        model: nn.Module,
+        shape: tuple,
+        noise: Optional[torch.Tensor] = None,
+        model_kwargs: Optional[dict] = None,
+        device: Optional[torch.device] = None,
+        progress: bool = False,
+        use_guidance: bool = False,
+    ) -> torch.Tensor:
+        """Generate samples using Heun's method (2nd order) for better accuracy.
+
+        Uses Heun's method for all steps except the last one (Euler).
+        This matches the JiT blog's experimental setup (ACMDM-JiT myheun2).
+
+        Args:
+            model: Network that predicts x1
+            shape: Output shape (B, C, J, T)
+            noise: Optional initial noise
+            model_kwargs: Conditioning dict
+            device: Target device
+            progress: Show progress bar
+            use_guidance: Use classifier-free guidance
+
+        Returns:
+            Generated samples [B, C, J, T]
+        """
+        if device is None:
+            device = next(model.parameters()).device
+        if model_kwargs is None:
+            model_kwargs = {}
+
+        if noise is None:
+            z = torch.randn(*shape, device=device)
+        else:
+            z = noise.to(device)
+
+        B = z.shape[0]
+        N = self.num_sampling_steps
+        dt = 1.0 / N
+
+        iterator = range(N)
+        if progress:
+            iterator = tqdm(iterator, desc="SmoothFlow Heun Sampling")
+
+        for i in iterator:
+            t_val = i / N
+            t = torch.ones(B, device=device) * t_val
+            t_expanded = t[:, None, None, None]
+
+            # First evaluation (with optional CFG)
+            if use_guidance and self.guidance_scale != 1.0:
+                x1_pred = self._guided_prediction(model, z, t, model_kwargs)
+            else:
+                x1_pred = model(z, t, **model_kwargs)
+            v1 = self.get_velocity_for_sampling(x1_pred, z, t_expanded)
+
+            if i < N - 1:
+                # Heun's method: use midpoint
+                z_mid = z + v1 * dt
+                t_next = torch.ones(B, device=device) * (i + 1) / N
+                t_next_expanded = t_next[:, None, None, None]
+
+                # Second evaluation (with optional CFG)
+                if use_guidance and self.guidance_scale != 1.0:
+                    x1_pred_next = self._guided_prediction(model, z_mid, t_next, model_kwargs)
+                else:
+                    x1_pred_next = model(z_mid, t_next, **model_kwargs)
+                v2 = self.get_velocity_for_sampling(x1_pred_next, z_mid, t_next_expanded)
+
+                # Average velocity
+                v = (v1 + v2) / 2
+            else:
+                # Last step: simple Euler
+                v = v1
+
+            z = z + v * dt
+
+        return z
+
+    def _guided_prediction(
+        self,
+        model: nn.Module,
+        z_t: torch.Tensor,
+        t: torch.Tensor,
+        model_kwargs: dict,
+    ) -> torch.Tensor:
+        """Apply classifier-free guidance.
+
+        G(z_t, t, c) = x_uncond + s * (x_cond - x_uncond)
+
+        Args:
+            model: Network that predicts x1
+            z_t: Current noisy state
+            t: Time values
+            model_kwargs: Conditioning dict
+
+        Returns:
+            Guided x1 prediction
+        """
+        # Unconditional prediction
+        uncond_kwargs = model_kwargs.copy()
+        if 'y' in uncond_kwargs:
+            uncond_y = uncond_kwargs['y'].copy()
+            if 'text' in uncond_y:
+                uncond_y['text'] = [''] * len(uncond_y['text'])
+            if 'uncond' in uncond_y:
+                uncond_y['uncond'] = True
+            uncond_kwargs['y'] = uncond_y
+
+        x1_uncond = model(z_t, t, **uncond_kwargs)
+        x1_cond = model(z_t, t, **model_kwargs)
+
+        # Guided prediction
+        x1_guided = x1_uncond + self.guidance_scale * (x1_cond - x1_uncond)
+        return x1_guided
+
+    @torch.no_grad()
+    def p_sample_loop_with_inpainting(
+        self,
+        model: nn.Module,
+        shape: tuple,
+        inpainting_mask: torch.Tensor,
+        inpainted_motion: torch.Tensor,
+        noise: Optional[torch.Tensor] = None,
+        model_kwargs: Optional[dict] = None,
+        device: Optional[torch.device] = None,
+        progress: bool = False,
+        edit_till: float = 1.0,
+    ) -> torch.Tensor:
+        """Generate samples with inpainting support.
+
+        Args:
+            model: Network that predicts x1
+            shape: Output shape
+            inpainting_mask: Mask for regions to keep (True = keep original)
+            inpainted_motion: Motion to inpaint
+            noise: Optional initial noise
+            model_kwargs: Conditioning dict
+            device: Target device
+            progress: Show progress bar
+            edit_till: Fraction of steps to apply inpainting (0-1)
+
+        Returns:
+            Generated samples with inpainting
+        """
+        if device is None:
+            device = next(model.parameters()).device
+        if model_kwargs is None:
+            model_kwargs = {}
+
+        if noise is None:
+            z = torch.randn(*shape, device=device)
+        else:
+            z = noise.to(device)
+
+        inpainting_mask = inpainting_mask.to(device)
+        inpainted_motion = inpainted_motion.to(device)
+
+        B = z.shape[0]
+        N = self.num_sampling_steps
+        dt = 1.0 / N
+
+        iterator = range(N)
+        if progress:
+            iterator = tqdm(iterator, desc="SmoothFlow Inpainting")
+
+        for i in iterator:
+            t_val = i / N
+            t = torch.ones(B, device=device) * t_val
+            t_expanded = t[:, None, None, None]
+
+            # Replace masked regions with interpolated inpainted motion
+            if t_val <= edit_till:
+                inpainted_at_t = self.get_z_t(inpainted_motion, z, t_expanded)
+                z = z * (~inpainting_mask) + inpainted_at_t * inpainting_mask
+
+            # Model predicts x1
+            x1_pred = model(z, t, **model_kwargs)
+
+            # Velocity WITHOUT clipping
+            v = self.get_velocity_for_sampling(x1_pred, z, t_expanded)
+
+            z = z + v * dt
+
+        return z
+
+    @torch.no_grad()
+    def p_sample_loop_with_ode(
+        self,
+        model: nn.Module,
+        shape: tuple,
+        noise: Optional[torch.Tensor] = None,
+        model_kwargs: Optional[dict] = None,
+        device: Optional[torch.device] = None,
+        rtol: float = 1e-5,
+        atol: float = 1e-5,
+    ) -> torch.Tensor:
+        """Generate samples using adaptive ODE solver (dopri5).
+
+        Args:
+            model: Network that predicts x1
+            shape: Output shape
+            noise: Optional initial noise
+            model_kwargs: Conditioning dict
+            device: Target device
+            rtol: Relative tolerance
+            atol: Absolute tolerance
+
+        Returns:
+            Generated samples
+        """
+        try:
+            from torchdiffeq import odeint_adjoint as odeint
+        except ImportError:
+            print("torchdiffeq not installed, using Euler sampling")
+            return self.p_sample_loop(model, shape, noise, model_kwargs, device)
+
+        if device is None:
+            device = next(model.parameters()).device
+        if model_kwargs is None:
+            model_kwargs = {}
+
+        if noise is None:
+            z = torch.randn(*shape, device=device)
+        else:
+            z = noise.to(device)
+
+        def func(t_scalar, z):
+            t_batch = t_scalar.expand(z.shape[0])
+            t_expanded = t_batch[:, None, None, None]
+
+            x1_pred = model(z, t_batch, **model_kwargs)
+            # NO clipping during sampling
+            v = self.get_velocity_for_sampling(x1_pred, z, t_expanded)
+            return v
+
+        result = odeint(
+            func, z,
+            torch.tensor([0.0, 1.0], device=device, dtype=z.dtype),
+            rtol=rtol, atol=atol,
+            method='dopri5',
+            adjoint_params=(),
+        )
+
+        return result[-1]
+
+    @torch.no_grad()
+    def estimate_x1(
+        self,
+        model: nn.Module,
+        z_t: torch.Tensor,
+        t: torch.Tensor,
+        model_kwargs: Optional[dict] = None,
+    ) -> torch.Tensor:
+        """Estimate clean data x1 from noisy z_t.
+
+        Args:
+            model: Network that predicts x1
+            z_t: Noisy data at time t
+            t: Time values
+            model_kwargs: Conditioning dict
+
+        Returns:
+            Estimated x1
+        """
+        if model_kwargs is None:
+            model_kwargs = {}
+        return model(z_t, t, **model_kwargs)
+
+
+def create_smoothflow(
+    num_sampling_steps: int = 50,  # 50 steps to match ACMDM-JiT
+    sigma_min: float = 0.0,
+    clip_tau: float = 0.05,
+    time_mu: float = -0.8,
+    time_sigma: float = 0.8,
+    guidance_scale: float = 2.5,
+) -> SmoothFlow:
+    """Create SmoothFlow instance with JiT-style settings.
+
+    Args:
+        num_sampling_steps: Number of Heun steps (default: 50, matches ACMDM-JiT)
+        sigma_min: Minimum noise level (default: 0.0)
+        clip_tau: Clipping threshold for training (default: 0.05, from JiT)
+        time_mu: Mean for logit-normal time sampling (default: -0.8, from JiT)
+        time_sigma: Std for logit-normal time sampling (default: 0.8, from JiT)
+        guidance_scale: CFG scale (default: 2.5)
+
+    Returns:
+        SmoothFlow instance
+    """
+    return SmoothFlow(
+        num_sampling_steps=num_sampling_steps,
+        sigma_min=sigma_min,
+        clip_tau=clip_tau,
+        time_mu=time_mu,
+        time_sigma=time_sigma,
+        guidance_scale=guidance_scale,
+    )

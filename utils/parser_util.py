@@ -36,6 +36,24 @@ class DiffusionOptions:
     use_flow_matching: bool = field(
         default=False,
         metadata={"help": "Use Flow Matching instead of DDPM"})
+    use_flowmotion: bool = field(
+        default=False,
+        metadata={"help": "Use FlowMotion (x1 target prediction) instead of velocity prediction"})
+    use_motionfm: bool = field(
+        default=False,
+        metadata={"help": "Use MotionFM (full motionfm implementation with ODE solvers)"})
+    use_smoothflow: bool = field(
+        default=False,
+        metadata={"help": "Use SmoothFlow (JiT-style x-pred + v-loss, no clipping at sampling)"})
+    clip_tau: float = field(
+        default=0.05,
+        metadata={"help": "Clipping threshold for (1-t) during training (SmoothFlow only)"})
+    time_mu: float = field(
+        default=-0.8,
+        metadata={"help": "Mean for logit-normal time sampling (SmoothFlow only)"})
+    time_sigma: float = field(
+        default=0.8,
+        metadata={"help": "Std for logit-normal time sampling (SmoothFlow only)"})
     num_sampling_steps: int = field(
         default=50,
         metadata={"help": "Number of sampling steps for Flow Matching (default: 50)"})
@@ -215,8 +233,14 @@ class TrainingOptions:
                                 "choices": ['train', 'test']
                             })
     eval_during_training: bool = field(
-        default=False,
+        default=True,
         metadata={"help": "If True, will run evaluation during training."})
+    eval_full_metrics: bool = field(
+        default=False,
+        metadata={
+            "help": "If True, compute full metrics (FID/KID) during training evaluation. "
+                    "If False (default), only compute validation loss for speed."
+        })
     eval_rep_times: int = field(
         default=3,
         metadata={
@@ -224,7 +248,7 @@ class TrainingOptions:
             "Number of repetitions for evaluation loop during training."
         })
     eval_num_samples: int = field(
-        default=1_000,
+        default=-1,
         metadata={
             "help": "If -1, will use all samples in the specified split."
         })
@@ -234,9 +258,9 @@ class TrainingOptions:
             "help": "Number of evaluations without improvement before stopping. Set to 0 to disable early stopping."
         })
     early_stop_metric: str = field(
-        default='mse_corr_combined',
+        default='val_loss',
         metadata={
-            "help": "Metric to monitor for early stopping. Options: mse, diversity, smoothness, gt_correlation, mse_corr_combined (recommended)"
+            "help": "Metric to monitor for early stopping. Options: val_loss, fid, kid_mean, mse, diversity_gen, smoothness, gt_correlation, mse_corr_combined"
         })
     early_stop_min_delta: float = field(
         default=0.0,
@@ -253,6 +277,9 @@ class TrainingOptions:
     save_interval: int = field(
         default=10_000,
         metadata={"help": "Save checkpoints and run evaluation each N steps"})
+    permanent_save_interval: int = field(
+        default=50_000,
+        metadata={"help": "Permanently save checkpoints (not deleted) at this interval"})
     add_timestamp: bool = field(
         default=True,
         metadata={"help": "Add timestamp to save_dir to distinguish different runs."})

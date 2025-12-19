@@ -123,3 +123,11 @@ pretrained_models/
 *.prof
 *.lprof
 *.prof.txt
+dataset/inv_rand_proj_hot3d_full.npy
+dataset/file_names_hot3d.txt
+dataset/hot3d_opt.txt
+dataset/inv_rand_proj_hot3d_grasp.npy
+dataset/rand_proj_hot3d_full.npy
+dataset/rand_proj_hot3d_grasp.npy
+dataset/HOT3D_HANDS/pipeline_status.json
+dataset/HOT3D_HANDS/preprocess_log.json

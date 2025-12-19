@@ -13,7 +13,7 @@ class _motion(ModelOptions, DataOptions, DiffusionOptions, TrainingOptions,
     grad_clip: float = 1.
     avg_model_beta: float = 0.9999
     save_interval: int = 10_000
-    num_steps: int = 400_000
+    num_steps: int = 200_000
 
     # Evaluation during training
     eval_during_training: bool = False
@@ -36,7 +36,7 @@ class _traj(ModelOptions, DataOptions, DiffusionOptions, TrainingOptions,
     avg_model_beta: float = 0.9999
     batch_size: int = 64
     save_interval: int = 10_000
-    num_steps: int = 400_000
+    num_steps: int = 200_000
 
     # Evaluation during training
     eval_during_training: bool = False

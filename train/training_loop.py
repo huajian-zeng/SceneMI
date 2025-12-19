@@ -25,6 +25,12 @@ from torch import nn
 # Imports for evaluation during training
 from data_loaders.get_data import DatasetConfig, get_dataset_loader
 from scipy.spatial.distance import pdist
+from eval.metrics.evaluate_statistical_metrics import (
+    calculate_frechet_distance,
+    calculate_activation_statistics,
+)
+from eval.metrics.kid import calculate_kid
+from eval.metrics.diversity import calculate_diversity
 
 
 class TrainLoop:
@@ -47,6 +53,7 @@ class TrainLoop:
         self.lr = args.lr
         self.log_interval = args.log_interval
         self.save_interval = args.save_interval
+        self.permanent_save_interval = getattr(args, 'permanent_save_interval', 50000)
         self.resume_checkpoint = args.resume_checkpoint
 
         self.use_fp16 = args.use_fp16  # deprecating this option
@@ -437,9 +444,71 @@ class TrainLoop:
             f.write(f'metric: {self.early_stop_metric}\n')
             f.write(f'value: {self.best_metric}\n')
 
+    def _compute_validation_loss(self, model_for_eval):
+        """
+        Compute validation loss on the entire test set.
+
+        Args:
+            model_for_eval: Model to use for evaluation
+
+        Returns:
+            Dictionary of loss values
+        """
+        loss_all = {}
+        num_batches = 0
+
+        for motion_gt, cond in tqdm(self.eval_data_loader, desc='Computing val loss'):
+            # Move data to device
+            motion_gt = motion_gt.to(self.device)
+            cond['y'] = {
+                key: val.to(self.device) if torch.is_tensor(val) else val
+                for key, val in cond['y'].items()
+            }
+
+            # For FlowMatching, time is sampled internally; for DDPM, use uniform sampling
+            if self.is_flow_matching:
+                t = None
+            else:
+                t = torch.randint(
+                    0, self.diffusion.num_timesteps, (motion_gt.shape[0],),
+                    device=self.device
+                )
+
+            # Compute loss
+            if self.is_flow_matching:
+                losses = self.diffusion.training_losses(
+                    model_for_eval,
+                    motion_gt,
+                    model_kwargs=cond
+                )
+            else:
+                losses = self.diffusion.training_losses(
+                    model_for_eval,
+                    motion_gt,
+                    t,
+                    model_kwargs=cond,
+                    dataset=self.data.dataset
+                )
+
+            # Accumulate losses
+            for k, v in losses.items():
+                if k not in loss_all:
+                    loss_all[k] = []
+                loss_all[k].append(v.mean().item())
+
+            num_batches += 1
+
+        # Average losses
+        val_losses = {f'val_{k}': np.mean(v) for k, v in loss_all.items()}
+        return val_losses
+
     def _run_evaluation(self):
         """
-        Generate samples and compute evaluation metrics.
+        Compute evaluation metrics during training.
+
+        By default (eval_full_metrics=False): Only compute validation loss (fast)
+        With eval_full_metrics=True: Also compute FID, KID, diversity (slow, requires sampling)
+
         Returns a dictionary of metric names to values.
         """
         eval_metrics = {}
@@ -449,24 +518,40 @@ class TrainLoop:
             self.args.avg_model_beta > 0 and self.model_avg is not None
         ) else self.model
 
-        # Number of samples to generate for evaluation
-        num_eval_samples = min(
-            getattr(self.args, 'eval_num_samples', 32),
-            len(self.eval_data_loader.dataset)
-        )
+        # Step 1: Always compute validation loss (fast)
+        print('Computing validation loss...')
+        val_losses = self._compute_validation_loss(model_for_eval)
+        eval_metrics.update(val_losses)
+
+        # Check if we should compute full metrics (FID/KID)
+        eval_full_metrics = getattr(self.args, 'eval_full_metrics', False)
+        if not eval_full_metrics:
+            print('Skipping FID/KID computation (use --eval_full_metrics to enable)')
+            return eval_metrics
+
+        # Step 2: Generate samples and compute generation metrics (slow)
+        print('Computing full metrics (FID/KID/diversity)...')
+
+        # Determine number of samples: -1 means use all samples
+        eval_num_samples = getattr(self.args, 'eval_num_samples', -1)
+        total_samples = len(self.eval_data_loader.dataset)
+
+        if eval_num_samples == -1:
+            num_eval_samples = total_samples
+        else:
+            num_eval_samples = min(eval_num_samples, total_samples)
+
         num_batches = (num_eval_samples + self.args.eval_batch_size - 1) // self.args.eval_batch_size
+        print(f'Generating samples: {num_eval_samples} samples ({num_batches} batches)')
 
         all_samples = []
         all_gt = []
         all_lengths = []
-
-        eval_iter = iter(self.eval_data_loader)
+        batch_count = 0
 
         with torch.no_grad():
-            for batch_idx in range(min(num_batches, len(self.eval_data_loader))):
-                try:
-                    motion_gt, cond = next(eval_iter)
-                except StopIteration:
+            for motion_gt, cond in tqdm(self.eval_data_loader, desc='Generating samples', total=num_batches):
+                if batch_count >= num_batches:
                     break
 
                 # Move data to device
@@ -487,7 +572,6 @@ class TrainLoop:
 
                 # Generate samples - different interface for FlowMatching vs DDPM
                 if self.is_flow_matching:
-                    # FlowMatching: simplified interface
                     sample = self.diffusion.p_sample_loop(
                         model_for_eval,
                         (batch_size, model_for_eval.njoints, model_for_eval.nfeats, n_frames),
@@ -496,7 +580,6 @@ class TrainLoop:
                         progress=False,
                     )
                 else:
-                    # DDPM interface
                     sample = self.diffusion.p_sample_loop(
                         model_for_eval,
                         (batch_size, model_for_eval.njoints, model_for_eval.nfeats, n_frames),
@@ -513,65 +596,90 @@ class TrainLoop:
 
                 # Handle sample output format
                 if isinstance(sample, list):
-                    sample = sample[-1]  # Take final sample
+                    sample = sample[-1]
 
                 all_samples.append(sample.cpu().numpy())
                 all_gt.append(motion_gt.cpu().numpy())
                 all_lengths.append(cond['y'].get('lengths', torch.tensor([n_frames] * batch_size)).cpu().numpy())
 
+                batch_count += 1
+
         if len(all_samples) == 0:
-            return {'eval_error': 1.0}
+            eval_metrics['eval_error'] = 1.0
+            return eval_metrics
 
         # Concatenate all samples
         all_samples = np.concatenate(all_samples, axis=0)
         all_gt = np.concatenate(all_gt, axis=0)
         all_lengths = np.concatenate(all_lengths, axis=0)
 
-        # Compute metrics
-        # 1. MSE between generated and ground truth (in normalized space)
+        print(f'Generated {all_samples.shape[0]} samples, computing metrics...')
+
+        # Step 3: Flatten features for FID/KID computation
+        batch_size = all_samples.shape[0]
+        samples_flat = all_samples.reshape(batch_size, -1)
+        gt_flat = all_gt.reshape(batch_size, -1)
+
+        # Convert to torch tensors
+        samples_tensor = torch.from_numpy(samples_flat).float()
+        gt_tensor = torch.from_numpy(gt_flat).float()
+
+        # Step 4: Compute FID
+        print('Computing FID...')
+        try:
+            mu_gen, sigma_gen = calculate_activation_statistics(samples_tensor)
+            mu_gt, sigma_gt = calculate_activation_statistics(gt_tensor)
+            fid = calculate_frechet_distance(mu_gen, sigma_gen, mu_gt, sigma_gt)
+            eval_metrics['fid'] = fid
+        except Exception as e:
+            print(f'Warning: FID computation failed: {e}')
+            eval_metrics['fid'] = float('nan')
+
+        # Step 5: Compute KID
+        print('Computing KID...')
+        try:
+            kid_mean, kid_std = calculate_kid(gt_flat, samples_flat)
+            eval_metrics['kid_mean'] = kid_mean
+            eval_metrics['kid_std'] = kid_std
+        except Exception as e:
+            print(f'Warning: KID computation failed: {e}')
+            eval_metrics['kid_mean'] = float('nan')
+            eval_metrics['kid_std'] = float('nan')
+
+        # Step 6: Compute MSE
         mse = np.mean((all_samples - all_gt) ** 2)
         eval_metrics['mse'] = mse
 
-        # 2. Diversity: average pairwise distance between generated samples
-        # Flatten samples for diversity calculation
-        num_samples = min(all_samples.shape[0], 100)  # Limit for speed
-        samples_flat = all_samples[:num_samples].reshape(num_samples, -1)
+        # Step 7: Compute diversity
+        print('Computing diversity...')
+        try:
+            gen_diversity = calculate_diversity(samples_tensor)
+            gt_diversity = calculate_diversity(gt_tensor)
+            eval_metrics['diversity_gen'] = gen_diversity.item() if torch.is_tensor(gen_diversity) else gen_diversity
+            eval_metrics['diversity_gt'] = gt_diversity.item() if torch.is_tensor(gt_diversity) else gt_diversity
+        except Exception as e:
+            print(f'Warning: Diversity computation failed: {e}')
 
-        if num_samples > 1:
-            pairwise_distances = pdist(samples_flat, metric='euclidean')
-            diversity = np.mean(pairwise_distances)
-            eval_metrics['diversity'] = diversity
-
-        # 3. Per-frame variance (higher = more diverse motion)
-        frame_variance = np.mean(np.var(all_samples, axis=0))
-        eval_metrics['frame_variance'] = frame_variance
-
-        # 4. Trajectory smoothness (lower = smoother)
-        # Compute velocity and acceleration norms
-        velocities = np.diff(all_samples, axis=-1)  # Along time dimension
+        # Step 8: Compute smoothness
+        velocities = np.diff(all_samples, axis=-1)
         accelerations = np.diff(velocities, axis=-1)
         smoothness = np.mean(np.abs(accelerations))
         eval_metrics['smoothness'] = smoothness
 
-        # 5. GT comparison metrics
-        # Correlation with ground truth
-        samples_flat_all = all_samples.reshape(all_samples.shape[0], -1)
-        gt_flat_all = all_gt.reshape(all_gt.shape[0], -1)
+        # Step 9: Compute GT correlation
         correlations = []
-        for i in range(min(len(samples_flat_all), len(gt_flat_all))):
-            corr = np.corrcoef(samples_flat_all[i], gt_flat_all[i])[0, 1]
+        samples_flat_full = all_samples.reshape(all_samples.shape[0], -1)
+        gt_flat_full = all_gt.reshape(all_gt.shape[0], -1)
+        for i in range(min(len(samples_flat_full), len(gt_flat_full), 100)):
+            corr = np.corrcoef(samples_flat_full[i], gt_flat_full[i])[0, 1]
             if not np.isnan(corr):
                 correlations.append(corr)
         if correlations:
             eval_metrics['gt_correlation'] = np.mean(correlations)
 
-        # 6. Combined metric: mse / (gt_correlation + eps)
-        # Lower is better: want low MSE AND high correlation
+        # Step 10: Combined metric
         if 'gt_correlation' in eval_metrics and eval_metrics['gt_correlation'] > 0:
-            # Normalize MSE to similar scale as correlation (0-1 range typically)
-            # Use log(1 + mse) to handle large MSE values
             mse_normalized = np.log1p(eval_metrics['mse'])
-            # Combined: lower is better (low MSE, high correlation)
             eval_metrics['mse_corr_combined'] = mse_normalized / (eval_metrics['gt_correlation'] + 1e-6)
 
         return eval_metrics
@@ -737,7 +845,14 @@ class TrainLoop:
             torch.save(opt_state, f)
 
         # Track and cleanup old checkpoints (keep only last 1)
-        self.recent_checkpoints.append((model_path, opt_path))
+        # But preserve checkpoints at permanent_save_interval (e.g., every 50000 steps)
+        current_step = self.step + self.resume_step
+        is_permanent = (current_step % self.permanent_save_interval == 0)
+
+        if not is_permanent:
+            # Only add to recent_checkpoints if not a permanent checkpoint
+            self.recent_checkpoints.append((model_path, opt_path))
+
         while len(self.recent_checkpoints) > 1:
             old_model_path, old_opt_path = self.recent_checkpoints.pop(0)
             # Only delete if not the best model

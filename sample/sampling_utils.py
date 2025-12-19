@@ -13,6 +13,14 @@ from data_loaders.get_data import DatasetConfig, get_dataset_loader
 from data_loaders.humanml.utils.data_utils import OBJECT_LIST_NEW, REPRESENTATION_IDCS
 from utils.output_util import recover_from_ric
 
+# FID/KID metrics imports
+from eval.metrics.evaluate_statistical_metrics import (
+    calculate_frechet_distance,
+    calculate_activation_statistics,
+)
+from eval.metrics.kid import calculate_kid
+from eval.metrics.diversity import calculate_diversity
+
 
 # Metrics metadata: (arrow, unit, full_name)
 # arrow: down = lower is better, up = higher is better
@@ -40,6 +48,18 @@ METRICS_INFO = {
 
     # Diversity
     'od': ('up', '', 'Overall Diversity'),
+
+    # Distribution metrics (FID/KID)
+    'fid': ('down', '', 'Frechet Inception Distance'),
+    'kid_mean': ('down', '', 'Kernel Inception Distance (mean)'),
+    'kid_std': ('down', '', 'Kernel Inception Distance (std)'),
+    'diversity_gen': ('up', '', 'Generated Diversity'),
+    'diversity_gt': ('up', '', 'Ground Truth Diversity'),
+
+    # Inference time metrics
+    'inference_time_avg': ('down', 's', 'Avg Inference Time per Sample'),
+    'inference_time_std': ('down', 's', 'Std Inference Time per Sample'),
+    'throughput': ('up', 'samples/s', 'Throughput'),
 }
 
 
@@ -351,17 +371,60 @@ def sample_flow_matching(
     model_kwargs: Dict,
     cond_fn=None,
     use_guidance: bool = False,
+    ode_kwargs: Dict = None,
 ) -> torch.Tensor:
-    """Run Flow Matching or FlowMotion sampling.
+    """Run Flow Matching, FlowMotion, SmoothFlow, or MotionFM sampling.
 
-    Automatically detects FlowMotion vs standard FlowMatching.
+    Automatically detects the diffusion type and uses appropriate interface.
 
-    Note: cond_fn is accepted for compatibility but not applied yet.
+    Args:
+        model: The model to sample from
+        diffusion: FlowMatching, FlowMotion, SmoothFlow, or MotionFM instance
+        shape: Shape of samples to generate
+        model_kwargs: Model conditioning kwargs
+        cond_fn: Optional conditioning function (for compatibility)
+        use_guidance: Whether to use guidance (FlowMotion/SmoothFlow only)
+        ode_kwargs: ODE solver configuration (MotionFM only)
+
+    Returns:
+        List of generated samples
     """
-    # Check if this is FlowMotion (has use_guidance parameter)
-    is_flowmotion = hasattr(diffusion, 'get_velocity_from_x1')
+    # Check diffusion type
+    is_smoothflow = hasattr(diffusion, 'get_velocity_for_sampling')  # SmoothFlow has separate train/sample velocity
+    is_flowmotion = hasattr(diffusion, 'get_velocity_from_x1') and not is_smoothflow
+    is_motionfm = hasattr(diffusion, 'sample_euler_replacement_edit_till')
 
-    if is_flowmotion:
+    if is_motionfm:
+        # MotionFM: full motionfm implementation with ODE solvers
+        if ode_kwargs is None:
+            ode_kwargs = {
+                "method": "euler_raw",
+                "step_size": 0.02,  # 50 steps
+                "rtol": 1e-5,
+                "atol": 1e-5,
+                "return_x_est": False,
+            }
+        sample = diffusion.p_sample_loop(
+            model=model,
+            shape=shape,
+            noise=None,
+            ode_kwargs=ode_kwargs,
+            model_kwargs=model_kwargs,
+            progress=True,
+            cond_fn=cond_fn,
+        )
+    elif is_smoothflow:
+        # SmoothFlow: JiT-style, use Heun sampler (matches ACMDM-JiT myheun2)
+        # Heun for all steps except last one (Euler), NO clipping during sampling
+        sample = diffusion.p_sample_loop_heun(
+            model=model,
+            shape=shape,
+            noise=None,
+            model_kwargs=model_kwargs,
+            progress=True,
+            use_guidance=use_guidance,
+        )
+    elif is_flowmotion:
         # FlowMotion: use the extended interface
         sample = diffusion.p_sample_loop(
             model=model,
@@ -387,6 +450,69 @@ def sample_flow_matching(
     if isinstance(sample, list):
         return sample
     return [sample]
+
+
+def compute_distribution_metrics(
+    generated_motions: np.ndarray,
+    gt_motions: np.ndarray,
+) -> Dict[str, float]:
+    """Compute FID, KID, and diversity metrics between generated and GT motions.
+
+    Args:
+        generated_motions: Generated motion samples [N, ...]
+        gt_motions: Ground truth motion samples [M, ...]
+
+    Returns:
+        Dictionary with fid, kid_mean, kid_std, diversity_gen, diversity_gt
+    """
+    metrics = {}
+
+    # Flatten motions to feature vectors
+    n_gen = generated_motions.shape[0]
+    n_gt = gt_motions.shape[0]
+
+    gen_flat = generated_motions.reshape(n_gen, -1)
+    gt_flat = gt_motions.reshape(n_gt, -1)
+
+    # Convert to torch tensors
+    gen_tensor = torch.from_numpy(gen_flat).float()
+    gt_tensor = torch.from_numpy(gt_flat).float()
+
+    # Compute FID
+    print('Computing FID...')
+    try:
+        mu_gen, sigma_gen = calculate_activation_statistics(gen_tensor)
+        mu_gt, sigma_gt = calculate_activation_statistics(gt_tensor)
+        fid = calculate_frechet_distance(mu_gen, sigma_gen, mu_gt, sigma_gt)
+        metrics['fid'] = float(fid)
+    except Exception as e:
+        print(f'Warning: FID computation failed: {e}')
+        metrics['fid'] = float('nan')
+
+    # Compute KID
+    print('Computing KID...')
+    try:
+        kid_mean, kid_std = calculate_kid(gt_flat, gen_flat)
+        metrics['kid_mean'] = float(kid_mean)
+        metrics['kid_std'] = float(kid_std)
+    except Exception as e:
+        print(f'Warning: KID computation failed: {e}')
+        metrics['kid_mean'] = float('nan')
+        metrics['kid_std'] = float('nan')
+
+    # Compute diversity
+    print('Computing diversity...')
+    try:
+        gen_diversity = calculate_diversity(gen_tensor)
+        gt_diversity = calculate_diversity(gt_tensor)
+        metrics['diversity_gen'] = float(gen_diversity.item()) if torch.is_tensor(gen_diversity) else float(gen_diversity)
+        metrics['diversity_gt'] = float(gt_diversity.item()) if torch.is_tensor(gt_diversity) else float(gt_diversity)
+    except Exception as e:
+        print(f'Warning: Diversity computation failed: {e}')
+        metrics['diversity_gen'] = float('nan')
+        metrics['diversity_gt'] = float('nan')
+
+    return metrics
 
 
 def postprocess_motion(cur_motions_pose_space: np.ndarray) -> np.ndarray:
@@ -418,8 +544,25 @@ def save_results(
     args,
     n_frames_post: int,
     overall_diversity: float,
+    inference_times: List[float] = None,
+    all_gt_motions: np.ndarray = None,
 ):
-    """Save sampling results to files."""
+    """Save sampling results to files.
+
+    Args:
+        out_path: Output directory path
+        all_motions: Generated motions [N, ...]
+        all_text: List of text prompts
+        all_lengths: Motion lengths
+        all_data_id: Data IDs
+        all_gt_kf: Ground truth keyframes
+        metrics: Dictionary of metrics lists
+        args: Arguments
+        n_frames_post: Number of frames
+        overall_diversity: Overall diversity score
+        inference_times: List of inference times per sample
+        all_gt_motions: Ground truth motions for FID/KID computation [M, ...]
+    """
     result_file = f'results_{args.gen_split}_{args.split_set}.npy'
     npy_path = os.path.join(out_path, result_file)
 
@@ -437,11 +580,27 @@ def save_results(
         'od': overall_diversity,
     }
 
+    # Add inference time metrics
+    if inference_times:
+        results['inference_times'] = inference_times
+        results['inference_time_avg'] = np.mean(inference_times)
+        results['inference_time_std'] = np.std(inference_times)
+        results['throughput'] = 1.0 / np.mean(inference_times) if np.mean(inference_times) > 0 else 0.0
+
     # Add metrics with means
     for key, value in metrics.items():
         results[key] = value
         if value and key not in ['od']:
             results[f'{key}_mean'] = np.mean(value)
+
+    # Compute FID/KID if GT motions are provided and eval_entire_set is enabled
+    dist_metrics = {}
+    if all_gt_motions is not None and len(all_gt_motions) > 0 and getattr(args, 'eval_entire_set', False):
+        print("\n" + "=" * 60)
+        print("Computing distribution metrics (FID/KID)...")
+        print("=" * 60)
+        dist_metrics = compute_distribution_metrics(all_motions, all_gt_motions)
+        results.update(dist_metrics)
 
     np.save(npy_path, results)
 
@@ -456,6 +615,15 @@ def save_results(
     for key, value in metrics.items():
         if value:
             mean_values[key] = np.mean(value)
+
+    # Add distribution metrics
+    mean_values.update(dist_metrics)
+
+    # Add inference time to mean values
+    if inference_times:
+        mean_values['inference_time_avg'] = np.mean(inference_times)
+        mean_values['inference_time_std'] = np.std(inference_times)
+        mean_values['throughput'] = 1.0 / np.mean(inference_times) if np.mean(inference_times) > 0 else 0.0
 
     # Save scores (with metadata)
     with open(npy_path.replace('.npy', '_scores.txt'), 'w') as fw:

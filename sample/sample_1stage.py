@@ -23,6 +23,7 @@ Examples:
         --num_samples 16 --guidance_param 2.5 --physics_metrics
 """
 import os
+import time
 import numpy as np
 import torch
 
@@ -64,6 +65,12 @@ def main():
     is_flow_matching = getattr(args, 'use_flow_matching', False)
     if is_flow_matching:
         print("##### Mode: Flow Matching #####")
+        # Allow overriding num_sampling_steps at sampling time
+        override_steps = getattr(args, 'override_sampling_steps', 0)
+        if override_steps > 0:
+            print(f"##### Overriding sampling steps: {args.num_sampling_steps} -> {override_steps} #####")
+            args.num_sampling_steps = override_steps
+        print(f"##### Sampling Steps: {args.num_sampling_steps} #####")
     else:
         print("##### Mode: DDPM Diffusion #####")
     print(f"##### Guidance Mode: {args.guidance} #####")
@@ -110,6 +117,7 @@ def main():
     all_motions = []
     all_motions_downsampled = []
     all_gt_kf = []
+    all_gt_motions = []  # For FID/KID computation
     all_lengths = []
     all_data_id = []
     all_text = []
@@ -124,10 +132,14 @@ def main():
         'acc_glob_pos': [], 'acc_loc_pos': [], 'acc_glob_rot': [], 'acc_loc_rot': [],
     }
 
+    # Inference time tracking (excludes model loading time)
+    inference_times = []
+
     for rep_i in range(num_reps):
         print(f"REP {rep_i}")
         print("Creating model and diffusion...")
         model, diffusion = create_model_and_diffusion(args, data)
+        print(f"Diffusion type: {type(diffusion).__name__}")
 
         # Load checkpoint
         print(f"Loading checkpoints from [{args.model_path}]...")
@@ -213,12 +225,37 @@ def main():
             # Sample based on diffusion type
             shape = (args.batch_size, model.njoints, model.nfeats, n_frames_post)
 
+            # Start timing (excludes model loading, only measures inference)
+            torch.cuda.synchronize() if torch.cuda.is_available() else None
+            inference_start_time = time.time()
+
             if is_flow_matching:
+                # Build ode_kwargs for MotionFM if applicable
+                ode_kwargs = None
+                if getattr(args, 'use_motionfm', False):
+                    num_steps = getattr(args, 'num_sampling_steps', 50)
+                    ode_kwargs = {
+                        "method": getattr(args, 'ode_method', 'euler_raw'),
+                        "step_size": 1.0 / num_steps,
+                        "rtol": getattr(args, 'ode_rtol', 1e-5),
+                        "atol": getattr(args, 'ode_atol', 1e-5),
+                        "return_x_est": False,
+                    }
                 sample = sample_flow_matching(
-                    model, diffusion, shape, model_kwargs, cond_fn=None)
+                    model, diffusion, shape, model_kwargs,
+                    cond_fn=None, ode_kwargs=ode_kwargs)
             else:
                 sample = sample_ddpm(
                     model, diffusion, shape, model_kwargs, args, cond_fn=None)
+
+            # End timing
+            torch.cuda.synchronize() if torch.cuda.is_available() else None
+            inference_end_time = time.time()
+            batch_inference_time = inference_end_time - inference_start_time
+            per_sample_time = batch_inference_time / args.batch_size
+            inference_times.append(per_sample_time)
+            print(f"Inference time for this batch: {batch_inference_time:.4f}s "
+                  f"({per_sample_time:.4f}s per sample)")
 
             # Process sample
             gen_eff_len = min(sample[0].shape[-1], n_frames_post)
@@ -270,12 +307,17 @@ def main():
 
             all_gt_kf.extend(motion_gt_kf.swapaxes(2, 3))
 
+            # Collect GT motions for FID/KID computation
+            # motion_gt shape: [B, 1, D, T] -> [B, 1, T, D]
+            all_gt_motions.extend(motion_gt.swapaxes(2, 3).cpu().numpy())
+
     # Finalize results
     total_num_samples = args.num_samples * num_reps * args.num_repetitions
 
     all_motions = np.concatenate(all_motions, axis=0)
     all_motions_downsampled = np.array(all_motions_downsampled) if all_motions_downsampled else np.array([])
     all_gt_kf = np.concatenate(all_gt_kf, axis=0) if all_gt_kf else np.array([])
+    all_gt_motions = np.concatenate(all_gt_motions, axis=0) if all_gt_motions else np.array([])
 
     all_motions = all_motions[-total_num_samples:]
     if len(all_gt_kf) > 0:
@@ -290,10 +332,30 @@ def main():
     else:
         overall_diversity = 0.0
 
-    # Save results
+    # Compute inference time statistics
+    if inference_times:
+        avg_inference_time = np.mean(inference_times)
+        std_inference_time = np.std(inference_times)
+        total_inference_time = sum(inference_times) * args.batch_size
+        print("\n" + "=" * 60)
+        print("INFERENCE TIME STATISTICS")
+        print("=" * 60)
+        print(f"Total samples generated: {total_num_samples}")
+        print(f"Total inference time: {total_inference_time:.4f}s")
+        print(f"Average time per sample: {avg_inference_time:.4f}s")
+        print(f"Std time per sample: {std_inference_time:.4f}s")
+        print(f"Throughput: {1.0 / avg_inference_time:.2f} samples/s")
+        print("=" * 60)
+    else:
+        avg_inference_time = 0.0
+        std_inference_time = 0.0
+
+    # Save results (including timing metrics and FID/KID)
     save_results(
         out_path, all_motions, all_text, all_lengths, all_data_id,
-        all_gt_kf, metrics, args, n_frames_post, overall_diversity)
+        all_gt_kf, metrics, args, n_frames_post, overall_diversity,
+        inference_times=inference_times,
+        all_gt_motions=all_gt_motions)
 
     abs_path = os.path.abspath(out_path)
     print(f'[Done] Results are at [{abs_path}]')
