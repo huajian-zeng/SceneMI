@@ -36,12 +36,6 @@ class DiffusionOptions:
     use_flow_matching: bool = field(
         default=False,
         metadata={"help": "Use Flow Matching instead of DDPM"})
-    use_flowmotion: bool = field(
-        default=False,
-        metadata={"help": "Use FlowMotion (x1 target prediction) instead of velocity prediction"})
-    use_motionfm: bool = field(
-        default=False,
-        metadata={"help": "Use MotionFM (full motionfm implementation with ODE solvers)"})
     use_smoothflow: bool = field(
         default=False,
         metadata={"help": "Use SmoothFlow (JiT-style x-pred + v-loss, no clipping at sampling)"})

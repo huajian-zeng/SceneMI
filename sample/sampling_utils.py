@@ -371,49 +371,26 @@ def sample_flow_matching(
     model_kwargs: Dict,
     cond_fn=None,
     use_guidance: bool = False,
-    ode_kwargs: Dict = None,
 ) -> torch.Tensor:
-    """Run Flow Matching, FlowMotion, SmoothFlow, or MotionFM sampling.
+    """Run Flow Matching or SmoothFlow sampling.
 
     Automatically detects the diffusion type and uses appropriate interface.
 
     Args:
         model: The model to sample from
-        diffusion: FlowMatching, FlowMotion, SmoothFlow, or MotionFM instance
+        diffusion: FlowMatching or SmoothFlow instance
         shape: Shape of samples to generate
         model_kwargs: Model conditioning kwargs
         cond_fn: Optional conditioning function (for compatibility)
-        use_guidance: Whether to use guidance (FlowMotion/SmoothFlow only)
-        ode_kwargs: ODE solver configuration (MotionFM only)
+        use_guidance: Whether to use guidance (SmoothFlow only)
 
     Returns:
         List of generated samples
     """
     # Check diffusion type
     is_smoothflow = hasattr(diffusion, 'get_velocity_for_sampling')  # SmoothFlow has separate train/sample velocity
-    is_flowmotion = hasattr(diffusion, 'get_velocity_from_x1') and not is_smoothflow
-    is_motionfm = hasattr(diffusion, 'sample_euler_replacement_edit_till')
 
-    if is_motionfm:
-        # MotionFM: full motionfm implementation with ODE solvers
-        if ode_kwargs is None:
-            ode_kwargs = {
-                "method": "euler_raw",
-                "step_size": 0.02,  # 50 steps
-                "rtol": 1e-5,
-                "atol": 1e-5,
-                "return_x_est": False,
-            }
-        sample = diffusion.p_sample_loop(
-            model=model,
-            shape=shape,
-            noise=None,
-            ode_kwargs=ode_kwargs,
-            model_kwargs=model_kwargs,
-            progress=True,
-            cond_fn=cond_fn,
-        )
-    elif is_smoothflow:
+    if is_smoothflow:
         # SmoothFlow: JiT-style, use Heun sampler (matches ACMDM-JiT myheun2)
         # Heun for all steps except last one (Euler), NO clipping during sampling
         sample = diffusion.p_sample_loop_heun(
@@ -422,17 +399,6 @@ def sample_flow_matching(
             noise=None,
             model_kwargs=model_kwargs,
             progress=True,
-            use_guidance=use_guidance,
-        )
-    elif is_flowmotion:
-        # FlowMotion: use the extended interface
-        sample = diffusion.p_sample_loop(
-            model=model,
-            shape=shape,
-            noise=None,
-            model_kwargs=model_kwargs,
-            progress=True,
-            cond_fn=cond_fn,
             use_guidance=use_guidance,
         )
     else:

@@ -1,6 +1,6 @@
 """Flow Matching for DiffH2O
 
-Based on motionfm implementation with straight-line path formulation.
+Implements straight-line path formulation for flow matching.
 Supports text conditioning via model_kwargs (same as DDPM).
 
 Flow Matching uses straight-line interpolation between noise (x0) and data (x1):
@@ -9,7 +9,7 @@ Flow Matching uses straight-line interpolation between noise (x0) and data (x1):
 The model learns to predict the constant velocity field:
     v = x1 - (1 - sigma_min) * x0
 
-Time convention (motionfm):
+Time convention:
     - t in [0, 1] where t=0 is pure noise, t=1 is clean data
     - Sampling integrates from t=0 to t=1
 

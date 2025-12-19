@@ -3,7 +3,7 @@
 Based on the JiT paper "Back to Basics: Let Denoising Generative Models Denoise"
 and the blog post "JiT for Motion Diffusion Models".
 
-Key differences from standard FlowMotion:
+Key differences from standard Flow Matching:
 1. x-prediction with v-loss (not x-loss)
 2. Logit-normal time sampling instead of uniform
 3. Clipping (1-t) during training only (tau=0.05)
@@ -42,7 +42,7 @@ class SmoothFlow:
     """JiT-style Flow Matching for jitter-free motion generation.
 
     Key features:
-    - Model predicts clean data x1 (like FlowMotion)
+    - Model predicts clean data x1
     - Loss is computed in velocity space (JiT's key insight)
     - Logit-normal time sampling avoids t near 1
     - Clipping only during training, NOT during sampling
@@ -211,7 +211,7 @@ class SmoothFlow:
     ) -> Dict[str, torch.Tensor]:
         """Compute JiT-style training loss: x-prediction with v-loss.
 
-        Key difference from FlowMotion:
+        Key difference from standard Flow Matching:
         - Model still predicts x1 (clean data)
         - But loss is computed on velocity, not x1 directly
         - This makes the model more accurate at high t values

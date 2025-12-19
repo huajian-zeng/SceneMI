@@ -210,7 +210,6 @@ class motion_mdm_flow(_motion):
     """Basic MDM for Flow Matching experiments.
 
     Vanilla Transformer encoder without DiT modifications.
-    Same architecture as motionfm's MDM_Flow.
     """
     arch: str = 'trans_enc'
     latent_dim: int = 512

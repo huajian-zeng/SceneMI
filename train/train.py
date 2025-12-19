@@ -1,5 +1,5 @@
 """
-Unified training script supporting all configs (DDPM, Flow Matching, and FlowMotion).
+Unified training script supporting all configs (DDPM and Flow Matching).
 Supports both GRAB and HOT3D datasets.
 
 Usage:
@@ -15,9 +15,6 @@ Examples:
     python -m train.train --config diffh2o_unet_flow
     python -m train.train --config diffh2o_mdm_flow
     python -m train.train --config diffh2o_ditv3_flow
-
-    # GRAB dataset - FlowMotion (x1 target prediction, reduced jitter)
-    python -m train.train --config diffh2o_ditv3_flowmotion
 
     # HOT3D dataset
     python -m train.train --config hot3d_full

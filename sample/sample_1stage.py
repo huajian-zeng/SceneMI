@@ -1,5 +1,5 @@
 """
-Unified single-stage sampling script supporting DDPM, Flow Matching, and FlowMotion.
+Unified single-stage sampling script supporting DDPM and Flow Matching.
 Works with any model architecture (UNet, MDM, DiT).
 Config is automatically loaded from model_path/args.json.
 
@@ -14,9 +14,6 @@ Examples:
     python -m sample.sample_1stage --model_path save/diffh2o_unet_flow/model.pt
     python -m sample.sample_1stage --model_path save/diffh2o_mdm_flow/model.pt
     python -m sample.sample_1stage --model_path save/diffh2o_ditv3_flow/model.pt
-
-    # FlowMotion (auto-detected from saved args, x1 target prediction, reduced jitter)
-    python -m sample.sample_1stage --model_path save/diffh2o_ditv3_flowmotion/model.pt
 
     # With options
     python -m sample.sample_1stage --model_path save/xxx/model.pt \\
@@ -230,20 +227,9 @@ def main():
             inference_start_time = time.time()
 
             if is_flow_matching:
-                # Build ode_kwargs for MotionFM if applicable
-                ode_kwargs = None
-                if getattr(args, 'use_motionfm', False):
-                    num_steps = getattr(args, 'num_sampling_steps', 50)
-                    ode_kwargs = {
-                        "method": getattr(args, 'ode_method', 'euler_raw'),
-                        "step_size": 1.0 / num_steps,
-                        "rtol": getattr(args, 'ode_rtol', 1e-5),
-                        "atol": getattr(args, 'ode_atol', 1e-5),
-                        "return_x_est": False,
-                    }
                 sample = sample_flow_matching(
                     model, diffusion, shape, model_kwargs,
-                    cond_fn=None, ode_kwargs=ode_kwargs)
+                    cond_fn=None)
             else:
                 sample = sample_ddpm(
                     model, diffusion, shape, model_kwargs, args, cond_fn=None)

@@ -9,8 +9,6 @@ from data_loaders.humanml.data.dataset import Text2MotionDatasetV2, HumanML3D
 from diffusion import gaussian_diffusion as gd
 from diffusion.respace import DiffusionConfig, SpacedDiffusion, space_timesteps
 from diffusion.flow_matching import create_flow_matching
-from diffusion.flow_motion import create_flow_motion
-from diffusion.motionfm import create_motionfm
 from diffusion.smoothflow import create_smoothflow
 from model.mdm import MDM
 from model.mdm_dit import MDM_DiT
@@ -190,20 +188,18 @@ def create_gaussian_diffusion(args: FullModelOptions, data: DataLoader):
 
 
 def create_flow_matching_diffusion(args: FullModelOptions, data: DataLoader):
-    """Create Flow Matching, FlowMotion, SmoothFlow, or MotionFM instance.
+    """Create Flow Matching or SmoothFlow instance.
 
     Args:
         args: Model configuration
         data: Data loader (unused, for API compatibility)
 
     Returns:
-        FlowMatching, FlowMotion, SmoothFlow, or MotionFM instance
+        FlowMatching or SmoothFlow instance
     """
     del data  # unused
     num_sampling_steps = getattr(args, 'num_sampling_steps', 50)
     sigma_min = getattr(args, 'sigma_min', 1e-4)
-    use_flowmotion = getattr(args, 'use_flowmotion', False)
-    use_motionfm = getattr(args, 'use_motionfm', False)
     use_smoothflow = getattr(args, 'use_smoothflow', False)
 
     if use_smoothflow:
@@ -215,27 +211,6 @@ def create_flow_matching_diffusion(args: FullModelOptions, data: DataLoader):
             time_mu=getattr(args, 'time_mu', -0.8),
             time_sigma=getattr(args, 'time_sigma', 0.8),
             guidance_scale=getattr(args, 'guidance_scale', 2.5),
-        )
-    elif use_motionfm:
-        # MotionFM: full motionfm implementation with ODE solvers
-        return create_motionfm(
-            lambda_rcxyz=getattr(args, 'lambda_rcxyz', 0.0),
-            lambda_vel=getattr(args, 'lambda_vel', 0.0),
-            data_rep=getattr(args, 'data_rep', 'rot6d'),
-            lambda_root_vel=getattr(args, 'lambda_root_vel', 0.0),
-            lambda_vel_rcxyz=getattr(args, 'lambda_vel_rcxyz', 0.0),
-            lambda_fc=getattr(args, 'lambda_fc', 0.0),
-            sigma_min=sigma_min,
-            traj_extra_weight=getattr(args, 'traj_extra_weight', 1.0),
-            drop_redundant=getattr(args, 'drop_redundant', False),
-        )
-    elif use_flowmotion:
-        # FlowMotion: predicts x1 directly (target-predictive CFM)
-        guidance_scale = getattr(args, 'guidance_scale', 2.5)
-        return create_flow_motion(
-            num_sampling_steps=num_sampling_steps,
-            sigma_min=sigma_min,
-            guidance_scale=guidance_scale,
         )
     else:
         # Standard Flow Matching: predicts velocity

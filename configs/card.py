@@ -249,49 +249,6 @@ class diffh2o_ditv3_xl_flow(
 
 
 # ============================================================================
-# FlowMotion: Target-Predictive CFM (predicts x1 instead of velocity)
-# ============================================================================
-
-# FlowMotion with DiT backbone (same as diffh2o_ditv3_flow but uses FlowMotion)
-@dataclass
-class diffh2o_ditv3_flowmotion(
-        data.diffh2o_full_detailed,
-        model.motion_dit_concatv3,
-):
-    save_dir: str = 'save/diffh2o_ditv3_flowmotion'
-    use_flow_matching: bool = True
-    use_flowmotion: bool = True  # Use FlowMotion (x1 prediction)
-    num_sampling_steps: int = 50
-    sigma_min: float = 0.0
-    guidance_scale: float = 2.5
-
-
-# ============================================================================
-# MotionFM: Full motionfm implementation with ODE solvers and inpainting
-# ============================================================================
-
-# MotionFM with DiT backbone - full motionfm features
-@dataclass
-class diffh2o_ditv3_motionfm(
-        data.diffh2o_full_detailed,
-        model.motion_dit_concatv3,
-):
-    save_dir: str = 'save/diffh2o_ditv3_motionfm'
-    use_flow_matching: bool = True
-    use_motionfm: bool = True  # Use full MotionFM implementation
-    num_sampling_steps: int = 50
-    sigma_min: float = 1e-4
-    # Loss weights (matching motionfm defaults)
-    lambda_vel: float = 1.0
-    lambda_rcxyz: float = 0.0
-    lambda_fc: float = 0.0
-    # ODE solver settings
-    ode_method: str = 'dopri5'  # euler, dopri5, euler_raw, euler_replacement_edit_till
-    ode_rtol: float = 1e-5
-    ode_atol: float = 1e-5
-
-
-# ============================================================================
 # SmoothFlow: JiT-style x-prediction with v-loss (no clipping at sampling)
 # Based on "JiT for Motion Diffusion Models" blog
 # Key: x-pred + v-loss + logit-normal time + clip only during training
