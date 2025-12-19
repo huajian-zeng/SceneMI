@@ -11,18 +11,24 @@ Examples:
     python -m train.train --config diffh2o_full_detailed
     python -m train.train --config diffh2o_dit_full_detailed
 
-    # GRAB dataset - Flow Matching (velocity prediction)
-    python -m train.train --config diffh2o_unet_flow
-    python -m train.train --config diffh2o_mdm_flow
-    python -m train.train --config diffh2o_ditv3_flow
+    # GRAB dataset - Flow Matching
+    python -m train.train --config diffh2o_full_dit_flow
+    python -m train.train --config diffh2o_full_dit_smoothflow
 
     # HOT3D dataset
     python -m train.train --config hot3d_full
-    python -m train.train --config hot3d_full_flow
+    python -m train.train --config hot3d_full_dit_flow
+    python -m train.train --config hot3d_full_dit_smoothflow
 
-    # Grasp phase training
+    # GRAB Grasp phase training
     python -m train.train --config diffh2o_grasp
-    python -m train.train --config hot3d_grasp_flow
+    python -m train.train --config diffh2o_grasp_dit_flow
+    python -m train.train --config diffh2o_grasp_dit_smoothflow
+
+    # HOT3D Grasp phase training
+    python -m train.train --config hot3d_grasp
+    python -m train.train --config hot3d_grasp_dit_flow
+    python -m train.train --config hot3d_grasp_dit_smoothflow
 
     # With additional options
     python -m train.train --config diffh2o_mdm_flow --device 0 --batch_size 32

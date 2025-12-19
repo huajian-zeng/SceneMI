@@ -12,6 +12,7 @@ class _motion(ModelOptions, DataOptions, DiffusionOptions, TrainingOptions,
     predict_xstart: bool = True
     grad_clip: float = 1.
     avg_model_beta: float = 0.9999
+    batch_size: int = 128
     save_interval: int = 10_000
     num_steps: int = 200_000
 
@@ -34,7 +35,7 @@ class _traj(ModelOptions, DataOptions, DiffusionOptions, TrainingOptions,
     predict_xstart: bool = False
     grad_clip: float = 1.
     avg_model_beta: float = 0.9999
-    batch_size: int = 64
+    batch_size: int = 128
     save_interval: int = 10_000
     num_steps: int = 200_000
 
@@ -164,70 +165,14 @@ class _traj_dit(_traj):
     heads: int = 4
     dropout: float = 0.1
 
-
 @dataclass
-class motion_dit(_motion_dit):
-    """Standard DiT motion model."""
-    pass
+class motion_dit_prenorm(_motion_dit):
+    """Standard DiT with pre-norm (original DiT architecture).
 
-
-@dataclass
-class motion_dit_xl(_motion_dit):
-    """Large DiT motion model with more layers."""
-    layers: int = 12
-
-
-@dataclass
-class motion_dit_xxl(_motion_dit):
-    """Extra large DiT motion model."""
-    layers: int = 16
-    latent_dim: int = 768
-    ff_size: int = 1536
-    heads: int = 12
-
-
-@dataclass
-class traj_dit(_traj_dit):
-    """Standard DiT trajectory model for grasp phase."""
-    pass
-
-
-@dataclass
-class traj_dit_xl(_traj_dit):
-    """Large DiT trajectory model."""
-    layers: int = 12
-    latent_dim: int = 384
-    ff_size: int = 768
-    heads: int = 6
-
-
-# ============================================================================
-# Flow Matching Specific Model Configurations
-# ============================================================================
-
-@dataclass
-class motion_mdm_flow(_motion):
-    """Basic MDM for Flow Matching experiments.
-
-    Vanilla Transformer encoder without DiT modifications.
+    Uses DiTBlockPreNorm with AdaLN modulation before attention/FFN.
+    This matches the original DiT paper architecture.
     """
-    arch: str = 'trans_enc'
-    latent_dim: int = 512
-    ff_size: int = 1024
-    layers: int = 8
-    weight_decay: float = 0.0
-    use_fp16: bool = True
-    num_frames: int = 224
-
-
-@dataclass
-class motion_dit_concatv3(_motion_dit):
-    """DiT without skip connections for Flow Matching.
-
-    Uses DiTBlockConcatV2 with AdaLN but no skip connection
-    in the output module. Cleaner architecture for flow matching.
-    """
-    arch: str = 'dit_concatv3'
+    arch: str = 'dit_prenorm'
     latent_dim: int = 512
     ff_size: int = 1024
     layers: int = 8
@@ -235,10 +180,23 @@ class motion_dit_concatv3(_motion_dit):
 
 
 @dataclass
-class motion_dit_concatv3_xl(_motion_dit):
-    """Large DiT without skip connections."""
-    arch: str = 'dit_concatv3'
+class motion_dit_prenorm_xl(_motion_dit):
+    """Large DiT with pre-norm."""
+    arch: str = 'dit_prenorm'
     layers: int = 12
     latent_dim: int = 512
     ff_size: int = 1024
     heads: int = 8
+
+
+@dataclass
+class traj_dit_prenorm(_traj_dit):
+    """Standard DiT with pre-norm for grasp/trajectory.
+
+    Uses DiTBlockPreNorm with AdaLN modulation before attention/FFN.
+    """
+    arch: str = 'dit_prenorm'
+    latent_dim: int = 256
+    ff_size: int = 512
+    layers: int = 8
+    heads: int = 4

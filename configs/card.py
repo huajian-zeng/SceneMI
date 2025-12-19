@@ -4,8 +4,16 @@ from utils.parser_util import *
 from dataclasses import dataclass
 from configs import data, model
 
-## Grasping
-# Only hand motion prediction
+
+# ============================================================================
+# GRAB (DiffH2O) Experiment Configurations
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# Grasp Phase (Hand trajectory only)
+# ----------------------------------------------------------------------------
+
+# Grasp with UNet (DDPM)
 @dataclass
 class diffh2o_grasp(
         data.diffh2o_grasp,
@@ -13,18 +21,36 @@ class diffh2o_grasp(
 ):
     save_dir: str = 'save/diffh2o_grasp'
 
-# Grasp with Flow Matching
+# Grasp with DiT + Flow Matching
 @dataclass
-class diffh2o_grasp_flow(
+class diffh2o_grasp_dit_flow(
         data.diffh2o_grasp,
-        model.traj_unet_adagn_swx,
+        model.traj_dit_prenorm,
 ):
-    save_dir: str = 'save/diffh2o_grasp_flow'
+    save_dir: str = 'save/diffh2o_grasp_dit_flow'
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
 
-## Interaction
-# Coupled hand and object motion
+# Grasp with DiT + SmoothFlow
+@dataclass
+class diffh2o_grasp_dit_smoothflow(
+        data.diffh2o_grasp,
+        model.traj_dit_prenorm,
+):
+    save_dir: str = 'save/diffh2o_grasp_dit_smoothflow'
+    use_flow_matching: bool = True
+    use_smoothflow: bool = True
+    num_sampling_steps: int = 50
+    sigma_min: float = 0.0
+    clip_tau: float = 0.05
+    time_mu: float = -0.8
+    time_sigma: float = 0.8
+    guidance_scale: float = 2.5
+
+# ----------------------------------------------------------------------------
+# Interaction Phase (Coupled hand and object motion)
+# ----------------------------------------------------------------------------
+
 @dataclass
 class diffh2o_interaction(
         data.diffh2o_interaction,
@@ -32,7 +58,11 @@ class diffh2o_interaction(
 ):
     save_dir: str = 'save/diffh2o_interaction'
 
-### Full model simple texts (Grasp + Interaction)
+# ----------------------------------------------------------------------------
+# Full Model (Grasp + Interaction)
+# ----------------------------------------------------------------------------
+
+# Full model with UNet (DDPM) - simple text
 @dataclass
 class diffh2o_full(
         data.diffh2o_full,
@@ -40,7 +70,7 @@ class diffh2o_full(
 ):
     save_dir: str = 'save/diffh2o_full'
 
-### Full model detailed texts (Grasp + Interaction)
+# Full model with UNet (DDPM) - detailed text
 @dataclass
 class diffh2o_full_detailed(
         data.diffh2o_full_detailed,
@@ -48,77 +78,67 @@ class diffh2o_full_detailed(
 ):
     save_dir: str = 'save/diffh2o_full_detailed'
 
-### Full model detailed texts with DiT (DDPM)
+# Full model with DiT (DDPM) - detailed text
 @dataclass
 class diffh2o_dit_full_detailed(
         data.diffh2o_full_detailed,
-        model.motion_dit_concatv3,
+        model.motion_dit_prenorm,
 ):
     save_dir: str = 'save/diffh2o_dit_full_detailed'
 
-###  Baseline
+# Full model with DiT + Flow Matching
 @dataclass
-class mdm_full(
-        data.mdm_full,
-        model.motion_mdm,
-):
-    save_dir: str = 'save/mdm_full'
-
-### Flow Matching variants
-# Interaction with Flow Matching
-@dataclass
-class diffh2o_interaction_flow(
-        data.diffh2o_interaction,
-        model.motion_unet_adagn_xl,
-):
-    save_dir: str = 'save/diffh2o_interaction_flow'
-    use_flow_matching: bool = True
-    num_sampling_steps: int = 50
-
-# Full model with Flow Matching (simple text)
-@dataclass
-class diffh2o_full_flow(
-        data.diffh2o_full,
-        model.motion_unet_adagn_xl,
-):
-    save_dir: str = 'save/diffh2o_full_flow'
-    use_flow_matching: bool = True
-    num_sampling_steps: int = 50
-
-# Full model with Flow Matching (detailed text)
-@dataclass
-class diffh2o_full_detailed_flow(
+class diffh2o_full_dit_flow(
         data.diffh2o_full_detailed,
-        model.motion_unet_adagn_xl,
+        model.motion_dit_prenorm,
 ):
-    save_dir: str = 'save/diffh2o_full_detailed_flow'
+    save_dir: str = 'save/diffh2o_full_dit_flow'
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
 
-### Wrist-only 27D model
+# Full model with DiT + SmoothFlow
 @dataclass
-class diffh2o_wrist27d(
-        data.diffh2o_wrist27d,
-        model.traj_unet_adagn_swx,
+class diffh2o_full_dit_smoothflow(
+        data.diffh2o_full_detailed,
+        model.motion_dit_prenorm,
 ):
-    save_dir: str = 'save/diffh2o_wrist27d'
-
-# Wrist-only 27D with Flow Matching
-@dataclass
-class diffh2o_wrist27d_flow(
-        data.diffh2o_wrist27d,
-        model.traj_unet_adagn_swx,
-):
-    save_dir: str = 'save/diffh2o_wrist27d_flow'
+    save_dir: str = 'save/diffh2o_full_dit_smoothflow'
     use_flow_matching: bool = True
+    use_smoothflow: bool = True
     num_sampling_steps: int = 50
+    sigma_min: float = 0.0
+    clip_tau: float = 0.05
+    time_mu: float = -0.8
+    time_sigma: float = 0.8
+    guidance_scale: float = 2.5
+
+# Full model with DiT + SmoothFlow + velocity regularization
+@dataclass
+class diffh2o_full_dit_smoothflow_velreg(
+        data.diffh2o_full_detailed,
+        model.motion_dit_prenorm,
+):
+    save_dir: str = 'save/diffh2o_full_dit_smoothflow_velreg'
+    use_flow_matching: bool = True
+    use_smoothflow: bool = True
+    num_sampling_steps: int = 100
+    sigma_min: float = 0.0
+    clip_tau: float = 0.05
+    time_mu: float = -0.8
+    time_sigma: float = 0.8
+    guidance_scale: float = 2.5
+    lambda_vel: float = 0.1
 
 
 # ============================================================================
 # HOT3D Experiment Configurations
 # ============================================================================
 
-## HOT3D Grasping
+# ----------------------------------------------------------------------------
+# Grasp Phase (Hand trajectory only)
+# ----------------------------------------------------------------------------
+
+# Grasp with UNet (DDPM)
 @dataclass
 class hot3d_grasp(
         data.hot3d_grasp,
@@ -126,17 +146,36 @@ class hot3d_grasp(
 ):
     save_dir: str = 'save/hot3d_grasp'
 
-# HOT3D Grasp with Flow Matching
+# Grasp with DiT + Flow Matching
 @dataclass
-class hot3d_grasp_flow(
+class hot3d_grasp_dit_flow(
         data.hot3d_grasp,
-        model.traj_unet_adagn_swx,
+        model.traj_dit_prenorm,
 ):
-    save_dir: str = 'save/hot3d_grasp_flow'
+    save_dir: str = 'save/hot3d_grasp_dit_flow'
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
 
-## HOT3D Interaction
+# Grasp with DiT + SmoothFlow
+@dataclass
+class hot3d_grasp_dit_smoothflow(
+        data.hot3d_grasp,
+        model.traj_dit_prenorm,
+):
+    save_dir: str = 'save/hot3d_grasp_dit_smoothflow'
+    use_flow_matching: bool = True
+    use_smoothflow: bool = True
+    num_sampling_steps: int = 50
+    sigma_min: float = 0.0
+    clip_tau: float = 0.05
+    time_mu: float = -0.8
+    time_sigma: float = 0.8
+    guidance_scale: float = 2.5
+
+# ----------------------------------------------------------------------------
+# Interaction Phase (Coupled hand and object motion)
+# ----------------------------------------------------------------------------
+
 @dataclass
 class hot3d_interaction(
         data.hot3d_interaction,
@@ -144,7 +183,7 @@ class hot3d_interaction(
 ):
     save_dir: str = 'save/hot3d_interaction'
 
-# HOT3D Interaction with Flow Matching
+# Interaction with Flow Matching
 @dataclass
 class hot3d_interaction_flow(
         data.hot3d_interaction,
@@ -154,7 +193,11 @@ class hot3d_interaction_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
 
-## HOT3D Full model
+# ----------------------------------------------------------------------------
+# Full Model (Grasp + Interaction)
+# ----------------------------------------------------------------------------
+
+# Full model with UNet (DDPM)
 @dataclass
 class hot3d_full(
         data.hot3d_full,
@@ -162,129 +205,28 @@ class hot3d_full(
 ):
     save_dir: str = 'save/hot3d_full'
 
-# HOT3D Full with Flow Matching
-@dataclass
-class hot3d_full_flow(
-        data.hot3d_full,
-        model.motion_unet_adagn_xl,
-):
-    save_dir: str = 'save/hot3d_full_flow'
-    use_flow_matching: bool = True
-    num_sampling_steps: int = 50
-
-
-# ============================================================================
-# DiT + Flow Matching Experiment Configurations
-# ============================================================================
-
 # Full model with DiT + Flow Matching
 @dataclass
-class diffh2o_full_dit_flow(
-        data.diffh2o_full,
-        model.motion_dit_xl,
+class hot3d_full_dit_flow(
+        data.hot3d_full,
+        model.motion_dit_prenorm,
 ):
-    save_dir: str = 'save/diffh2o_full_dit_flow'
+    save_dir: str = 'save/hot3d_full_dit_flow'
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
 
-
-# ============================================================================
-# Flow Matching Architecture Comparison Experiments (GRAB dataset, detailed text)
-# ============================================================================
-
-# Experiment 1: UNet + Flow Matching (baseline)
+# Full model with DiT + SmoothFlow
 @dataclass
-class diffh2o_unet_flow(
-        data.diffh2o_full_detailed,
-        model.motion_unet_adagn_xl,
+class hot3d_full_dit_smoothflow(
+        data.hot3d_full,
+        model.motion_dit_prenorm,
 ):
-    save_dir: str = 'save/diffh2o_unet_flow'
-    use_flow_matching: bool = True
-    num_sampling_steps: int = 50
-
-
-# Experiment 2: Basic MDM + Flow Matching (vanilla Transformer)
-@dataclass
-class diffh2o_mdm_flow(
-        data.diffh2o_full_detailed,
-        model.motion_mdm_flow,
-):
-    save_dir: str = 'save/diffh2o_mdm_flow'
-    use_flow_matching: bool = True
-    num_sampling_steps: int = 50
-
-
-# Experiment 3: DiT (no skip connection) + Flow Matching
-@dataclass
-class diffh2o_ditv3_flow(
-        data.diffh2o_full_detailed,
-        model.motion_dit_concatv3,
-):
-    save_dir: str = 'save/diffh2o_ditv3_flow'
-    use_flow_matching: bool = True
-    num_sampling_steps: int = 50
-
-
-# DiT + Flow Matching with velocity loss (reduced jerk)
-@dataclass
-class diffh2o_ditv3_flow_smooth(
-        data.diffh2o_full_detailed,
-        model.motion_dit_concatv3,
-):
-    save_dir: str = 'save/diffh2o_ditv3_flow_smooth'
-    use_flow_matching: bool = True
-    num_sampling_steps: int = 50
-    lambda_vel: float = 1.0
-
-
-# Larger DiT variant for comparison
-@dataclass
-class diffh2o_ditv3_xl_flow(
-        data.diffh2o_full_detailed,
-        model.motion_dit_concatv3_xl,
-):
-    save_dir: str = 'save/diffh2o_ditv3_xl_flow'
-    use_flow_matching: bool = True
-    num_sampling_steps: int = 50
-
-
-# ============================================================================
-# SmoothFlow: JiT-style x-prediction with v-loss (no clipping at sampling)
-# Based on "JiT for Motion Diffusion Models" blog
-# Key: x-pred + v-loss + logit-normal time + clip only during training
-# ============================================================================
-
-# SmoothFlow with DiT backbone - JiT-style for jitter-free motion
-@dataclass
-class diffh2o_ditv3_smoothflow(
-        data.diffh2o_full_detailed,
-        model.motion_dit_concatv3,
-):
-    save_dir: str = 'save/diffh2o_ditv3_smoothflow'
-    use_flow_matching: bool = True
-    use_smoothflow: bool = True  # Use SmoothFlow (JiT-style)
-    num_sampling_steps: int = 50
-    sigma_min: float = 0.0
-    # JiT-specific settings
-    clip_tau: float = 0.05  # Clip (1-t) to this value during training
-    time_mu: float = -0.8   # Logit-normal mean (avoids t near 1)
-    time_sigma: float = 0.8 # Logit-normal std
-    guidance_scale: float = 2.5
-
-
-# SmoothFlow with temporal velocity regularization
-@dataclass
-class diffh2o_ditv3_smoothflow_velreg(
-        data.diffh2o_full_detailed,
-        model.motion_dit_concatv3,
-):
-    save_dir: str = 'save/diffh2o_ditv3_smoothflow_velreg'
+    save_dir: str = 'save/hot3d_full_dit_smoothflow'
     use_flow_matching: bool = True
     use_smoothflow: bool = True
-    num_sampling_steps: int = 100
+    num_sampling_steps: int = 50
     sigma_min: float = 0.0
     clip_tau: float = 0.05
     time_mu: float = -0.8
     time_sigma: float = 0.8
     guidance_scale: float = 2.5
-    lambda_vel: float = 0.1  # Temporal velocity regularization
