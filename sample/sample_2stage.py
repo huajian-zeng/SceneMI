@@ -97,6 +97,7 @@ def main():
     else:
         print("##### Mode: DDPM Diffusion (Two-Stage) #####")
     print(f"##### Guidance Mode: {args.guidance} #####")
+    print(f"##### Inpainting Mode: {args.inpainting} #####")
 
     args = get_template(args, guidance=args.guidance)
 
@@ -288,6 +289,7 @@ def main():
         # Inpaint with p2p
         grasp_model_kwargs['y']['inpainted_motion'] = inpaint_traj_p2p[:, :motion_gt_grasp.shape[1]].to(model_device)
         grasp_model_kwargs['y']['inpainting_mask'] = inpaint_traj_mask_p2p[:, :motion_gt_grasp.shape[1]].to(model_device)
+        grasp_model_kwargs['y']['do_inpainting'] = args.inpainting  # Control whether to do inpainting during sampling
 
         grasp_model_kwargs['y']['cond_until'] = cond_until
         grasp_model_kwargs['y']['impute_until'] = impute_until
@@ -363,6 +365,7 @@ def main():
         model_kwargs['y']['inpainted_motion'] = torch.zeros(
             (args.num_samples, data_interaction.dataset.t2m_dataset.mean.shape[0], 1, n_frames_post),
             dtype=torch.float32).to(model_device)
+        model_kwargs['y']['do_inpainting'] = args_interaction.inpainting  # Control whether to do inpainting during sampling
 
         # Inpainted motion should be in POSE SPACE (untransformed)
         # The diffusion code will handle transformation internally during inpainting

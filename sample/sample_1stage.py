@@ -114,7 +114,6 @@ def main():
     all_motions = []
     all_motions_downsampled = []
     all_gt_kf = []
-    all_gt_motions = []  # For FID/KID computation
     all_lengths = []
     all_data_id = []
     all_text = []
@@ -293,17 +292,12 @@ def main():
 
             all_gt_kf.extend(motion_gt_kf.swapaxes(2, 3))
 
-            # Collect GT motions for FID/KID computation
-            # motion_gt shape: [B, 1, D, T] -> [B, 1, T, D]
-            all_gt_motions.extend(motion_gt.swapaxes(2, 3).cpu().numpy())
-
     # Finalize results
     total_num_samples = args.num_samples * num_reps * args.num_repetitions
 
     all_motions = np.concatenate(all_motions, axis=0)
     all_motions_downsampled = np.array(all_motions_downsampled) if all_motions_downsampled else np.array([])
     all_gt_kf = np.concatenate(all_gt_kf, axis=0) if all_gt_kf else np.array([])
-    all_gt_motions = np.concatenate(all_gt_motions, axis=0) if all_gt_motions else np.array([])
 
     all_motions = all_motions[-total_num_samples:]
     if len(all_gt_kf) > 0:
@@ -336,12 +330,11 @@ def main():
         avg_inference_time = 0.0
         std_inference_time = 0.0
 
-    # Save results (including timing metrics and FID/KID)
+    # Save results
     save_results(
         out_path, all_motions, all_text, all_lengths, all_data_id,
         all_gt_kf, metrics, args, n_frames_post, overall_diversity,
-        inference_times=inference_times,
-        all_gt_motions=all_gt_motions)
+        inference_times=inference_times)
 
     abs_path = os.path.abspath(out_path)
     print(f'[Done] Results are at [{abs_path}]')

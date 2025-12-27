@@ -211,6 +211,11 @@ def create_flow_matching_diffusion(args: FullModelOptions, data: DataLoader):
             time_mu=getattr(args, 'time_mu', -0.8),
             time_sigma=getattr(args, 'time_sigma', 0.8),
             guidance_scale=getattr(args, 'guidance_scale', 2.5),
+            # Ablation flags
+            use_uniform_time=getattr(args, 'use_uniform_time', False),
+            same_clip_for_sample=getattr(args, 'same_clip_for_sample', False),
+            traj_extra_weight=getattr(args, 'traj_extra_weight', 1.0),
+            drop_redundant=getattr(args, 'drop_redundant', False),
         )
     else:
         # Standard Flow Matching: predicts velocity

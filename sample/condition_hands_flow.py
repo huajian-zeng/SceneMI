@@ -199,8 +199,10 @@ class FlowMatchingInpainter:
     Replaces masked regions with properly noised target values during sampling.
     Uses pre-sampled fixed noise for consistent trajectories.
 
-    In Flow Matching at time t:
-        x_t = (1-t)*x0 + t*noise
+    Time convention (consistent with flow_matching.py and smoothflow.py):
+        - t=0 is pure noise, t=1 is clean data
+        - Sampling integrates from t=0 to t=1
+        - OT path: x_t = t*x1 + (1-t)*noise
     """
 
     def __init__(
@@ -261,6 +263,11 @@ class FlowMatchingInpainter:
     def apply(self, x: torch.Tensor, t: float) -> torch.Tensor:
         """Apply inpainting at time t.
 
+        Time convention: t in [0, 1], t=0 is noise, t=1 is data
+        Inpainting should be active early (small t) and stop near data (large t)
+        - impute_until: apply first stage when t <= impute_until
+        - second_stage_until: apply second stage when impute_until < t <= second_stage_until
+
         Args:
             x: Current sample [bs, feat, 1, seq_len]
             t: Current time in [0, 1]
@@ -269,22 +276,26 @@ class FlowMatchingInpainter:
             Sample with inpainted regions replaced
         """
         # Determine which stage to use
-        if t >= self.impute_until:
-            target = self.inpainted_motion
-            mask = self.inpainting_mask
-            noise = self.inpaint_noise
-        elif self.second_stage_motion is not None and t >= self.second_stage_until:
+        # Check second stage first (higher threshold, finer inpainting near data)
+        if self.second_stage_motion is not None and self.impute_until < t <= self.second_stage_until:
             target = self.second_stage_motion
             mask = self.second_stage_mask if self.second_stage_mask is not None else self.inpainting_mask
             noise = self.second_stage_noise if self.second_stage_noise is not None else self.inpaint_noise
+        # First stage: coarse inpainting early in sampling
+        elif t <= self.impute_until:
+            target = self.inpainted_motion
+            mask = self.inpainting_mask
+            noise = self.inpaint_noise
         else:
             return x
 
         if target is None or mask is None:
             return x
 
-        # Compute noised target: x_t = (1-t)*x0 + t*noise
-        inpainted_x_t = (1.0 - t) * target + t * noise
+        # Compute noised target: x_t = t*x1 + (1-t)*noise
+        # At t=0 (start): inpainted_x_t = noise
+        # At t=1 (end): inpainted_x_t = target (clean)
+        inpainted_x_t = t * target + (1.0 - t) * noise
 
         # Replace masked regions
         return x * (~mask) + inpainted_x_t * mask

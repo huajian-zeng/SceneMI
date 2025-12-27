@@ -141,11 +141,9 @@ def render_sequence(
         with open(file_names_path, "r") as file:
             for line in file:
                 line = line.strip()
-                value, key = line.split(",", 1)
-                if vis_gt:
-                    id_dict[value] = key
-                else:
-                    id_dict[key] = value
+                seq_id, seq_name = line.split(",", 1)
+                # Map sequence name to sequence ID (e.g., "s1_apple_offhand_1" -> "000002")
+                id_dict[seq_name] = seq_id
 
 
     count = 0
@@ -223,11 +221,11 @@ def render_sequence(
                 )
 
             if vis_gt:
-                # Load GT motion from dataset directory
+                # Load GT motion from dataset directory using seq_id (files are named by numeric ID)
                 if dataset == 'hot3d':
                     gt_path = os.path.join('dataset/HOT3D_HANDS/diffh2o_representation_full', seq_name + '.npy')
                 else:
-                    gt_path = os.path.join('dataset/GRAB_HANDS/diffh2o_representation_full', seq_name + '.npy')
+                    gt_path = os.path.join('dataset/GRAB_HANDS/diffh2o_representation_full', seq_id + '.npy')
                 feature_vec = np.load(gt_path)
             else:
                 feature_vec = feature_vec_in.item()["motion"][

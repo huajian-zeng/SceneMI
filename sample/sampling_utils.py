@@ -13,13 +13,6 @@ from data_loaders.get_data import DatasetConfig, get_dataset_loader
 from data_loaders.humanml.utils.data_utils import OBJECT_LIST_NEW, REPRESENTATION_IDCS
 from utils.output_util import recover_from_ric
 
-# FID/KID metrics imports
-from eval.metrics.evaluate_statistical_metrics import (
-    calculate_frechet_distance,
-    calculate_activation_statistics,
-)
-from eval.metrics.kid import calculate_kid
-from eval.metrics.diversity import calculate_diversity
 
 
 # Metrics metadata: (arrow, unit, full_name)
@@ -48,13 +41,6 @@ METRICS_INFO = {
 
     # Diversity
     'od': ('up', '', 'Overall Diversity'),
-
-    # Distribution metrics (FID/KID)
-    'fid': ('down', '', 'Frechet Inception Distance'),
-    'kid_mean': ('down', '', 'Kernel Inception Distance (mean)'),
-    'kid_std': ('down', '', 'Kernel Inception Distance (std)'),
-    'diversity_gen': ('up', '', 'Generated Diversity'),
-    'diversity_gt': ('up', '', 'Ground Truth Diversity'),
 
     # Inference time metrics
     'inference_time_avg': ('down', 's', 'Avg Inference Time per Sample'),
@@ -418,69 +404,6 @@ def sample_flow_matching(
     return [sample]
 
 
-def compute_distribution_metrics(
-    generated_motions: np.ndarray,
-    gt_motions: np.ndarray,
-) -> Dict[str, float]:
-    """Compute FID, KID, and diversity metrics between generated and GT motions.
-
-    Args:
-        generated_motions: Generated motion samples [N, ...]
-        gt_motions: Ground truth motion samples [M, ...]
-
-    Returns:
-        Dictionary with fid, kid_mean, kid_std, diversity_gen, diversity_gt
-    """
-    metrics = {}
-
-    # Flatten motions to feature vectors
-    n_gen = generated_motions.shape[0]
-    n_gt = gt_motions.shape[0]
-
-    gen_flat = generated_motions.reshape(n_gen, -1)
-    gt_flat = gt_motions.reshape(n_gt, -1)
-
-    # Convert to torch tensors
-    gen_tensor = torch.from_numpy(gen_flat).float()
-    gt_tensor = torch.from_numpy(gt_flat).float()
-
-    # Compute FID
-    print('Computing FID...')
-    try:
-        mu_gen, sigma_gen = calculate_activation_statistics(gen_tensor)
-        mu_gt, sigma_gt = calculate_activation_statistics(gt_tensor)
-        fid = calculate_frechet_distance(mu_gen, sigma_gen, mu_gt, sigma_gt)
-        metrics['fid'] = float(fid)
-    except Exception as e:
-        print(f'Warning: FID computation failed: {e}')
-        metrics['fid'] = float('nan')
-
-    # Compute KID
-    print('Computing KID...')
-    try:
-        kid_mean, kid_std = calculate_kid(gt_flat, gen_flat)
-        metrics['kid_mean'] = float(kid_mean)
-        metrics['kid_std'] = float(kid_std)
-    except Exception as e:
-        print(f'Warning: KID computation failed: {e}')
-        metrics['kid_mean'] = float('nan')
-        metrics['kid_std'] = float('nan')
-
-    # Compute diversity
-    print('Computing diversity...')
-    try:
-        gen_diversity = calculate_diversity(gen_tensor)
-        gt_diversity = calculate_diversity(gt_tensor)
-        metrics['diversity_gen'] = float(gen_diversity.item()) if torch.is_tensor(gen_diversity) else float(gen_diversity)
-        metrics['diversity_gt'] = float(gt_diversity.item()) if torch.is_tensor(gt_diversity) else float(gt_diversity)
-    except Exception as e:
-        print(f'Warning: Diversity computation failed: {e}')
-        metrics['diversity_gen'] = float('nan')
-        metrics['diversity_gt'] = float('nan')
-
-    return metrics
-
-
 def postprocess_motion(cur_motions_pose_space: np.ndarray) -> np.ndarray:
     """Postprocess motion by recovering positions from RIC representation."""
     pos_left_idcs = REPRESENTATION_IDCS['pos_left']
@@ -511,7 +434,6 @@ def save_results(
     n_frames_post: int,
     overall_diversity: float,
     inference_times: List[float] = None,
-    all_gt_motions: np.ndarray = None,
 ):
     """Save sampling results to files.
 
@@ -527,7 +449,6 @@ def save_results(
         n_frames_post: Number of frames
         overall_diversity: Overall diversity score
         inference_times: List of inference times per sample
-        all_gt_motions: Ground truth motions for FID/KID computation [M, ...]
     """
     result_file = f'results_{args.gen_split}_{args.split_set}.npy'
     npy_path = os.path.join(out_path, result_file)
@@ -559,15 +480,6 @@ def save_results(
         if value and key not in ['od']:
             results[f'{key}_mean'] = np.mean(value)
 
-    # Compute FID/KID if GT motions are provided and eval_entire_set is enabled
-    dist_metrics = {}
-    if all_gt_motions is not None and len(all_gt_motions) > 0 and getattr(args, 'eval_entire_set', False):
-        print("\n" + "=" * 60)
-        print("Computing distribution metrics (FID/KID)...")
-        print("=" * 60)
-        dist_metrics = compute_distribution_metrics(all_motions, all_gt_motions)
-        results.update(dist_metrics)
-
     np.save(npy_path, results)
 
     # Save texts
@@ -581,9 +493,6 @@ def save_results(
     for key, value in metrics.items():
         if value:
             mean_values[key] = np.mean(value)
-
-    # Add distribution metrics
-    mean_values.update(dist_metrics)
 
     # Add inference time to mean values
     if inference_times:

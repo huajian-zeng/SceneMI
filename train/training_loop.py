@@ -25,11 +25,6 @@ from torch import nn
 # Imports for evaluation during training
 from data_loaders.get_data import DatasetConfig, get_dataset_loader
 from scipy.spatial.distance import pdist
-from eval.metrics.evaluate_statistical_metrics import (
-    calculate_frechet_distance,
-    calculate_activation_statistics,
-)
-from eval.metrics.kid import calculate_kid
 from eval.metrics.diversity import calculate_diversity
 
 
@@ -507,7 +502,7 @@ class TrainLoop:
         Compute evaluation metrics during training.
 
         By default (eval_full_metrics=False): Only compute validation loss (fast)
-        With eval_full_metrics=True: Also compute FID, KID, diversity (slow, requires sampling)
+        With eval_full_metrics=True: Also compute diversity and other metrics (slow, requires sampling)
 
         Returns a dictionary of metric names to values.
         """
@@ -523,14 +518,14 @@ class TrainLoop:
         val_losses = self._compute_validation_loss(model_for_eval)
         eval_metrics.update(val_losses)
 
-        # Check if we should compute full metrics (FID/KID)
+        # Check if we should compute full metrics
         eval_full_metrics = getattr(self.args, 'eval_full_metrics', False)
         if not eval_full_metrics:
-            print('Skipping FID/KID computation (use --eval_full_metrics to enable)')
+            print('Skipping full metrics computation (use --eval_full_metrics to enable)')
             return eval_metrics
 
         # Step 2: Generate samples and compute generation metrics (slow)
-        print('Computing full metrics (FID/KID/diversity)...')
+        print('Computing full metrics (diversity, MSE, etc.)...')
 
         # Determine number of samples: -1 means use all samples
         eval_num_samples = getattr(self.args, 'eval_num_samples', -1)
@@ -615,7 +610,7 @@ class TrainLoop:
 
         print(f'Generated {all_samples.shape[0]} samples, computing metrics...')
 
-        # Step 3: Flatten features for FID/KID computation
+        # Step 3: Flatten features for metrics computation
         batch_size = all_samples.shape[0]
         samples_flat = all_samples.reshape(batch_size, -1)
         gt_flat = all_gt.reshape(batch_size, -1)
@@ -624,33 +619,11 @@ class TrainLoop:
         samples_tensor = torch.from_numpy(samples_flat).float()
         gt_tensor = torch.from_numpy(gt_flat).float()
 
-        # Step 4: Compute FID
-        print('Computing FID...')
-        try:
-            mu_gen, sigma_gen = calculate_activation_statistics(samples_tensor)
-            mu_gt, sigma_gt = calculate_activation_statistics(gt_tensor)
-            fid = calculate_frechet_distance(mu_gen, sigma_gen, mu_gt, sigma_gt)
-            eval_metrics['fid'] = fid
-        except Exception as e:
-            print(f'Warning: FID computation failed: {e}')
-            eval_metrics['fid'] = float('nan')
-
-        # Step 5: Compute KID
-        print('Computing KID...')
-        try:
-            kid_mean, kid_std = calculate_kid(gt_flat, samples_flat)
-            eval_metrics['kid_mean'] = kid_mean
-            eval_metrics['kid_std'] = kid_std
-        except Exception as e:
-            print(f'Warning: KID computation failed: {e}')
-            eval_metrics['kid_mean'] = float('nan')
-            eval_metrics['kid_std'] = float('nan')
-
-        # Step 6: Compute MSE
+        # Step 4: Compute MSE
         mse = np.mean((all_samples - all_gt) ** 2)
         eval_metrics['mse'] = mse
 
-        # Step 7: Compute diversity
+        # Step 5: Compute diversity
         print('Computing diversity...')
         try:
             gen_diversity = calculate_diversity(samples_tensor)
@@ -660,13 +633,13 @@ class TrainLoop:
         except Exception as e:
             print(f'Warning: Diversity computation failed: {e}')
 
-        # Step 8: Compute smoothness
+        # Step 6: Compute smoothness
         velocities = np.diff(all_samples, axis=-1)
         accelerations = np.diff(velocities, axis=-1)
         smoothness = np.mean(np.abs(accelerations))
         eval_metrics['smoothness'] = smoothness
 
-        # Step 9: Compute GT correlation
+        # Step 7: Compute GT correlation
         correlations = []
         samples_flat_full = all_samples.reshape(all_samples.shape[0], -1)
         gt_flat_full = all_gt.reshape(all_gt.shape[0], -1)
@@ -677,7 +650,7 @@ class TrainLoop:
         if correlations:
             eval_metrics['gt_correlation'] = np.mean(correlations)
 
-        # Step 10: Combined metric
+        # Step 8: Combined metric
         if 'gt_correlation' in eval_metrics and eval_metrics['gt_correlation'] > 0:
             mse_normalized = np.log1p(eval_metrics['mse'])
             eval_metrics['mse_corr_combined'] = mse_normalized / (eval_metrics['gt_correlation'] + 1e-6)

@@ -54,6 +54,13 @@ class DiffusionOptions:
     sigma_min: float = field(
         default=1e-4,
         metadata={"help": "Minimum noise level for Flow Matching stability"})
+    # SmoothFlow ablation flags
+    use_uniform_time: bool = field(
+        default=False,
+        metadata={"help": "Use uniform time sampling instead of logit-normal (SmoothFlow ablation)"})
+    same_clip_for_sample: bool = field(
+        default=False,
+        metadata={"help": "Use same clipping at sampling as training (SmoothFlow ablation)"})
 
 
 @dataclass
@@ -232,7 +239,7 @@ class TrainingOptions:
     eval_full_metrics: bool = field(
         default=False,
         metadata={
-            "help": "If True, compute full metrics (FID/KID) during training evaluation. "
+            "help": "If True, compute full metrics (diversity, MSE, etc.) during training evaluation. "
                     "If False (default), only compute validation loss for speed."
         })
     eval_rep_times: int = field(
@@ -254,7 +261,7 @@ class TrainingOptions:
     early_stop_metric: str = field(
         default='val_loss',
         metadata={
-            "help": "Metric to monitor for early stopping. Options: val_loss, fid, kid_mean, mse, diversity_gen, smoothness, gt_correlation, mse_corr_combined"
+            "help": "Metric to monitor for early stopping. Options: val_loss, mse, diversity_gen, smoothness, gt_correlation, mse_corr_combined"
         })
     early_stop_min_delta: float = field(
         default=0.0,
@@ -324,7 +331,7 @@ class SamplingOptions:
             "Path to results dir (auto created by the script). If empty, will create dir in parallel to checkpoint."
         })
     num_samples: int = field(
-        default=10,
+        default=64,
         metadata={
             "help":
             "Maximal number of prompts to sample, if loading dataset from file, this field will be ignored."
@@ -436,7 +443,8 @@ class GenerateOptions:
     obj_enc: bool = field(
         default=False, metadata={"help": "If True, use bps object encoding."})
     random_order: bool = field(default=False, metadata={"help": "whether or not to use shuffling of data."})
-    guidance: bool = field(default=False,metadata={"help": "whether or not to use guidance."}) 
+    guidance: bool = field(default=False,metadata={"help": "whether or not to use guidance."})
+    inpainting: bool = field(default=False, metadata={"help": "whether or not to use inpainting during sampling. If False, inpainted_motion is only passed as condition."})
     physics_metrics: bool = field(default=False,metadata={"help": "whether or not to evaluate physics metrics."}) 
     text_detailed: bool = field(
         default=False, metadata={"help": "If True, use the new annotations of GRAB."})

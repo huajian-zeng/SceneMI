@@ -54,6 +54,10 @@ class SmoothFlow:
         time_mu: Mean for logit-normal time sampling (default: -0.8)
         time_sigma: Std for logit-normal time sampling (default: 0.8)
         guidance_scale: Classifier-free guidance scale (default: 2.5)
+        use_uniform_time: Use uniform time sampling instead of logit-normal (ablation)
+        same_clip_for_sample: Use same clipping at sampling as training (ablation)
+        traj_extra_weight: Extra weight for trajectory features (ablation)
+        drop_redundant: Whether using drop_redundant representation (for traj weighting)
     """
 
     def __init__(
@@ -64,6 +68,11 @@ class SmoothFlow:
         time_mu: float = -0.8,
         time_sigma: float = 0.8,
         guidance_scale: float = 2.5,
+        # Ablation flags
+        use_uniform_time: bool = False,
+        same_clip_for_sample: bool = False,
+        traj_extra_weight: float = 1.0,
+        drop_redundant: bool = False,
     ):
         self.num_sampling_steps = num_sampling_steps
         self.sigma_min = sigma_min
@@ -71,6 +80,11 @@ class SmoothFlow:
         self.time_mu = time_mu
         self.time_sigma = time_sigma
         self.guidance_scale = guidance_scale
+        # Ablation settings
+        self.use_uniform_time = use_uniform_time
+        self.same_clip_for_sample = same_clip_for_sample
+        self.traj_extra_weight = traj_extra_weight
+        self.drop_redundant = drop_redundant
         self.l2_loss = lambda a, b: (a - b) ** 2
 
     def masked_l2(self, a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -81,6 +95,78 @@ class SmoothFlow:
         non_zero_elements = sum_flat(mask) * n_entries
         non_zero_elements = torch.clamp(non_zero_elements, min=1.0)
         return loss / non_zero_elements
+
+    def masked_l2_weighted(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        mask: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute weighted masked L2 loss (for trajectory weighting ablation).
+
+        Args:
+            a: Target tensor [bs, J, Jdim, seqlen]
+            b: Prediction tensor [bs, J, Jdim, seqlen]
+            mask: Mask tensor [bs, 1, 1, seqlen]
+            weights: Feature weights [bs, J, Jdim, 1]
+
+        Returns:
+            Weighted masked MSE loss
+        """
+        loss = self.l2_loss(a, b)
+
+        # Normalize weights
+        weights = weights / weights.sum(dim=[1, 2], keepdims=True)
+        loss = loss * weights
+
+        loss = sum_flat(loss * mask.float())
+        non_zero_elements = sum_flat(mask)
+        non_zero_elements = torch.clamp(non_zero_elements, min=1.0)
+        return loss / non_zero_elements
+
+    def _get_traj_weights(
+        self,
+        target: torch.Tensor,
+        model_kwargs: dict = None,
+    ) -> torch.Tensor:
+        """Get trajectory weights for hand/object position features.
+
+        Args:
+            target: Target tensor [bs, njoints, nfeats, seqlen]
+            model_kwargs: Model kwargs
+
+        Returns:
+            Weights tensor [bs, njoints, nfeats, 1]
+        """
+        weights = torch.ones(
+            *target.shape[:-1], 1,
+            device=target.device,
+            dtype=target.dtype
+        )
+
+        if self.traj_extra_weight == 1.0:
+            return weights
+
+        w2 = self.traj_extra_weight ** 2
+
+        has_motion_target = (
+            model_kwargs is not None and
+            'y' in model_kwargs and
+            'motion_target' in model_kwargs['y']
+        )
+
+        if has_motion_target or self.drop_redundant:
+            # Drop redundant mode (81D representation)
+            weights[:, :6] *= w2
+            weights[:, -9:] *= w2
+        else:
+            # Standard mode (117D representation)
+            weights[:, :3] *= w2
+            weights[:, 63:66] *= w2
+            weights[:, -15:-6] *= w2
+
+        return weights
 
     def sample_time_logit_normal(
         self,
@@ -176,10 +262,12 @@ class SmoothFlow:
         z_t: torch.Tensor,
         t: torch.Tensor,
     ) -> torch.Tensor:
-        """Derive velocity from x1 prediction WITHOUT clipping (for sampling).
+        """Derive velocity from x1 prediction for sampling.
 
-        Critical JiT insight: Do NOT clip during sampling!
+        By default (JiT): Do NOT clip during sampling!
         Clipping during sampling weakens final denoising steps -> jitter.
+
+        With same_clip_for_sample=True (ablation): Use same clipping as training.
 
         v = (x1_pred - z_t) / (1 - t)
 
@@ -189,14 +277,18 @@ class SmoothFlow:
             t: Time values [B] or [B, 1, 1, 1]
 
         Returns:
-            Unclipped velocity field for sampling
+            Velocity field for sampling
         """
         if t.dim() == 1:
             t = t[:, None, None, None]
 
-        # NO clipping during sampling - only prevent division by zero
         denom = 1 - t
-        denom = torch.clamp(denom, min=1e-8)
+        if self.same_clip_for_sample:
+            # Ablation: use same clipping as training
+            denom = torch.clamp(denom, min=self.clip_tau)
+        else:
+            # Default JiT: NO clipping during sampling - only prevent division by zero
+            denom = torch.clamp(denom, min=1e-8)
 
         v = (x1_pred - z_t) / denom
         return v
@@ -207,7 +299,6 @@ class SmoothFlow:
         x_start: torch.Tensor,
         model_kwargs: Optional[dict] = None,
         noise: Optional[torch.Tensor] = None,
-        use_logit_normal_time: bool = True,
     ) -> Dict[str, torch.Tensor]:
         """Compute JiT-style training loss: x-prediction with v-loss.
 
@@ -215,6 +306,10 @@ class SmoothFlow:
         - Model still predicts x1 (clean data)
         - But loss is computed on velocity, not x1 directly
         - This makes the model more accurate at high t values
+
+        Ablation support:
+        - use_uniform_time: Use uniform instead of logit-normal time sampling
+        - traj_extra_weight: Add trajectory weighting (like FlowMatching)
 
         Loss: E[||v_pred - v_true||^2]
         where v_pred = (x1_pred - z_t) / max(1-t, tau)
@@ -225,7 +320,6 @@ class SmoothFlow:
             x_start: Clean data x [B, C, J, T]
             model_kwargs: Conditioning dict
             noise: Optional noise tensor
-            use_logit_normal_time: Use logit-normal time sampling (recommended)
 
         Returns:
             Dict with 'loss', 'v_mse', 'x_mse' (for monitoring)
@@ -245,11 +339,12 @@ class SmoothFlow:
         if noise is None:
             noise = torch.randn_like(x_start)
 
-        # Sample time (JiT Trick 2: logit-normal to avoid t near 1)
-        if use_logit_normal_time:
-            t = self.sample_time_logit_normal(B, device, dtype)
-        else:
+        # Sample time: use uniform if ablation flag set, otherwise logit-normal
+        if self.use_uniform_time:
             t = self.sample_time_uniform(B, device, dtype)
+        else:
+            # Default JiT: logit-normal to avoid t near 1
+            t = self.sample_time_logit_normal(B, device, dtype)
 
         t_expanded = t[:, None, None, None]
 
@@ -265,8 +360,12 @@ class SmoothFlow:
         # Derive velocity WITH clipping (JiT Trick 1)
         v_pred = self.get_velocity_for_training(x1_pred, z_t, t_expanded)
 
-        # JiT loss: v-space MSE
-        v_mse = self.masked_l2(v_pred, v_true, mask)
+        # JiT loss: v-space MSE with optional trajectory weighting
+        if self.traj_extra_weight > 1.0:
+            weights = self._get_traj_weights(v_pred, model_kwargs)
+            v_mse = self.masked_l2_weighted(v_pred, v_true, mask, weights)
+        else:
+            v_mse = self.masked_l2(v_pred, v_true, mask)
 
         # Also compute x-space MSE for monitoring (not used in loss)
         x_mse = self.masked_l2(x1_pred, x_start, mask)
@@ -709,6 +808,11 @@ def create_smoothflow(
     time_mu: float = -0.8,
     time_sigma: float = 0.8,
     guidance_scale: float = 2.5,
+    # Ablation flags
+    use_uniform_time: bool = False,
+    same_clip_for_sample: bool = False,
+    traj_extra_weight: float = 1.0,
+    drop_redundant: bool = False,
 ) -> SmoothFlow:
     """Create SmoothFlow instance with JiT-style settings.
 
@@ -719,6 +823,10 @@ def create_smoothflow(
         time_mu: Mean for logit-normal time sampling (default: -0.8, from JiT)
         time_sigma: Std for logit-normal time sampling (default: 0.8, from JiT)
         guidance_scale: CFG scale (default: 2.5)
+        use_uniform_time: Use uniform time sampling (ablation)
+        same_clip_for_sample: Use same clipping at sampling (ablation)
+        traj_extra_weight: Trajectory weighting (ablation)
+        drop_redundant: For trajectory weighting indices
 
     Returns:
         SmoothFlow instance
@@ -730,4 +838,8 @@ def create_smoothflow(
         time_mu=time_mu,
         time_sigma=time_sigma,
         guidance_scale=guidance_scale,
+        use_uniform_time=use_uniform_time,
+        same_clip_for_sample=same_clip_for_sample,
+        traj_extra_weight=traj_extra_weight,
+        drop_redundant=drop_redundant,
     )

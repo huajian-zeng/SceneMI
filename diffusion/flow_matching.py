@@ -288,7 +288,6 @@ class FlowMatching:
 
         return terms
 
-    @torch.no_grad()
     def p_sample_loop(
         self,
         model: nn.Module,
@@ -302,12 +301,14 @@ class FlowMatching:
         """Generate samples using Euler integration.
 
         The model predicts x1, then velocity is derived for integration.
+        Supports inpainting via model_kwargs['y']['inpainted_motion'] and
+        model_kwargs['y']['inpainting_mask'].
 
         Args:
             model: Target predictor (predicts x1)
             shape: Output shape (B, C, J, T)
             noise: Optional initial noise
-            model_kwargs: Conditioning
+            model_kwargs: Conditioning (may contain inpainting params)
             device: Target device
             progress: Show progress bar
             cond_fn: Optional conditioning function for classifier guidance
@@ -315,40 +316,111 @@ class FlowMatching:
         Returns:
             Generated samples [B, C, J, T]
         """
+        # Use gradient context only when guidance is needed
+        use_guidance = cond_fn is not None
+
         if device is None:
             device = next(model.parameters()).device
         if model_kwargs is None:
             model_kwargs = {}
 
         # Initialize from noise
-        if noise is None:
-            x = torch.randn(*shape, device=device)
-        else:
-            x = noise.to(device)
+        with torch.no_grad():
+            if noise is None:
+                x = torch.randn(*shape, device=device)
+            else:
+                x = noise.to(device)
 
         B = x.shape[0]
         dt = 1.0 / self.num_sampling_steps
+
+        # Check for inpainting parameters
+        y = model_kwargs.get('y', {})
+        inpainted_motion = y.get('inpainted_motion', None)
+        inpainting_mask = y.get('inpainting_mask', None)
+        impute_until = y.get('impute_until', 0.0)
+
+        # Second stage inpainting (for 2-stage sampling)
+        inpainted_motion_s2 = y.get('inpainted_motion_second_stage', None)
+        inpainting_mask_s2 = y.get('inpainting_mask_second_stage', None)
+        impute_until_s2 = y.get('impute_until_second_stage', 0.0)
+
+        # Check if inpainting is enabled via flag (default: False)
+        # If do_inpainting flag is False, inpainted_motion is only passed as condition to model
+        inpainting_enabled = y.get('do_inpainting', False)
+        do_inpainting = inpainting_enabled and inpainted_motion is not None and inpainting_mask is not None
+
+        # Pre-sample fixed noise for consistent inpainting trajectory
+        if do_inpainting:
+            inpaint_noise = torch.randn_like(inpainted_motion)
+            if inpainted_motion_s2 is not None:
+                inpaint_noise_s2 = torch.randn_like(inpainted_motion_s2)
+            else:
+                inpaint_noise_s2 = None
 
         iterator = range(self.num_sampling_steps)
         if progress:
             iterator = tqdm(iterator, desc="Flow Matching Sampling")
 
+        # Helper to get inpaint params
+        # Time convention: t in [0, 1], t=0 is noise, t=1 is data
+        # Inpainting should be active early (small t) and stop near data (large t)
+        # impute_until = 0.9 means: apply inpainting when t <= 0.9, stop when t > 0.9
+        # impute_until_s2 = 0.98 means: apply second stage when 0.9 < t <= 0.98
+        def get_inpaint_params(t_val):
+            # Check second stage first (higher threshold, finer inpainting near data)
+            if inpainted_motion_s2 is not None and impute_until < t_val <= impute_until_s2:
+                mask = inpainting_mask_s2 if inpainting_mask_s2 is not None else inpainting_mask
+                noise = inpaint_noise_s2 if inpaint_noise_s2 is not None else inpaint_noise
+                return inpainted_motion_s2, mask, noise
+            # First stage: coarse inpainting early in sampling
+            elif t_val <= impute_until:
+                return inpainted_motion, inpainting_mask, inpaint_noise
+            return None, None, None
+
         # Euler integration from t=0 (noise) to t=1 (data)
         for i in iterator:
-            t = torch.ones(B, device=device) * i / self.num_sampling_steps
+            t_val = i / self.num_sampling_steps
+            t = torch.ones(B, device=device) * t_val
             t_expanded = t[:, None, None, None]
 
-            # Model predicts x1
-            x1_pred = model(x, t, **model_kwargs)
+            # Apply inpainting BEFORE model prediction
+            # This ensures model sees correct OT path in masked regions
+            if do_inpainting:
+                target, mask, fixed_noise = get_inpaint_params(t_val)
+                if target is not None:
+                    # Compute noised target: x_t = t * x1 + (1-t) * noise
+                    inpainted_x_t = self.get_x_t(target, fixed_noise, t_expanded)
+                    # Replace masked regions
+                    x = x * (~mask) + inpainted_x_t * mask
 
-            # Derive velocity from predicted x1
-            v = self.get_velocity_from_x1(x1_pred, x, t_expanded)
+            # Model forward (no grad needed for model itself)
+            with torch.no_grad():
+                x1_pred = model(x, t, **model_kwargs)
+                v = self.get_velocity_from_x1(x1_pred, x, t_expanded)
 
-            # cond_fn is accepted for compatibility but not applied yet
-            # TODO: implement classifier guidance for flow matching if needed
+            # Apply classifier guidance if provided
+            if use_guidance:
+                # Enable grad for x to compute guidance gradient
+                x = x.detach().requires_grad_(True)
+                with torch.enable_grad():
+                    grad = cond_fn(x, t, y=y)
+                if grad is not None:
+                    v = v + grad.detach()
+                x = x.detach()
 
             # Euler step
             x = x + v * dt
+
+            # Apply inpainting AFTER Euler step to enforce constraint
+            # This prevents drift in masked regions caused by the velocity update
+            if do_inpainting:
+                next_t_val = (i + 1) / self.num_sampling_steps
+                target, mask, fixed_noise = get_inpaint_params(next_t_val)
+                if target is not None:
+                    next_t_expanded = torch.ones(B, 1, 1, 1, device=device) * next_t_val
+                    inpainted_x_next = self.get_x_t(target, fixed_noise, next_t_expanded)
+                    x = x * (~mask) + inpainted_x_next * mask
 
         return x
 
