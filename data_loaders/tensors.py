@@ -71,6 +71,14 @@ def collate(batch):
         data_ids = [b['data_id'] for b in notnone_batches]
         cond['y'].update({'data_id': data_ids})
 
+    # Collate precomputed CLIP embeddings if available
+    if 'clip_emb' in notnone_batches[0] and notnone_batches[0]['clip_emb'] is not None:
+        clip_embs = [b['clip_emb'] for b in notnone_batches]
+        # Check if all clip_embs are valid tensors
+        if all(emb is not None for emb in clip_embs):
+            clip_embs_tensor = torch.stack(clip_embs, dim=0)
+            cond['y'].update({'clip_emb': clip_embs_tensor})
+
     return motion, cond
 
 # an adapter to our collate func
@@ -85,6 +93,7 @@ def t2m_collate(batch):
         'motion_enc_frames': b[8],
         'motion_full': torch.tensor(b[9].T).float().unsqueeze(1),
         'data_id': b[10],
+        'clip_emb': b[11] if len(b) > 11 else None,
     } for b in batch]
 
     return collate(adapted_batch)

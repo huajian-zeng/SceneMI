@@ -199,6 +199,17 @@ def load_dataset(args, max_frames: int, n_frames: int, shuffle: bool = None):
     if shuffle is None:
         shuffle = getattr(args, 'random_order', False)
 
+    # Determine CLIP features path if using precomputed CLIP
+    use_precomputed_clip = getattr(args, 'use_precomputed_clip', False)
+    clip_features_path = None
+    if use_precomputed_clip:
+        text_type = 'detailed' if getattr(args, 'text_detailed', False) else 'simple'
+        if args.dataset == 'grab':
+            clip_features_path = f'dataset/GRAB_HANDS/clip_features_{text_type}.pt'
+        elif args.dataset == 'hot3d':
+            clip_features_path = f'dataset/HOT3D_HANDS/clip_features_{text_type}.pt'
+        print(f"Using precomputed CLIP features from: {clip_features_path}")
+
     conf = DatasetConfig(
         name=args.dataset,
         batch_size=args.batch_size,
@@ -224,6 +235,8 @@ def load_dataset(args, max_frames: int, n_frames: int, shuffle: bool = None):
         text_detailed=getattr(args, 'text_detailed', False),
         wrist_only=getattr(args, 'wrist_only', False),
         motion_enc_frames=getattr(args, 'motion_enc_frames', 0),
+        use_precomputed_clip=use_precomputed_clip,
+        clip_features_path=clip_features_path,
     )
     data = get_dataset_loader(conf, shuffle=shuffle)
     data.fixed_length = n_frames
@@ -313,7 +326,7 @@ def get_conditioning_thresholds(is_flow_matching: bool) -> Tuple[float, float]:
     if is_flow_matching:
         # Flow Matching: higher values = closer to data
         cond_until = 0.98    # Stop guidance when t > 0.98
-        impute_until = 0.9   # Stop inpainting when t > 0.9
+        impute_until = 1.0   # Stop inpainting when t > 0.9
     else:
         # DDPM: lower values = closer to data
         cond_until = 20      # Stop guidance when t < 20

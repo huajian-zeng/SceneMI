@@ -135,6 +135,7 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
         'tf_out_mult': args.out_mult,
         'obj_enc': args.obj_enc,
         'motion_enc_frames': args.motion_enc_frames,
+        'use_precomputed_clip': getattr(args, 'use_precomputed_clip', False),
     }
 
 

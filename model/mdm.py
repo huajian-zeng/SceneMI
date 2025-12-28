@@ -34,8 +34,11 @@ class MDM(nn.Module):
                 obj_enc_dim=3072,
                  obj_enc=False,
                  train_keypoint_mask='none',
+                 use_precomputed_clip=False,
                  **kargs):
         super().__init__()
+
+        self.use_precomputed_clip = use_precomputed_clip
 
         self.legacy = legacy
         self.modeltype = modeltype
@@ -144,9 +147,13 @@ class MDM(nn.Module):
             if 'text' in self.cond_mode:
                 self.embed_text = nn.Linear(self.clip_dim, self.latent_dim)
                 print('EMBED TEXT')
-                print('Loading CLIP...', clip_version)
                 self.clip_version = clip_version
-                self.clip_model = self.load_and_freeze_clip(clip_version)
+                if self.use_precomputed_clip:
+                    print('Using precomputed CLIP features - skipping CLIP model loading')
+                    self.clip_model = None
+                else:
+                    print('Loading CLIP...', clip_version)
+                    self.clip_model = self.load_and_freeze_clip(clip_version)
             if 'action' in self.cond_mode:
                 self.embed_action = EmbedAction(self.num_actions,
                                                 self.latent_dim)
@@ -252,7 +259,11 @@ class MDM(nn.Module):
 
         force_mask = y.get('uncond', False)
         if 'text' in self.cond_mode:
-            enc_text = self.encode_text(y['text'])
+            # Use precomputed CLIP embeddings if available
+            if 'clip_emb' in y and y['clip_emb'] is not None:
+                enc_text = y['clip_emb'].to(device).float()
+            else:
+                enc_text = self.encode_text(y['text'])
             emb += self.embed_text(
                 self.mask_cond(enc_text, force_mask=force_mask))
         if 'action' in self.cond_mode:

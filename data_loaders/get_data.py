@@ -53,6 +53,8 @@ class DatasetConfig:
     std_name: str = ''
     proj_matrix_name: str = ''
     wrist_only: bool = False
+    use_precomputed_clip: bool = False
+    clip_features_path: str = None
 
 
 def get_dataset(conf: DatasetConfig):
@@ -82,6 +84,8 @@ def get_dataset(conf: DatasetConfig):
                        motion_enc_frames=conf.motion_enc_frames,
                        text_detailed=conf.text_detailed,
                        wrist_only=conf.wrist_only,
+                       use_precomputed_clip=conf.use_precomputed_clip,
+                       clip_features_path=conf.clip_features_path,
                        )
     else:
         raise NotImplementedError()

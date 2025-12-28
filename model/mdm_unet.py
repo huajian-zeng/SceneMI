@@ -585,8 +585,11 @@ class MDM_UNET(nn.Module):
                  obj_enc=False,
                  motion_enc_frames=0,
                  motion_enc_dim=117,
+                 use_precomputed_clip=False,
                  **kwargs):
         super().__init__()
+
+        self.use_precomputed_clip = use_precomputed_clip
 
         self.legacy = legacy
         self.modeltype = modeltype
@@ -680,9 +683,13 @@ class MDM_UNET(nn.Module):
             if 'text' in self.cond_mode:
                 self.embed_text = nn.Linear(self.clip_dim, self.latent_dim)
                 print('EMBED TEXT')
-                print('Loading CLIP...', clip_version)
                 self.clip_version = clip_version
-                self.clip_model = self.load_and_freeze_clip(clip_version)
+                if self.use_precomputed_clip:
+                    print('Using precomputed CLIP features - skipping CLIP model loading')
+                    self.clip_model = None
+                else:
+                    print('Loading CLIP...', clip_version)
+                    self.clip_model = self.load_and_freeze_clip(clip_version)
             if 'action' in self.cond_mode:
                 self.embed_action = EmbedAction(self.num_actions,
                                                 self.latent_dim)
@@ -777,7 +784,11 @@ class MDM_UNET(nn.Module):
 
         #emb += self.embed_hand_label(self.mask_cond(torch.tensor(y['hand_label'],dtype=torch.float32).view(bs,-1).to(device), force_mask=force_mask))
         if 'text' in self.cond_mode:
-            enc_text = self.encode_text(y['text'])
+            # Use precomputed CLIP embeddings if available
+            if 'clip_emb' in y and y['clip_emb'] is not None:
+                enc_text = y['clip_emb'].to(device).float()
+            else:
+                enc_text = self.encode_text(y['text'])
             emb += self.embed_text(
                 self.mask_cond(enc_text, force_mask=force_mask))
         if 'action' in self.cond_mode:

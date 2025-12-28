@@ -125,6 +125,17 @@ def main():
     dist_util.setup_dist(args.device)
 
     print("creating data loader...")
+    # Determine CLIP features path if using precomputed CLIP
+    use_precomputed_clip = getattr(args, 'use_precomputed_clip', False)
+    clip_features_path = None
+    if use_precomputed_clip:
+        text_type = 'detailed' if getattr(args, 'text_detailed', False) else 'simple'
+        if args.dataset == 'grab':
+            clip_features_path = f'dataset/GRAB_HANDS/clip_features_{text_type}.pt'
+        elif args.dataset == 'hot3d':
+            clip_features_path = f'dataset/HOT3D_HANDS/clip_features_{text_type}.pt'
+        print(f"Using precomputed CLIP features from: {clip_features_path}")
+
     data_conf = DatasetConfig(
         name=args.dataset,
         batch_size=args.batch_size,
@@ -147,6 +158,8 @@ def main():
         motion_enc_frames=args.motion_enc_frames,
         text_detailed=getattr(args, 'text_detailed', False),
         wrist_only=getattr(args, 'wrist_only', False),
+        use_precomputed_clip=use_precomputed_clip,
+        clip_features_path=clip_features_path,
     )
     data = get_dataset_loader(data_conf)
 

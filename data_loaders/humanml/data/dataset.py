@@ -50,10 +50,25 @@ class Text2MotionDatasetV2(data.Dataset):
                  file_names_path='dataset/file_names.txt',
                  object_list_new=None,
                  object_new2original_dict=None,
-                 dataset_name='grab'):
+                 dataset_name='grab',
+                 use_precomputed_clip=False,
+                 clip_features_path=None):
         self.opt = opt
         self.dataset_name = dataset_name
         self.w_vectorizer = w_vectorizer
+
+        # Precomputed CLIP features
+        self.use_precomputed_clip = use_precomputed_clip
+        self.clip_features = None
+        if use_precomputed_clip and clip_features_path is not None:
+            if os.path.exists(clip_features_path):
+                print(f'Loading precomputed CLIP features from {clip_features_path}')
+                self.clip_features = torch.load(clip_features_path)
+                print(f'Loaded {len(self.clip_features)} CLIP embeddings')
+            else:
+                print(f'Warning: CLIP features file not found: {clip_features_path}')
+                print('Falling back to on-the-fly CLIP encoding')
+                self.use_precomputed_clip = False
 
         self.pointer = 0
         self.max_motion_length = opt.max_motion_length
@@ -344,9 +359,17 @@ class Text2MotionDatasetV2(data.Dataset):
         else:
             obj_bps = self.bps.item()[self.object_new2original_dict.get(obj_name[0], obj_name[0])]
 
+        # Get precomputed CLIP embedding if available
+        clip_emb = None
+        if self.use_precomputed_clip and self.clip_features is not None:
+            if caption in self.clip_features:
+                clip_emb = self.clip_features[caption]
+            else:
+                # Caption not found in precomputed features - will fall back to on-the-fly encoding
+                pass
 
         return word_embeddings, pos_one_hots, caption, sent_len, motion, m_length, '_'.join(
-            tokens), obj_bps, self.motion_enc_frames, motion_full, data_id
+            tokens), obj_bps, self.motion_enc_frames, motion_full, data_id, clip_emb
 
     def init_random_projection(self, save_at, scale: float, proj_matrix_name=''):
 
@@ -439,10 +462,14 @@ class HumanML3D(data.Dataset):
                  file_names_path='dataset/file_names.txt',
                  object_list_new=None,
                  object_new2original_dict=None,
+                 use_precomputed_clip=False,
+                 clip_features_path=None,
                  **kwargs):
         self.mode = mode
         # dataset_name will be set from opt after get_opt() call
         self.dataname = 't2m'
+        self.use_precomputed_clip = use_precomputed_clip
+        self.clip_features_path = clip_features_path
 
         abs_base_path = '.'
         dataset_opt_path = pjoin(abs_base_path, datapath)
@@ -519,7 +546,9 @@ class HumanML3D(data.Dataset):
             file_names_path=file_names_path,
             object_list_new=object_list_new,
             object_new2original_dict=object_new2original_dict,
-            dataset_name=self.dataset_name)
+            dataset_name=self.dataset_name,
+            use_precomputed_clip=self.use_precomputed_clip,
+            clip_features_path=self.clip_features_path)
         # End test
         self.num_actions = 1  # dummy placeholder
 

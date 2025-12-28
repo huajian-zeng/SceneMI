@@ -190,7 +190,12 @@ class DataOptions:
         default=False,
         metadata={"help": "Drop redundant joints information for HumanML3D only. "
                   "Keep only 4 (root) + 21*3 joints position"})
-    
+    use_precomputed_clip: bool = field(
+        default=True,
+        metadata={"help": "Use precomputed CLIP features instead of loading CLIP model. "
+                  "Run 'python -m prepare.preprocess_clip_features' first to generate features. "
+                  "Set to False to load CLIP model on-the-fly."})
+
 @dataclass
 class TrainingOptions:
     save_dir: str = field(
