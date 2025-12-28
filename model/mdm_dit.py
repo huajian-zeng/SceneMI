@@ -597,6 +597,11 @@ class MDM_DiT(nn.Module):
             if 'clip_emb' in y and y['clip_emb'] is not None:
                 enc_text = y['clip_emb'].to(device).float()
             else:
+                # Fallback: load CLIP model if not already loaded
+                if self.clip_model is None:
+                    print('Loading CLIP model on-the-fly (precomputed features not available)...')
+                    self.clip_model = self.load_and_freeze_clip(self.clip_version)
+                    self.clip_model = self.clip_model.to(device)
                 enc_text = self.encode_text(y['text'])
             emb += self.embed_text(
                 self.mask_cond(enc_text, force_mask=force_mask))

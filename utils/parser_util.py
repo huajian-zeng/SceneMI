@@ -604,6 +604,11 @@ def parse_and_load_from_model(parser: HfArgumentParser,
     additional_fields = ['motion_enc_frames']
     args_to_overwrite.extend(additional_fields)
 
+    # Fields that should NOT be overwritten from saved args (always use current default)
+    # use_precomputed_clip: always use precomputed CLIP features
+    args_to_preserve = ['use_precomputed_clip']
+    args_to_overwrite = [a for a in args_to_overwrite if a not in args_to_preserve]
+
     # load args from model
     if model_path is not None:
         print(" - model_path is given in the function call. Cmd path, if any, will be ignored.")
