@@ -21,11 +21,14 @@ Datasets = Union[Text2MotionDatasetV2, HumanML3D]
 
 
 def load_model_wo_clip(model: nn.Module, state_dict):
+    """Load model state dict without text encoder weights (CLIP or SigLIP)."""
     missing_keys, unexpected_keys = model.load_state_dict(state_dict,
                                                           strict=False)
     print('missing', missing_keys)
     assert len(unexpected_keys) == 0, f'unexpected keys: {unexpected_keys}'
-    assert all([k.startswith('clip_model.') for k in missing_keys])
+    # Allow missing keys for both clip_model and text_model (unified text encoder)
+    assert all([k.startswith('clip_model.') or k.startswith('text_model.') for k in missing_keys]), \
+        f'unexpected missing keys: {[k for k in missing_keys if not k.startswith("clip_model.") and not k.startswith("text_model.")]}'
 
 
 def create_model_and_diffusion(args: FullModelOptions, data: DataLoader):
@@ -136,10 +139,23 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
         'obj_enc': args.obj_enc,
         'motion_enc_frames': args.motion_enc_frames,
         'use_precomputed_clip': getattr(args, 'use_precomputed_clip', False),
+        # Text encoder options (DiT only)
+        'text_encoder_type': getattr(args, 'text_encoder_type', 'clip'),
+        'text_feature_dim': getattr(args, 'text_feature_dim', None),
+        'siglip_model_name': getattr(args, 'siglip_model_name', 'google/siglip2-base-patch16-512'),
         # Initial position condition (DiT only)
         'use_initial_pos': getattr(args, 'use_initial_pos', False),
         'initial_pos_dim': getattr(args, 'initial_pos_dim', 117),
         'pos_embed_dim': getattr(args, 'pos_embed_dim', 128),
+        # Scene global condition (DiT only)
+        'use_scene_global': getattr(args, 'use_scene_global', False),
+        'scene_global_dim': getattr(args, 'scene_global_dim', 128),
+        'scene_global_pool': getattr(args, 'scene_global_pool', 'mean'),
+        # Scene cross-attention condition (DiT only)
+        'use_scene_cross_attn': getattr(args, 'use_scene_cross_attn', False),
+        'scene_feature_dim': getattr(args, 'scene_feature_dim', 3),
+        'cross_attn_layers': getattr(args, 'cross_attn_layers', 'all'),
+        'max_scene_points': getattr(args, 'max_scene_points', 5000),
     }
 
 

@@ -268,6 +268,104 @@ class DiTBlockPreNorm(nn.Module):
         return src
 
 
+class DiTBlockPreNormWithCrossAttn(nn.Module):
+    """
+    A DiT block with adaptive layer norm zero (adaLN-Zero) conditioning
+    and optional cross-attention for scene conditioning.
+    """
+    def __init__(self,
+                 d_model,
+                 nhead,
+                 dim_feedforward=2048,
+                 dropout=0.1,
+                 activation="relu",
+                 use_cross_attn=False):
+        super().__init__()
+        self.use_cross_attn = use_cross_attn
+
+        # Self-attention
+        self.attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
+        self.norm1 = nn.LayerNorm(d_model)
+        self.dropout1 = nn.Dropout(dropout)
+
+        # Cross-attention (optional)
+        if use_cross_attn:
+            self.cross_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
+            self.norm_ca = nn.LayerNorm(d_model)
+            self.dropout_ca = nn.Dropout(dropout)
+
+        # FFN
+        self.linear1 = nn.Linear(d_model, dim_feedforward)
+        self.dropout = nn.Dropout(dropout)
+        self.linear2 = nn.Linear(dim_feedforward, d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.dropout2 = nn.Dropout(dropout)
+
+        self.activation = _get_activation_fn(activation)
+
+        # AdaLN modulation: 6 params for self-attn + MLP, 3 more for cross-attn
+        adaln_dim = 9 * d_model if use_cross_attn else 6 * d_model
+        self.adaLN_modulation = nn.Sequential(
+            nn.SiLU(), nn.Linear(d_model, adaln_dim, bias=True))
+        # set adaLN's parameters to zero (adaLN-Zero)
+        nn.init.zeros_(self.adaLN_modulation[1].weight)
+        nn.init.zeros_(self.adaLN_modulation[1].bias)
+
+    def forward(self,
+                src,
+                c,
+                src_mask: Optional[Tensor] = None,
+                src_key_padding_mask: Optional[Tensor] = None,
+                scene_tokens: Optional[Tensor] = None,
+                scene_mask: Optional[Tensor] = None,
+                **kwargs):
+        """
+        Args:
+            src: [T, B, d_model] - motion sequence
+            c: [1, B, d_model] - condition embedding
+            src_mask: attention mask for self-attention
+            src_key_padding_mask: key padding mask for self-attention
+            scene_tokens: [N, B, d_model] - encoded scene tokens (optional)
+            scene_mask: [B, N] - scene validity mask (optional, True=valid)
+        """
+        assert len(c.shape) == 3
+
+        # Get AdaLN parameters
+        if self.use_cross_attn:
+            (shift_msa, scale_msa, gate_msa,
+             shift_ca, scale_ca, gate_ca,
+             shift_mlp, scale_mlp, gate_mlp) = self.adaLN_modulation(c).chunk(9, dim=-1)
+        else:
+            (shift_msa, scale_msa, gate_msa,
+             shift_mlp, scale_mlp, gate_mlp) = self.adaLN_modulation(c).chunk(6, dim=-1)
+
+        # Self-attention with AdaLN (pre-norm)
+        x = modulate(self.norm1(src), shift_msa, scale_msa)
+        x = gate_msa * self.attn(
+            x, x, x, attn_mask=src_mask,
+            key_padding_mask=src_key_padding_mask)[0]
+        src = src + self.dropout1(x)
+
+        # Cross-attention (optional)
+        if self.use_cross_attn and scene_tokens is not None:
+            x = modulate(self.norm_ca(src), shift_ca, scale_ca)
+            # Note: scene_mask should be inverted for key_padding_mask
+            # PyTorch expects True=ignore, but we use True=valid
+            ca_key_padding_mask = ~scene_mask if scene_mask is not None else None
+            x = gate_ca * self.cross_attn(
+                x, scene_tokens, scene_tokens,
+                key_padding_mask=ca_key_padding_mask)[0]
+            src = src + self.dropout_ca(x)
+
+        # FFN with AdaLN (pre-norm)
+        x = modulate(self.norm2(src), shift_mlp, scale_mlp)
+        x = gate_mlp * self.linear2(
+            self.dropout(self.activation(self.linear1(x))))
+        src = src + self.dropout2(x)
+
+        return src
+
+
 def _get_activation_fn(activation):
     if activation == "relu":
         return F.relu
@@ -305,13 +403,125 @@ class InitialPosEncoder(nn.Module):
         return self.encoder(x)
 
 
+class SceneGlobalEncoder(nn.Module):
+    """Encoder for scene global condition (AdaLN injection).
+
+    Pools scene point cloud XYZ coordinates and projects to an embedding.
+    Provides global scene context for trajectory generation.
+    """
+    def __init__(self, input_dim: int = 3, embed_dim: int = 128, pool_type: str = "mean"):
+        super().__init__()
+        self.input_dim = input_dim
+        self.embed_dim = embed_dim
+        self.pool_type = pool_type
+
+        # Pool output dimension depends on pooling type
+        pool_out_dim = input_dim * 2 if pool_type == "mean_std" else input_dim
+
+        self.encoder = nn.Sequential(
+            nn.Linear(pool_out_dim, embed_dim),
+            nn.LayerNorm(embed_dim),
+            nn.GELU(),
+        )
+
+    def forward(self, scene_points: Tensor, scene_mask: Optional[Tensor] = None) -> Tensor:
+        """
+        Args:
+            scene_points: [B, N, 3+F] - scene point cloud (XYZ + optional features)
+            scene_mask: [B, N] - validity mask (True=valid, False=padding)
+
+        Returns:
+            [B, embed_dim] - encoded scene global feature
+        """
+        # Extract XYZ coordinates
+        xyz = scene_points[..., :3]  # [B, N, 3]
+
+        if scene_mask is not None:
+            # Masked pooling
+            mask = scene_mask.unsqueeze(-1).float()  # [B, N, 1]
+            count = mask.sum(dim=1).clamp(min=1)  # [B, 1]
+
+            xyz_sum = (xyz * mask).sum(dim=1)  # [B, 3]
+            xyz_mean = xyz_sum / count  # [B, 3]
+
+            if self.pool_type == "mean_std":
+                # Masked std
+                xyz_diff_sq = ((xyz - xyz_mean.unsqueeze(1)) ** 2) * mask
+                xyz_var = xyz_diff_sq.sum(dim=1) / count.clamp(min=1)
+                xyz_std = torch.sqrt(xyz_var + 1e-6)  # [B, 3]
+                pooled = torch.cat([xyz_mean, xyz_std], dim=-1)  # [B, 6]
+            else:
+                pooled = xyz_mean  # [B, 3]
+        else:
+            xyz_mean = xyz.mean(dim=1)  # [B, 3]
+            if self.pool_type == "mean_std":
+                xyz_std = xyz.std(dim=1)  # [B, 3]
+                pooled = torch.cat([xyz_mean, xyz_std], dim=-1)  # [B, 6]
+            else:
+                pooled = xyz_mean  # [B, 3]
+
+        return self.encoder(pooled)  # [B, embed_dim]
+
+
+class SceneTokenEncoder(nn.Module):
+    """Encoder for scene tokens (cross-attention injection).
+
+    Projects scene point cloud to hidden dimension for use as K/V in cross-attention.
+    """
+    def __init__(self, input_dim: int = 3, hidden_dim: int = 512):
+        super().__init__()
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+
+        self.encoder = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim // 2),
+            nn.LayerNorm(hidden_dim // 2),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 2, hidden_dim),
+        )
+
+    def forward(self, scene_points: Tensor) -> Tensor:
+        """
+        Args:
+            scene_points: [B, N, input_dim] - scene point cloud
+
+        Returns:
+            [B, N, hidden_dim] - encoded scene tokens
+        """
+        return self.encoder(scene_points)
+
+
+def get_cross_attn_layer_indices(cross_attn_layers: str, num_layers: int) -> list:
+    """Parse cross-attention layer specification.
+
+    Args:
+        cross_attn_layers: "all", "even", "odd", or comma-separated indices like "0,2,4,6"
+        num_layers: total number of layers
+
+    Returns:
+        List of layer indices where cross-attention should be applied
+    """
+    if cross_attn_layers == "all":
+        return list(range(num_layers))
+    elif cross_attn_layers == "even":
+        return list(range(0, num_layers, 2))
+    elif cross_attn_layers == "odd":
+        return list(range(1, num_layers, 2))
+    else:
+        # Custom: "0,2,4,6"
+        return [int(x.strip()) for x in cross_attn_layers.split(",")]
+
+
 class DiTEncoder(nn.Module):
     r"""TransformerEncoder is a stack of N encoder layers
 
     Args:
         encoder_layer: an instance of the TransformerEncoderLayer() class (required).
+            Can also be None if encoder_layers list is provided.
         num_layers: the number of sub-encoder-layers in the encoder (required).
         norm: the layer normalization component (optional).
+        encoder_layers: optional list of pre-created encoder layers. If provided,
+            encoder_layer and num_layers are ignored.
 
     Examples::
         >>> encoder_layer = nn.TransformerEncoderLayer(d_model=512, nhead=8)
@@ -321,10 +531,15 @@ class DiTEncoder(nn.Module):
     """
     __constants__ = ['norm']
 
-    def __init__(self, encoder_layer, num_layers, norm=None):
+    def __init__(self, encoder_layer, num_layers, norm=None, encoder_layers=None):
         super(DiTEncoder, self).__init__()
-        self.layers = _get_clones(encoder_layer, num_layers)
-        self.num_layers = num_layers
+        if encoder_layers is not None:
+            # Use pre-created layers directly
+            self.layers = nn.ModuleList(encoder_layers)
+            self.num_layers = len(encoder_layers)
+        else:
+            self.layers = _get_clones(encoder_layer, num_layers)
+            self.num_layers = num_layers
         self.norm = norm
 
     def forward(self,
@@ -332,13 +547,19 @@ class DiTEncoder(nn.Module):
                 c: Tensor,
                 skip: Tensor = None,
                 mask: Optional[Tensor] = None,
-                src_key_padding_mask: Optional[Tensor] = None) -> Tensor:
+                src_key_padding_mask: Optional[Tensor] = None,
+                scene_tokens: Optional[Tensor] = None,
+                scene_mask: Optional[Tensor] = None) -> Tensor:
         r"""Pass the input through the encoder layers in turn.
 
         Args:
             src: the sequence to the encoder (required).
+            c: condition embedding [1, B, d_model].
+            skip: skip connection tensor (optional).
             mask: the mask for the src sequence (optional).
             src_key_padding_mask: the mask for the src keys per batch (optional).
+            scene_tokens: [N, B, d_model] encoded scene tokens for cross-attention (optional).
+            scene_mask: [B, N] scene validity mask (optional, True=valid).
 
         Shape:
             see the docs in Transformer class.
@@ -350,7 +571,9 @@ class DiTEncoder(nn.Module):
                          c=c,
                          skip=skip,
                          src_mask=mask,
-                         src_key_padding_mask=src_key_padding_mask)
+                         src_key_padding_mask=src_key_padding_mask,
+                         scene_tokens=scene_tokens,
+                         scene_mask=scene_mask)
 
         if self.norm is not None:
             output = self.norm(output)
@@ -391,19 +614,51 @@ class MDM_DiT(nn.Module):
                  clip_version=None,
                  two_head=False,
                  use_precomputed_clip=False,
+                 # Text encoder options
+                 text_encoder_type="clip",
+                 text_feature_dim=None,
+                 siglip_model_name="google/siglip2-base-patch16-512",
                  # Initial position condition
                  use_initial_pos=False,
                  initial_pos_dim=117,
                  pos_embed_dim=128,
+                 # Scene global condition (AdaLN)
+                 use_scene_global=False,
+                 scene_global_dim=128,
+                 scene_global_pool="mean",
+                 # Scene cross-attention condition
+                 use_scene_cross_attn=False,
+                 scene_feature_dim=3,
+                 cross_attn_layers="all",
+                 max_scene_points=5000,
                  **kargs):
         super().__init__()
 
         self.use_precomputed_clip = use_precomputed_clip
 
+        # Text encoder settings
+        self.text_encoder_type = text_encoder_type
+        self.siglip_model_name = siglip_model_name
+        # Auto-set text feature dimension based on encoder type
+        if text_feature_dim is None:
+            from model.text_encoders import get_text_feature_dim
+            self.text_feature_dim = get_text_feature_dim(text_encoder_type)
+        else:
+            self.text_feature_dim = text_feature_dim
+
         # Initial position condition
         self.use_initial_pos = use_initial_pos
         self.initial_pos_dim = initial_pos_dim
         self.pos_embed_dim = pos_embed_dim
+
+        # Scene conditioning
+        self.use_scene_global = use_scene_global
+        self.scene_global_dim = scene_global_dim
+        self.scene_global_pool = scene_global_pool
+        self.use_scene_cross_attn = use_scene_cross_attn
+        self.scene_feature_dim = scene_feature_dim
+        self.cross_attn_layers = cross_attn_layers
+        self.max_scene_points = max_scene_points
 
         self.legacy = legacy
         self.modeltype = modeltype
@@ -451,14 +706,38 @@ class MDM_DiT(nn.Module):
         self.emb_trans_dec = emb_trans_dec
 
         scale_only = 'scale' in self.arch
+
+        # Determine which layers should have cross-attention
+        if self.use_scene_cross_attn:
+            cross_attn_layer_indices = get_cross_attn_layer_indices(
+                self.cross_attn_layers, self.num_layers)
+            print(f"Scene cross-attention enabled on layers: {cross_attn_layer_indices}")
+        else:
+            cross_attn_layer_indices = []
+
         if self.arch.startswith('dit_prenorm'):
             print("DiT prenorm")
-            seqTransEncoderLayer = DiTBlockPreNorm(
-                d_model=self.latent_dim,
-                nhead=self.num_heads,
-                dim_feedforward=self.ff_size,
-                dropout=self.dropout,
-                activation=self.activation)
+            if self.use_scene_cross_attn:
+                # Create layers individually with cross-attention on selected layers
+                encoder_layers = []
+                for i in range(self.num_layers):
+                    use_cross_attn = i in cross_attn_layer_indices
+                    layer = DiTBlockPreNormWithCrossAttn(
+                        d_model=self.latent_dim,
+                        nhead=self.num_heads,
+                        dim_feedforward=self.ff_size,
+                        dropout=self.dropout,
+                        activation=self.activation,
+                        use_cross_attn=use_cross_attn)
+                    encoder_layers.append(layer)
+                seqTransEncoderLayer = None  # Will use encoder_layers directly
+            else:
+                seqTransEncoderLayer = DiTBlockPreNorm(
+                    d_model=self.latent_dim,
+                    nhead=self.num_heads,
+                    dim_feedforward=self.ff_size,
+                    dropout=self.dropout,
+                    activation=self.activation)
             add_norm_before_pred = True
             use_skip_connection = False
         elif self.arch.startswith('dit_postnorm'):
@@ -534,23 +813,32 @@ class MDM_DiT(nn.Module):
                                                  skip=use_skip_connection,
                                                  scale_only=scale_only)
 
-        self.seqTransEncoder = DiTEncoder(seqTransEncoderLayer,
-                                          num_layers=self.num_layers)
+        # Create encoder - use pre-created layers if scene cross-attention is enabled
+        if self.use_scene_cross_attn and self.arch.startswith('dit_prenorm'):
+            self.seqTransEncoder = DiTEncoder(
+                encoder_layer=None,
+                num_layers=self.num_layers,
+                encoder_layers=encoder_layers)
+        else:
+            self.seqTransEncoder = DiTEncoder(
+                seqTransEncoderLayer,
+                num_layers=self.num_layers)
 
         self.embed_timestep = TimestepEmbedder(self.latent_dim,
                                                self.sequence_pos_encoder)
 
         if self.cond_mode != 'no_cond':
             if 'text' in self.cond_mode:
-                self.embed_text = nn.Linear(self.clip_dim, self.latent_dim)
-                print('EMBED TEXT')
+                # Use text_feature_dim based on encoder type
+                self.embed_text = nn.Linear(self.text_feature_dim, self.latent_dim)
+                print(f'EMBED TEXT ({self.text_encoder_type}, dim={self.text_feature_dim})')
                 self.clip_version = clip_version
                 if self.use_precomputed_clip:
-                    print('Using precomputed CLIP features - skipping CLIP model loading')
-                    self.clip_model = None
+                    print('Using precomputed text features - skipping text model loading')
+                    self.text_model = None
                 else:
-                    print('Loading CLIP...')
-                    self.clip_model = self.load_and_freeze_clip(clip_version)
+                    print(f'Loading {self.text_encoder_type.upper()} text encoder...')
+                    self.text_model = self.load_and_freeze_text_encoder()
             if 'action' in self.cond_mode:
                 self.embed_action = EmbedAction(self.num_actions,
                                                 self.latent_dim)
@@ -569,13 +857,55 @@ class MDM_DiT(nn.Module):
                 self.pos_proj = nn.Identity()
             print(f'EMBED INITIAL POS (dim={self.initial_pos_dim} -> {self.pos_embed_dim} -> {self.latent_dim})')
 
+        # Scene global encoder (AdaLN injection)
+        if self.use_scene_global:
+            self.embed_scene_global = SceneGlobalEncoder(
+                input_dim=3,  # XYZ coordinates
+                embed_dim=self.scene_global_dim,
+                pool_type=self.scene_global_pool
+            )
+            # Projection layer if scene_global_dim != latent_dim
+            if self.scene_global_dim != self.latent_dim:
+                self.scene_global_proj = nn.Linear(self.scene_global_dim, self.latent_dim)
+            else:
+                self.scene_global_proj = nn.Identity()
+            print(f'EMBED SCENE GLOBAL (pool={self.scene_global_pool}, dim={self.scene_global_dim} -> {self.latent_dim})')
+
+        # Scene token encoder (cross-attention injection)
+        if self.use_scene_cross_attn:
+            self.scene_token_encoder = SceneTokenEncoder(
+                input_dim=self.scene_feature_dim,
+                hidden_dim=self.latent_dim
+            )
+            print(f'EMBED SCENE TOKENS (dim={self.scene_feature_dim} -> {self.latent_dim})')
+
     def parameters_wo_clip(self):
+        """Get all parameters excluding text encoders (CLIP or SigLIP)."""
         return [
             p for name, p in self.named_parameters()
-            if not name.startswith('clip_model.')
+            if not name.startswith('clip_model.') and not name.startswith('text_model.')
         ]
 
+    def load_and_freeze_text_encoder(self):
+        """Load and freeze text encoder based on text_encoder_type."""
+        from model.text_encoders import get_text_encoder
+
+        text_encoder = get_text_encoder(
+            encoder_type=self.text_encoder_type,
+            clip_version=self.clip_version,
+            model_name=self.siglip_model_name,
+            device="cpu"  # Will be moved to correct device later
+        )
+
+        # Freeze weights (already done in get_text_encoder, but make sure)
+        text_encoder.eval()
+        for p in text_encoder.parameters():
+            p.requires_grad = False
+
+        return text_encoder
+
     def load_and_freeze_clip(self, clip_version):
+        """Legacy method for backward compatibility."""
         clip_model, clip_preprocess = clip.load(
             clip_version, device='cpu',
             jit=False)  # Must set jit=False for training
@@ -603,32 +933,19 @@ class MDM_DiT(nn.Module):
             return cond
 
     def encode_text(self, raw_text):
+        """Encode text using the loaded text encoder (CLIP or SigLIP)."""
         # raw_text - list (batch_size length) of strings with input text prompts
         device = next(self.parameters()).device
-        max_text_len = 20 if self.dataset in [
-            'humanml', 'kit'
-        ] else None  # Specific hardcoding for humanml dataset
-        if max_text_len is not None:
-            default_context_length = 77
-            context_length = max_text_len + 2  # start_token + 20 + end_token
-            assert context_length < default_context_length
-            texts = clip.tokenize(
-                raw_text, context_length=context_length, truncate=True
-            ).to(
-                device
-            )  # [bs, context_length] # if n_tokens > context_length -> will truncate
-            # print('texts', texts.shape)
-            zero_pad = torch.zeros(
-                [texts.shape[0], default_context_length - context_length],
-                dtype=texts.dtype,
-                device=texts.device)
-            texts = torch.cat([texts, zero_pad], dim=1)
-            # print('texts after pad', texts.shape, texts)
+
+        # Use the unified text encoder interface
+        if self.text_model is not None:
+            # Move text encoder to correct device if needed
+            text_model_device = next(self.text_model.parameters()).device
+            if text_model_device != device:
+                self.text_model = self.text_model.to(device)
+            return self.text_model.encode_text(raw_text)
         else:
-            texts = clip.tokenize(raw_text, truncate=True).to(
-                device
-            )  # [bs, context_length] # if n_tokens > 77 -> will truncate
-        return self.clip_model.encode_text(texts).float()
+            raise RuntimeError("Text model not loaded. Set use_precomputed_clip=False or provide clip_emb.")
 
     def forward(self, x, timesteps, y=None):
         """
@@ -639,6 +956,8 @@ class MDM_DiT(nn.Module):
             - 'clip_emb': [B, 512] precomputed CLIP embeddings (optional)
             - 'action': [B] action indices (optional)
             - 'initial_pos': [B, initial_pos_dim] initial position (optional)
+            - 'scene_points': [B, N, scene_feature_dim] scene point cloud (optional)
+            - 'scene_mask': [B, N] scene validity mask (optional, True=valid)
             - 'uncond': bool, force unconditional generation (optional)
         """
         bs, njoints, nfeats, nframes = x.shape
@@ -647,15 +966,15 @@ class MDM_DiT(nn.Module):
 
         force_mask = y.get('uncond', False)
         if 'text' in self.cond_mode:
-            # Use precomputed CLIP embeddings if available
+            # Use precomputed text embeddings if available
             if 'clip_emb' in y and y['clip_emb'] is not None:
                 enc_text = y['clip_emb'].to(device).float()
             else:
-                # Fallback: load CLIP model if not already loaded
-                if self.clip_model is None:
-                    print('Loading CLIP model on-the-fly (precomputed features not available)...')
-                    self.clip_model = self.load_and_freeze_clip(self.clip_version)
-                    self.clip_model = self.clip_model.to(device)
+                # Fallback: load text model if not already loaded
+                if self.text_model is None:
+                    print(f'Loading {self.text_encoder_type.upper()} on-the-fly (precomputed features not available)...')
+                    self.text_model = self.load_and_freeze_text_encoder()
+                    self.text_model = self.text_model.to(device)
                 enc_text = self.encode_text(y['text'])
             emb += self.embed_text(
                 self.mask_cond(enc_text, force_mask=force_mask))
@@ -670,13 +989,36 @@ class MDM_DiT(nn.Module):
             pos_emb = self.pos_proj(pos_emb)  # [B, latent_dim]
             emb += pos_emb.unsqueeze(0)  # [1, B, latent_dim]
 
+        # Scene global condition (AdaLN injection)
+        if self.use_scene_global and 'scene_points' in y and y['scene_points'] is not None:
+            scene_points = y['scene_points'].to(device).float()  # [B, N, F]
+            scene_mask = y.get('scene_mask')
+            if scene_mask is not None:
+                scene_mask = scene_mask.to(device)
+            scene_global_emb = self.embed_scene_global(scene_points, scene_mask)  # [B, scene_global_dim]
+            scene_global_emb = self.scene_global_proj(scene_global_emb)  # [B, latent_dim]
+            emb += scene_global_emb.unsqueeze(0)  # [1, B, latent_dim]
+
+        # Scene token encoding (for cross-attention)
+        scene_tokens = None
+        scene_mask_for_attn = None
+        if self.use_scene_cross_attn and 'scene_points' in y and y['scene_points'] is not None:
+            scene_points = y['scene_points'].to(device).float()  # [B, N, F]
+            scene_tokens = self.scene_token_encoder(scene_points)  # [B, N, latent_dim]
+            scene_tokens = scene_tokens.permute(1, 0, 2)  # [N, B, latent_dim]
+            scene_mask_for_attn = y.get('scene_mask')
+            if scene_mask_for_attn is not None:
+                scene_mask_for_attn = scene_mask_for_attn.to(device)  # [B, N]
+
         x = self.input_process(x)
 
         # adding the timestep embed
         skip = x = self.sequence_pos_encoder(x)  # [seqlen, bs, d]
         x = self.seqTransEncoder(
             x, c=emb,
-            skip=skip)  # , src_key_padding_mask=~maskseq)  # [seqlen, bs, d]
+            skip=skip,
+            scene_tokens=scene_tokens,
+            scene_mask=scene_mask_for_attn)  # [seqlen, bs, d]
         output = self.output_process(
             x, c=emb, skip=skip)  # [bs, njoints, nfeats, nframes]
         if self.two_head:
@@ -688,9 +1030,11 @@ class MDM_DiT(nn.Module):
 
     def _apply(self, fn):
         super()._apply(fn)
+        return self
 
     def train(self, *args, **kwargs):
         super().train(*args, **kwargs)
+        return self
 
 
 class PositionalEncoding(nn.Module):

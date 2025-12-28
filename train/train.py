@@ -142,16 +142,17 @@ def main():
     dist_util.setup_dist(args.device)
 
     print("creating data loader...")
-    # Determine CLIP features path if using precomputed CLIP
+    # Determine text features path if using precomputed text embeddings
     use_precomputed_clip = getattr(args, 'use_precomputed_clip', False)
     clip_features_path = None
     if use_precomputed_clip:
         text_type = 'detailed' if getattr(args, 'text_detailed', False) else 'simple'
+        text_encoder_type = getattr(args, 'text_encoder_type', 'clip')
         if args.dataset == 'grab':
-            clip_features_path = f'dataset/GRAB_HANDS/clip_features_{text_type}.pt'
+            clip_features_path = f'dataset/GRAB_HANDS/{text_encoder_type}_features_{text_type}.pt'
         elif args.dataset == 'hot3d':
-            clip_features_path = f'dataset/HOT3D_HANDS/clip_features_{text_type}.pt'
-        print(f"Using precomputed CLIP features from: {clip_features_path}")
+            clip_features_path = f'dataset/HOT3D_HANDS/{text_encoder_type}_features_{text_type}.pt'
+        print(f"Using precomputed {text_encoder_type.upper()} features from: {clip_features_path}")
 
     data_conf = DatasetConfig(
         name=args.dataset,

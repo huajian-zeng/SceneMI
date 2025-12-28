@@ -122,6 +122,31 @@ class ModelOptions:
         default=128,
         metadata={"help": "Embedding dimension for initial position encoder."})
 
+    # Scene global condition (AdaLN)
+    use_scene_global: bool = field(
+        default=False,
+        metadata={"help": "Use scene global pooling as AdaLN condition."})
+    scene_global_dim: int = field(
+        default=128,
+        metadata={"help": "Embedding dimension for scene global encoder."})
+    scene_global_pool: str = field(
+        default="mean",
+        metadata={"help": "Pooling type for scene global condition: 'mean' or 'mean_std'."})
+
+    # Scene cross-attention condition
+    use_scene_cross_attn: bool = field(
+        default=False,
+        metadata={"help": "Use scene point cloud for cross-attention conditioning."})
+    scene_feature_dim: int = field(
+        default=3,
+        metadata={"help": "Feature dimension of scene points (3 for XYZ, or 3+F with features)."})
+    cross_attn_layers: str = field(
+        default="all",
+        metadata={"help": "Which layers to apply cross-attention: 'all', 'even', 'odd', or comma-separated indices."})
+    max_scene_points: int = field(
+        default=5000,
+        metadata={"help": "Maximum number of scene points to use."})
+
 
 @dataclass
 class DataOptions:
@@ -210,9 +235,24 @@ class DataOptions:
         metadata={"help": "If True, use detailed text annotations instead of simple ones."})
     use_precomputed_clip: bool = field(
         default=True,
-        metadata={"help": "Use precomputed CLIP features instead of loading CLIP model. "
-                  "Run 'python -m prepare.preprocess_clip_features' first to generate features. "
-                  "Set to False to load CLIP model on-the-fly."})
+        metadata={"help": "Use precomputed text features instead of loading text encoder model. "
+                  "Run 'python -m prepare.precompute_text_features' first to generate features. "
+                  "Set to False to load text encoder on-the-fly."})
+
+    # Text encoder options
+    text_encoder_type: str = field(
+        default="clip",
+        metadata={
+            "help": "Type of text encoder to use: 'clip' or 'siglip'.",
+            "choices": ["clip", "siglip"]
+        })
+    text_feature_dim: int = field(
+        default=None,
+        metadata={"help": "Dimension of text features. CLIP=512, SigLIP=768. "
+                  "Auto-set based on text_encoder_type if not specified."})
+    siglip_model_name: str = field(
+        default="google/siglip2-base-patch16-512",
+        metadata={"help": "HuggingFace model name for SigLIP encoder."})
 
 @dataclass
 class TrainingOptions:
