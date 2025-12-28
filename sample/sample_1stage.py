@@ -277,9 +277,12 @@ def main():
                     all_motions_downsampled.append(motions_full_ds)
 
             # Evaluate with dataset-specific parameters
+            # For grasp model (pre_grasp=True), use full motion
+            # For full model, skip the grasp phase (first 49 frames)
+            eval_start_frame = 0 if args.pre_grasp else 49
             res = evaluate_sequences(
                 evaluator=evaluator,
-                motions=motions_full[:, :, 49:],
+                motions=motions_full[:, :, eval_start_frame:],
                 seq_names=model_kwargs['y']['data_id'],
                 seq_lens=cur_lengths,
                 args=args,

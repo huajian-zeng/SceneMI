@@ -361,18 +361,25 @@ def main():
         model_kwargs['y']['inpainting_mask'] = torch.zeros(
             (args.num_samples, data_interaction.dataset.t2m_dataset.mean.shape[0], 1, n_frames_post),
             dtype=torch.bool).to(model_device)
+        # Inpaint hand trajectory (0:108) for grasp frames
         model_kwargs['y']['inpainting_mask'][:, :obj_pose_idcs[0], :, :n_frames] = True
+        # Inpaint object pose (108:117) for grasp frames - object is static during grasp
+        model_kwargs['y']['inpainting_mask'][:, obj_pose_idcs[0]:obj_pose_idcs[1], :, :n_frames] = True
         model_kwargs['y']['inpainted_motion'] = torch.zeros(
             (args.num_samples, data_interaction.dataset.t2m_dataset.mean.shape[0], 1, n_frames_post),
             dtype=torch.float32).to(model_device)
-        model_kwargs['y']['do_inpainting'] = args_interaction.inpainting  # Control whether to do inpainting during sampling
+        model_kwargs['y']['do_inpainting'] = args_interaction.inpainting
 
         # Inpainted motion should be in POSE SPACE (untransformed)
-        # The diffusion code will handle transformation internally during inpainting
+        # Fill in the known grasp trajectory from Stage 1
         model_kwargs['y']['inpainted_motion'][:, :obj_pose_idcs[0], :, :n_frames] = torch.tensor(
             np.array(cur_motions_grasp_pose_space)[-1]).permute(0, 3, 1, 2)[:, :obj_pose_idcs[0], :, -n_frames:].to(model_device)
-        model_kwargs['y']['inpainted_motion'][:, obj_pose_idcs[0]:, :, :n_frames] = inpaint_motion_p2p[:, obj_pose_idcs[0]:, :, :n_frames]
-        # NOTE: Do NOT transform here - diffusion expects pose space
+        # Object pose: use GT frame 0 and keep static for all grasp frames
+        # (object doesn't move until interaction phase)
+        obj_pose_initial = motion_gt[:, :, obj_pose_idcs[0]:obj_pose_idcs[1], 0:1]  # [bs, 1, 9, 1]
+        obj_pose_static = obj_pose_initial.expand(-1, -1, -1, n_frames)  # [bs, 1, 9, n_frames]
+        model_kwargs['y']['inpainted_motion'][:, obj_pose_idcs[0]:obj_pose_idcs[1], :, :n_frames] = \
+            obj_pose_static.permute(0, 2, 1, 3).to(model_device)
 
         if args_interaction.pre_grasp:
             model_kwargs['y']['inpainted_motion'] = inpaint_traj_p2p.to(model_device)
