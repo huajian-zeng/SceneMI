@@ -79,6 +79,17 @@ def collate(batch):
             clip_embs_tensor = torch.stack(clip_embs, dim=0)
             cond['y'].update({'clip_emb': clip_embs_tensor})
 
+    # Extract initial position (frame 0) from motion_full
+    # motion_full shape: [B, njoints, nfeats, T] -> initial_pos: [B, njoints * nfeats]
+    if 'motion_full' in notnone_batches[0]:
+        motion_full_batch = [b['motion_full'] for b in notnone_batches]
+        motion_full_tensor = collate_tensors(motion_full_batch)
+        # Extract first frame and flatten: [B, njoints, nfeats, T] -> [B, njoints * nfeats]
+        # motion_full shape is [B, njoints, nfeats, T], so [:, :, :, 0] gives [B, njoints, nfeats]
+        initial_pos = motion_full_tensor[:, :, :, 0]  # [B, njoints, nfeats]
+        initial_pos = initial_pos.reshape(initial_pos.shape[0], -1)  # [B, njoints * nfeats]
+        cond['y'].update({'initial_pos': initial_pos})
+
     return motion, cond
 
 # an adapter to our collate func

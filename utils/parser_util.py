@@ -107,6 +107,21 @@ class ModelOptions:
             "Model is trained unconditionally. That is, it is constrained by neither text nor action. Currently tested on HumanAct12 only."
         })
 
+    # ============================================================================
+    # Scene Conditioning Options (DiT only)
+    # ============================================================================
+
+    # Initial position condition (frame 0)
+    use_initial_pos: bool = field(
+        default=False,
+        metadata={"help": "Use initial position (frame 0) as condition for DiT model."})
+    initial_pos_dim: int = field(
+        default=117,
+        metadata={"help": "Dimension of initial position (117 for full representation)."})
+    pos_embed_dim: int = field(
+        default=128,
+        metadata={"help": "Embedding dimension for initial position encoder."})
+
 
 @dataclass
 class DataOptions:
@@ -190,6 +205,9 @@ class DataOptions:
         default=False,
         metadata={"help": "Drop redundant joints information for HumanML3D only. "
                   "Keep only 4 (root) + 21*3 joints position"})
+    text_detailed: bool = field(
+        default=True,
+        metadata={"help": "If True, use detailed text annotations instead of simple ones."})
     use_precomputed_clip: bool = field(
         default=True,
         metadata={"help": "Use precomputed CLIP features instead of loading CLIP model. "

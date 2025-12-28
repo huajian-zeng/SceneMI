@@ -278,6 +278,33 @@ def _get_activation_fn(activation):
         "activation should be relu/gelu, not {}".format(activation))
 
 
+class InitialPosEncoder(nn.Module):
+    """Encoder for initial position (frame 0) condition.
+
+    Takes the first frame of the motion sequence and projects it to an embedding.
+    Used for anchoring generated trajectories to a specific starting pose.
+    """
+    def __init__(self, input_dim: int = 117, embed_dim: int = 128):
+        super().__init__()
+        self.input_dim = input_dim
+        self.embed_dim = embed_dim
+        self.encoder = nn.Sequential(
+            nn.Linear(input_dim, embed_dim),
+            nn.LayerNorm(embed_dim),
+            nn.GELU(),
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        """
+        Args:
+            x: [B, input_dim] - initial position (frame 0)
+
+        Returns:
+            [B, embed_dim] - encoded initial position
+        """
+        return self.encoder(x)
+
+
 class DiTEncoder(nn.Module):
     r"""TransformerEncoder is a stack of N encoder layers
 
@@ -364,10 +391,19 @@ class MDM_DiT(nn.Module):
                  clip_version=None,
                  two_head=False,
                  use_precomputed_clip=False,
+                 # Initial position condition
+                 use_initial_pos=False,
+                 initial_pos_dim=117,
+                 pos_embed_dim=128,
                  **kargs):
         super().__init__()
 
         self.use_precomputed_clip = use_precomputed_clip
+
+        # Initial position condition
+        self.use_initial_pos = use_initial_pos
+        self.initial_pos_dim = initial_pos_dim
+        self.pos_embed_dim = pos_embed_dim
 
         self.legacy = legacy
         self.modeltype = modeltype
@@ -520,6 +556,18 @@ class MDM_DiT(nn.Module):
                                                 self.latent_dim)
                 print('EMBED ACTION')
 
+        # Initial position encoder
+        if self.use_initial_pos:
+            self.embed_initial_pos = InitialPosEncoder(
+                input_dim=self.initial_pos_dim,
+                embed_dim=self.pos_embed_dim
+            )
+            # Projection layer if pos_embed_dim != latent_dim
+            if self.pos_embed_dim != self.latent_dim:
+                self.pos_proj = nn.Linear(self.pos_embed_dim, self.latent_dim)
+            else:
+                self.pos_proj = nn.Identity()
+            print(f'EMBED INITIAL POS (dim={self.initial_pos_dim} -> {self.pos_embed_dim} -> {self.latent_dim})')
 
     def parameters_wo_clip(self):
         return [
@@ -586,14 +634,20 @@ class MDM_DiT(nn.Module):
         """
         x: [batch_size, njoints, nfeats, max_frames], denoted x_t in the paper
         timesteps: [batch_size] (int)
+        y: dict containing:
+            - 'text': list of strings (optional)
+            - 'clip_emb': [B, 512] precomputed CLIP embeddings (optional)
+            - 'action': [B] action indices (optional)
+            - 'initial_pos': [B, initial_pos_dim] initial position (optional)
+            - 'uncond': bool, force unconditional generation (optional)
         """
         bs, njoints, nfeats, nframes = x.shape
+        device = next(self.parameters()).device
         emb = self.embed_timestep(timesteps)  # [1, bs, d]
 
         force_mask = y.get('uncond', False)
         if 'text' in self.cond_mode:
             # Use precomputed CLIP embeddings if available
-            device = next(self.parameters()).device
             if 'clip_emb' in y and y['clip_emb'] is not None:
                 enc_text = y['clip_emb'].to(device).float()
             else:
@@ -608,6 +662,13 @@ class MDM_DiT(nn.Module):
         if 'action' in self.cond_mode:
             action_emb = self.embed_action(y['action'])
             emb += self.mask_cond(action_emb, force_mask=force_mask)
+
+        # Initial position condition
+        if self.use_initial_pos and 'initial_pos' in y and y['initial_pos'] is not None:
+            initial_pos = y['initial_pos'].to(device).float()  # [B, initial_pos_dim]
+            pos_emb = self.embed_initial_pos(initial_pos)  # [B, pos_embed_dim]
+            pos_emb = self.pos_proj(pos_emb)  # [B, latent_dim]
+            emb += pos_emb.unsqueeze(0)  # [1, B, latent_dim]
 
         x = self.input_process(x)
 

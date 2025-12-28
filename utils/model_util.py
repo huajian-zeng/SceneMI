@@ -136,6 +136,10 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
         'obj_enc': args.obj_enc,
         'motion_enc_frames': args.motion_enc_frames,
         'use_precomputed_clip': getattr(args, 'use_precomputed_clip', False),
+        # Initial position condition (DiT only)
+        'use_initial_pos': getattr(args, 'use_initial_pos', False),
+        'initial_pos_dim': getattr(args, 'initial_pos_dim', 117),
+        'pos_embed_dim': getattr(args, 'pos_embed_dim', 128),
     }
 
 

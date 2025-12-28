@@ -79,15 +79,17 @@ def parse_config_arg():
                         help='Config name from configs/card.py')
     parser.add_argument('--add_timestamp', action='store_true',
                         help='Add timestamp to save directory')
+    parser.add_argument('--comment', type=str, default='',
+                        help='Optional comment prefix for save directory')
     args, remaining = parser.parse_known_args()
     # Remove parsed args from sys.argv for subsequent parsing
     sys.argv = [sys.argv[0]] + remaining
-    return args.config, args.add_timestamp
+    return args.config, args.add_timestamp, args.comment
 
 
 def main():
     # First parse --config to get the config class
-    config_name, add_timestamp = parse_config_arg()
+    config_name, add_timestamp, comment = parse_config_arg()
     config_cls = get_config_class(config_name)
 
     print(f"Using config: {config_name}")
@@ -95,10 +97,25 @@ def main():
     # Now parse all arguments using the config class as base
     args = train_args(base_cls=config_cls)
 
-    # Add timestamp to save_dir if requested
-    if add_timestamp and args.save_dir:
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        args.save_dir = f"{args.save_dir}_{timestamp}"
+    # Add comment prefix and timestamp to save_dir if requested
+    if args.save_dir:
+        # Extract base name from save_dir (e.g., "save/diffh2o_full" -> "diffh2o_full")
+        save_dir_parts = args.save_dir.rsplit('/', 1)
+        if len(save_dir_parts) == 2:
+            save_parent, save_name = save_dir_parts
+        else:
+            save_parent, save_name = '.', save_dir_parts[0]
+
+        # Add comment prefix
+        if comment:
+            save_name = f"{comment}_{save_name}"
+
+        # Add timestamp suffix
+        if add_timestamp:
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            save_name = f"{save_name}_{timestamp}"
+
+        args.save_dir = f"{save_parent}/{save_name}"
 
     # Show diffusion type
     if getattr(args, 'use_flow_matching', False):
