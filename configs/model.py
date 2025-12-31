@@ -37,7 +37,7 @@ class _traj(ModelOptions, DataOptions, DiffusionOptions, TrainingOptions,
     avg_model_beta: float = 0.9999
     batch_size: int = 128
     save_interval: int = 10_000
-    num_steps: int = 200_000
+    num_steps: int = 500_000
 
     # Evaluation during training
     eval_during_training: bool = False
@@ -45,7 +45,7 @@ class _traj(ModelOptions, DataOptions, DiffusionOptions, TrainingOptions,
     eval_batch_size: int = 16
 
     # Early stopping
-    early_stop_patience: int = 5  # Set to 0 to disable
+    early_stop_patience: int = 0  # Set to 0 to disable
     early_stop_metric: str = 'mse_corr_combined'  # Combined: low MSE + high correlation
     early_stop_min_delta: float = 0.0
     early_stop_mode: str = 'min'  # 'min' for mse_corr_combined

@@ -2,6 +2,7 @@
 
 # Python
 import argparse
+import json
 import os
 import shutil
 
@@ -147,6 +148,7 @@ def render_sequence(
 
 
     count = 0
+    sample_text_mapping = {}  # Mapping from sample index to text
 
     for rep in range(num_reps):
         for i in range(range_min // num_reps, range_max // num_reps):
@@ -462,12 +464,11 @@ def render_sequence(
                 # Add _gt suffix for ground truth visualization
                 gt_suffix = "_gt" if vis_gt else ""
                 video_folder = "/ours_videos" + gt_suffix + "/"
+                video_name = str(count).zfill(4) + gt_suffix + ".mp4"
                 v.save_video(
                     video_dir="/".join(pose_data_path.split("/")[:-1])
                     + video_folder
-                    + str(count).zfill(4)
-                    + gt_suffix
-                    + ".mp4",
+                    + video_name,
                     frame_dir="/".join(pose_data_path.split("/")[:-1])
                     + video_folder
                     + str(count).zfill(4)
@@ -476,6 +477,13 @@ def render_sequence(
                     output_fps=30,
                 )
 
+                # Record sample to text mapping
+                sample_idx = rep * (range_max - range_min) // num_reps + i
+                sample_text_mapping[video_name] = {
+                    "text": texts[sample_idx],
+                    "seq_name": seq_name,
+                    "length": int(lengths[sample_idx]),
+                }
 
                 nodes = v.scene.nodes.copy()
                 for node in nodes:
@@ -483,6 +491,14 @@ def render_sequence(
                         v.scene.remove(node)
             ### Count the actual number of sequences (if some are skipped)
             count += 1
+
+    # Save sample to text mapping as JSON
+    if save_video and sample_text_mapping:
+        gt_suffix = "_gt" if vis_gt else ""
+        video_folder = "/ours_videos" + gt_suffix + "/"
+        json_path = "/".join(pose_data_path.split("/")[:-1]) + video_folder + "sample_text_mapping.json"
+        with open(json_path, "w") as f:
+            json.dump(sample_text_mapping, f, indent=2)
 
     if not save_video:
         v.run()
