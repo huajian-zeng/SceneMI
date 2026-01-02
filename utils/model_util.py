@@ -152,7 +152,7 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
         'scene_global_dim': getattr(args, 'scene_global_dim', 128),
         'scene_global_pool': getattr(args, 'scene_global_pool', 'mean'),
         # Scene cross-attention condition (DiT only)
-        'use_scene_cross_attn': getattr(args, 'use_scene_cross_attn', False),
+        'use_scene_local': getattr(args, 'use_scene_local', False),
         'scene_feature_dim': getattr(args, 'scene_feature_dim', 3),
         'cross_attn_layers': getattr(args, 'cross_attn_layers', 'all'),
         'max_scene_points': getattr(args, 'max_scene_points', 5000),

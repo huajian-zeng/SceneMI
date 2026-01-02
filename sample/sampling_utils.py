@@ -199,17 +199,25 @@ def load_dataset(args, max_frames: int, n_frames: int, shuffle: bool = None):
     if shuffle is None:
         shuffle = getattr(args, 'random_order', False)
 
-    # Determine text features path if using precomputed text embeddings
-    use_precomputed_clip = getattr(args, 'use_precomputed_clip', False)
-    clip_features_path = None
-    if use_precomputed_clip:
-        text_type = 'detailed' if getattr(args, 'text_detailed', False) else 'simple'
-        text_encoder_type = getattr(args, 'text_encoder_type', 'clip')
-        if args.dataset == 'grab':
-            clip_features_path = f'dataset/GRAB_HANDS/{text_encoder_type}_features_{text_type}.pt'
-        elif args.dataset == 'hot3d':
-            clip_features_path = f'dataset/HOT3D_HANDS/{text_encoder_type}_features_{text_type}.pt'
-        print(f"Using precomputed {text_encoder_type.upper()} features from: {clip_features_path}")
+    # Auto-detect precomputed text features
+    text_type = 'detailed' if getattr(args, 'text_detailed', False) else 'simple'
+    text_encoder_type = getattr(args, 'text_encoder_type', 'clip')
+    if args.dataset == 'grab':
+        clip_features_path = f'dataset/GRAB_HANDS/{text_encoder_type}_features_{text_type}.pt'
+    elif args.dataset == 'hot3d':
+        clip_features_path = f'dataset/HOT3D_HANDS/{text_encoder_type}_features_{text_type}.pt'
+    else:
+        clip_features_path = None
+
+    # Auto-detect: use precomputed features if file exists
+    if clip_features_path and os.path.exists(clip_features_path):
+        use_precomputed_clip = True
+        print(f"[Auto-detect] Using precomputed {text_encoder_type.upper()} features from: {clip_features_path}")
+    else:
+        use_precomputed_clip = False
+        if clip_features_path:
+            print(f"[Auto-detect] Precomputed features not found at {clip_features_path}, will use on-the-fly encoding")
+        clip_features_path = None
 
     conf = DatasetConfig(
         name=args.dataset,

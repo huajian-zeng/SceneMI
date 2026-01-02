@@ -55,6 +55,13 @@ class DatasetConfig:
     wrist_only: bool = False
     use_precomputed_clip: bool = False
     clip_features_path: str = None
+    # Scene point cloud options (auto-loaded when use_scene_global or use_scene_local is True)
+    use_scene_global: bool = False
+    use_scene_local: bool = False
+    scene_data_root: str = '/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed'
+    max_scene_points: int = 50000
+    scene_feature_dim: int = 771  # 3 (xyz) + 768 (langfeat)
+    scene_downsample: int = 50000  # Use pre-downsampled files with this many points. 0 = original files
 
 
 def get_dataset(conf: DatasetConfig):
@@ -86,6 +93,12 @@ def get_dataset(conf: DatasetConfig):
                        wrist_only=conf.wrist_only,
                        use_precomputed_clip=conf.use_precomputed_clip,
                        clip_features_path=conf.clip_features_path,
+                       # Scene point cloud options (auto-load when scene_global or scene_local is enabled)
+                       use_scene_points=(conf.use_scene_global or conf.use_scene_local),
+                       scene_data_root=conf.scene_data_root,
+                       max_scene_points=conf.max_scene_points,
+                       scene_feature_dim=conf.scene_feature_dim,
+                       scene_downsample=conf.scene_downsample,
                        )
     else:
         raise NotImplementedError()

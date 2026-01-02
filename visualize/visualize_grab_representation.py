@@ -34,6 +34,12 @@ from pytorch3d.transforms import rotation_6d_to_matrix
 from scipy.spatial.transform import Rotation as R
 
 from visualize.vis_utils import GENDER_MAP
+from visualize.scene_utils import (
+    load_scene_points_aligned,
+    get_recording_id_from_seq_name,
+    SCENE_DATA_ROOT,
+    ANCHORS_ROOT,
+)
 
 torch.set_grad_enabled(False)
 
@@ -566,6 +572,40 @@ def main(args: argparse.Namespace):
         axes_radius=args.axis_size * 0.05,
     )
 
+    # Add scene point cloud visualization (HOT3D only)
+    if args.show_scene and dataset_type == "hot3d":
+        try:
+            print(f"Loading scene point cloud for sequence: {seq_id}")
+
+            # Load scene points with coordinate transform and anchor centering
+            scene_points, scene_colors, has_anchor = load_scene_points_aligned(
+                seq_id,
+                scene_data_root=args.scene_data_root,
+                anchors_root=ANCHORS_ROOT,
+                max_points=args.scene_max_points,
+            )
+            print(f"Loaded {len(scene_points)} scene points (anchor applied: {has_anchor})")
+
+            if not has_anchor:
+                print("Warning: No anchor found - scene may not be aligned with motion")
+
+            # Convert colors to uint8 for viser
+            scene_colors_uint8 = (scene_colors * 255).astype(np.uint8)
+
+            # Add point cloud to scene
+            server.scene.add_point_cloud(
+                name="scene",
+                points=scene_points,
+                colors=scene_colors_uint8,
+                point_size=args.scene_point_size,
+            )
+            print(f"Scene point cloud added with PCA-based coloring")
+
+        except FileNotFoundError as e:
+            print(f"Warning: Could not load scene - {e}")
+        except Exception as e:
+            print(f"Warning: Error loading scene - {e}")
+
     state = {"idx": start_idx}
 
     frame_slider = server.gui.add_slider(
@@ -749,6 +789,31 @@ if __name__ == "__main__":
         type=int,
         default=8080,
         help="Port for the Viser server.",
+    )
+    # Scene visualization arguments (HOT3D only)
+    parser.add_argument(
+        "--show_scene",
+        action="store_true",
+        default=False,
+        help="Show scene point cloud with PCA-colored features (HOT3D only).",
+    )
+    parser.add_argument(
+        "--scene_data_root",
+        type=str,
+        default=SCENE_DATA_ROOT,
+        help="Root directory for preprocessed scene data.",
+    )
+    parser.add_argument(
+        "--scene_max_points",
+        type=int,
+        default=5000,
+        help="Maximum number of scene points to display.",
+    )
+    parser.add_argument(
+        "--scene_point_size",
+        type=float,
+        default=0.003,
+        help="Point size for scene visualization.",
     )
 
     args = parser.parse_args()

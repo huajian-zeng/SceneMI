@@ -36,8 +36,8 @@ Examples:
     # With timestamp in save directory
     python -m train.train --config diffh2o_full --add_timestamp
 """
-
 import os
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import sys
 import json
 import argparse
@@ -178,6 +178,13 @@ def main():
         wrist_only=getattr(args, 'wrist_only', False),
         use_precomputed_clip=use_precomputed_clip,
         clip_features_path=clip_features_path,
+        # Scene point cloud options (auto-load when scene_global or scene_local is enabled)
+        use_scene_global=getattr(args, 'use_scene_global', False),
+        use_scene_local=getattr(args, 'use_scene_local', False),
+        scene_data_root=getattr(args, 'scene_data_root', '/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed'),
+        max_scene_points=getattr(args, 'scene_data_max_points', 5000),
+        scene_feature_dim=getattr(args, 'scene_feature_dim', 771),
+        scene_downsample=getattr(args, 'scene_downsample', 50000),
     )
     data = get_dataset_loader(data_conf)
 

@@ -133,10 +133,10 @@ class ModelOptions:
         default="mean",
         metadata={"help": "Pooling type for scene global condition: 'mean' or 'mean_std'."})
 
-    # Scene cross-attention condition
-    use_scene_cross_attn: bool = field(
+    # Scene local cross-attention condition
+    use_scene_local: bool = field(
         default=False,
-        metadata={"help": "Use scene point cloud for cross-attention conditioning."})
+        metadata={"help": "Use scene point cloud for local cross-attention conditioning (fine-grained spatial)."})
     scene_feature_dim: int = field(
         default=3,
         metadata={"help": "Feature dimension of scene points (3 for XYZ, or 3+F with features)."})
@@ -144,8 +144,11 @@ class ModelOptions:
         default="all",
         metadata={"help": "Which layers to apply cross-attention: 'all', 'even', 'odd', or comma-separated indices."})
     max_scene_points: int = field(
-        default=5000,
+        default=50000,
         metadata={"help": "Maximum number of scene points to use."})
+    scene_downsample: int = field(
+        default=50000,
+        metadata={"help": "Use pre-downsampled scene data with this many points. 0 = use original files."})
 
 
 @dataclass
@@ -250,6 +253,15 @@ class DataOptions:
         default=None,
         metadata={"help": "Dimension of text features. CLIP=512, SigLIP=768. "
                   "Auto-set based on text_encoder_type if not specified."})
+
+    # Scene point cloud data options (for HOT3D dataset)
+    # Note: Scene points are automatically loaded when use_scene_global or use_scene_local is True
+    scene_data_root: str = field(
+        default="/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed",
+        metadata={"help": "Root directory containing preprocessed scene data."})
+    scene_data_max_points: int = field(
+        default=50000,
+        metadata={"help": "Maximum number of scene points to load per sequence."})
     siglip_model_name: str = field(
         default="google/siglip2-base-patch16-512",
         metadata={"help": "HuggingFace model name for SigLIP encoder."})
@@ -662,10 +674,8 @@ def parse_and_load_from_model(parser: HfArgumentParser,
     additional_fields = ['motion_enc_frames']
     args_to_overwrite.extend(additional_fields)
 
-    # Fields that should NOT be overwritten from saved args (always use current default)
-    # use_precomputed_clip: always use precomputed CLIP features
-    args_to_preserve = ['use_precomputed_clip']
-    args_to_overwrite = [a for a in args_to_overwrite if a not in args_to_preserve]
+    # Note: use_precomputed_clip is now auto-detected in sampling_utils.py based on file existence
+    # So we don't need to preserve it here anymore
 
     # load args from model
     if model_path is not None:

@@ -8,6 +8,7 @@ from os.path import join as pjoin
 import random
 import codecs as cs
 from tqdm import tqdm
+from pathlib import Path
 
 from torch.utils.data._utils.collate import default_collate
 from data_loaders.humanml.utils.word_vectorizer import WordVectorizer
@@ -17,6 +18,21 @@ from data_loaders.humanml.utils.data_utils import (
     OBJECT_LIST, OBJECT_LIST_NEW, OBJECT_NEW2ORIGINAL_DICT,
     HOT3D_OBJECT_LIST
 )
+
+# Optional: plyfile for loading point clouds
+try:
+    from plyfile import PlyData
+    HAS_PLYFILE = True
+except ImportError:
+    HAS_PLYFILE = False
+
+# Coordinate transformation matrix (same as in process_hot3d_dataset.py)
+# Rotates world coordinates 90 degrees clockwise around Z axis
+COORD_TRANSFORM = np.array([
+    [ 0,  -1,  0],
+    [1,  0,  0],
+    [ 0,  0,  1]
+], dtype=np.float32)
 
 def collate_fn(batch):
     batch.sort(key=lambda x: x[3], reverse=True)
@@ -52,10 +68,32 @@ class Text2MotionDatasetV2(data.Dataset):
                  object_new2original_dict=None,
                  dataset_name='grab',
                  use_precomputed_clip=False,
-                 clip_features_path=None):
+                 clip_features_path=None,
+                 # Scene point cloud options
+                 use_scene_points=False,
+                 scene_data_root='/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed',
+                 max_scene_points=50000,
+                 scene_feature_dim=771,
+                 scene_downsample=0):
         self.opt = opt
         self.dataset_name = dataset_name
         self.w_vectorizer = w_vectorizer
+
+        # Scene point cloud options
+        self.use_scene_points = use_scene_points and dataset_name == 'hot3d'
+        self.scene_data_root = scene_data_root
+        self.max_scene_points = max_scene_points
+        self.scene_feature_dim = scene_feature_dim
+        self.scene_downsample = scene_downsample  # 0 = use original files, >0 = use pre-downsampled files
+        self._scene_cache = {}  # Cache scene points per sequence
+
+        if self.use_scene_points:
+            if not HAS_PLYFILE:
+                print("Warning: plyfile not installed. Install with 'pip install plyfile' to enable scene point loading.")
+                self.use_scene_points = False
+            else:
+                downsample_info = f", downsample={scene_downsample}" if scene_downsample > 0 else ""
+                print(f"Scene points enabled: root={scene_data_root}, max_points={max_scene_points}{downsample_info}")
 
         # Precomputed CLIP features
         self.use_precomputed_clip = use_precomputed_clip
@@ -254,6 +292,128 @@ class Text2MotionDatasetV2(data.Dataset):
         std, mean = self.get_std_mean(traject_only)
         return data * std + mean
 
+    def _get_sequence_name_from_data_id(self, data_id):
+        """Extract sequence name from data_id for scene loading.
+
+        HOT3D format: P{id}_{hash}_{object_name}_{seq_num}
+        Returns: P{id}_{hash} (the sequence directory name)
+        """
+        parts = data_id.split('_')
+        if len(parts) >= 2:
+            return f"{parts[0]}_{parts[1]}"
+        return None
+
+    def _load_anchor(self, data_id):
+        """Load anchor position for a specific interaction.
+
+        Returns:
+            anchor: np.ndarray [3] - anchor position in transformed coordinates
+            Returns None if loading fails.
+        """
+        anchor_path = Path(self.opt.data_root) / 'anchors' / f'{data_id}.npy'
+        if anchor_path.exists():
+            return np.load(str(anchor_path)).astype(np.float32)
+        return None
+
+    def _load_scene_points(self, data_id):
+        """Load scene points and features for a sequence, aligned with motion data.
+
+        The scene points are transformed and centered to match the motion coordinate system:
+        1. Apply COORD_TRANSFORM (90-degree Z rotation) to match motion coordinates
+        2. Subtract anchor position to center at object position
+
+        Returns:
+            scene_points: torch.Tensor [N, D] where D = 3 + feature_dim (771 for HOT3D)
+            Returns None if loading fails.
+        """
+        # Cache key includes data_id since anchor differs per interaction
+        if data_id in self._scene_cache:
+            return self._scene_cache[data_id]
+
+        seq_name = self._get_sequence_name_from_data_id(data_id)
+        if seq_name is None:
+            self._scene_cache[data_id] = None
+            return None
+
+        seq_path = Path(self.scene_data_root) / seq_name
+
+        # Determine file paths based on whether to use pre-downsampled files
+        if self.scene_downsample > 0:
+            # Use pre-downsampled files (much faster loading)
+            ply_path = seq_path / 'gaussian_generation' / 'point_cloud' / 'iteration_30000' / f'point_cloud_{self.scene_downsample}.ply'
+            feat_path = seq_path / 'scene_features' / 'point_cloud' / f'pred_langfeat_{self.scene_downsample}.npy'
+        else:
+            # Use original files
+            ply_path = seq_path / 'gaussian_generation' / 'point_cloud' / 'iteration_30000' / 'point_cloud.ply'
+            feat_path = seq_path / 'scene_features' / 'point_cloud' / 'pred_langfeat.npy'
+
+        if not ply_path.exists() or not feat_path.exists():
+            self._scene_cache[data_id] = None
+            return None
+
+        # Load anchor for this interaction
+        anchor = self._load_anchor(data_id)
+        if anchor is None:
+            print(f"Warning: Anchor not found for {data_id}, scene points will not be centered")
+            anchor = np.zeros(3, dtype=np.float32)
+
+        try:
+            # Load point cloud
+            plydata = PlyData.read(str(ply_path))
+            xyz = np.stack([
+                np.asarray(plydata['vertex']['x']),
+                np.asarray(plydata['vertex']['y']),
+                np.asarray(plydata['vertex']['z'])
+            ], axis=-1).astype(np.float32)  # [N, 3]
+
+            # Load features (downsampled files are saved as float16 for space efficiency)
+            features = np.load(str(feat_path)).astype(np.float32)  # [N, 768]
+
+            # Verify shapes match
+            if xyz.shape[0] != features.shape[0]:
+                print(f"Warning: Point cloud ({xyz.shape[0]}) and features ({features.shape[0]}) size mismatch for {seq_name}")
+                min_n = min(xyz.shape[0], features.shape[0])
+                xyz = xyz[:min_n]
+                features = features[:min_n]
+
+            # Subsample if needed (skip if using pre-downsampled files)
+            n_points = xyz.shape[0]
+            if self.scene_downsample == 0 and n_points > self.max_scene_points:
+                indices = np.random.choice(n_points, self.max_scene_points, replace=False)
+                xyz = xyz[indices]
+                features = features[indices]
+
+            # Align scene points with motion data:
+            # 1. Apply COORD_TRANSFORM to match motion coordinate system
+            xyz_before = xyz.mean(axis=0).copy()
+            xyz = xyz @ COORD_TRANSFORM.T  # [N, 3]
+            # 2. Center at anchor position (object position at transition frame)
+            xyz = xyz - anchor  # [N, 3]
+            xyz_after = xyz.mean(axis=0)
+
+            # Log alignment info (only for first few samples)
+            if len(self._scene_cache) < 3:
+                print(f"[Scene Alignment] {data_id}")
+                print(f"  Anchor: {anchor}")
+                print(f"  Scene center before: {xyz_before} -> after: {xyz_after}")
+
+            # Combine xyz and features
+            scene_points = np.concatenate([xyz, features], axis=-1)  # [N, 771]
+
+            # Pad to max_scene_points if needed
+            if scene_points.shape[0] < self.max_scene_points:
+                padding = np.zeros((self.max_scene_points - scene_points.shape[0], scene_points.shape[1]), dtype=np.float32)
+                scene_points = np.concatenate([scene_points, padding], axis=0)
+
+            scene_points = torch.from_numpy(scene_points)
+            self._scene_cache[data_id] = scene_points
+            return scene_points
+
+        except Exception as e:
+            print(f"Error loading scene points for {data_id}: {e}")
+            self._scene_cache[data_id] = None
+            return None
+
     def inv_transform_th(self, data, traject_only=None, use_rand_proj=None):
         use_rand_proj = self.use_rand_proj if use_rand_proj is None else use_rand_proj
         if use_rand_proj:
@@ -368,8 +528,13 @@ class Text2MotionDatasetV2(data.Dataset):
                 # Caption not found in precomputed features - will fall back to on-the-fly encoding
                 pass
 
+        # Load scene points if enabled (aligned with motion coordinates)
+        scene_points = None
+        if self.use_scene_points:
+            scene_points = self._load_scene_points(data_id)
+
         return word_embeddings, pos_one_hots, caption, sent_len, motion, m_length, '_'.join(
-            tokens), obj_bps, self.motion_enc_frames, motion_full, data_id, clip_emb
+            tokens), obj_bps, self.motion_enc_frames, motion_full, data_id, clip_emb, scene_points
 
     def init_random_projection(self, save_at, scale: float, proj_matrix_name=''):
 
@@ -464,6 +629,12 @@ class HumanML3D(data.Dataset):
                  object_new2original_dict=None,
                  use_precomputed_clip=False,
                  clip_features_path=None,
+                 # Scene point cloud options
+                 use_scene_points=False,
+                 scene_data_root='/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed',
+                 max_scene_points=50000,
+                 scene_feature_dim=771,
+                 scene_downsample=50000,
                  **kwargs):
         self.mode = mode
         # dataset_name will be set from opt after get_opt() call
@@ -548,7 +719,13 @@ class HumanML3D(data.Dataset):
             object_new2original_dict=object_new2original_dict,
             dataset_name=self.dataset_name,
             use_precomputed_clip=self.use_precomputed_clip,
-            clip_features_path=self.clip_features_path)
+            clip_features_path=self.clip_features_path,
+            # Scene point cloud options
+            use_scene_points=use_scene_points,
+            scene_data_root=scene_data_root,
+            max_scene_points=max_scene_points,
+            scene_feature_dim=scene_feature_dim,
+            scene_downsample=scene_downsample)
         # End test
         self.num_actions = 1  # dummy placeholder
 

@@ -90,6 +90,19 @@ def collate(batch):
         initial_pos = initial_pos.reshape(initial_pos.shape[0], -1)  # [B, njoints * nfeats]
         cond['y'].update({'initial_pos': initial_pos})
 
+    # Collate scene points if available
+    if 'scene_points' in notnone_batches[0] and notnone_batches[0]['scene_points'] is not None:
+        scene_points_list = [b['scene_points'] for b in notnone_batches]
+        # Check if all scene_points are valid tensors
+        if all(sp is not None for sp in scene_points_list):
+            scene_points = torch.stack(scene_points_list, dim=0)  # [B, N, D]
+            # Create scene_mask: True for valid points (non-zero xyz)
+            scene_mask = (scene_points[..., :3].abs().sum(dim=-1) > 1e-6)  # [B, N]
+            cond['y'].update({
+                'scene_points': scene_points,
+                'scene_mask': scene_mask,
+            })
+
     return motion, cond
 
 # an adapter to our collate func
@@ -105,6 +118,7 @@ def t2m_collate(batch):
         'motion_full': torch.tensor(b[9].T).float().unsqueeze(1),
         'data_id': b[10],
         'clip_emb': b[11] if len(b) > 11 else None,
+        'scene_points': b[12] if len(b) > 12 else None,
     } for b in batch]
 
     return collate(adapted_batch)
