@@ -22,8 +22,10 @@ Examples:
         --grasp_model_path save/diffh2o_grasp/model.pt \\
         --guidance
 """
-import copy
 import os
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+import copy
 import numpy as np
 import torch
 
@@ -157,7 +159,7 @@ def main():
     print(f"NUM REPS: {num_reps}")
 
     # Get conditioning thresholds based on diffusion type
-    cond_until, impute_until = get_conditioning_thresholds(is_flow_matching)
+    cond_until, impute_until_grasp, impute_until_interaction = get_conditioning_thresholds(is_flow_matching)
 
     # Initialize result containers
     all_motions = []
@@ -292,7 +294,7 @@ def main():
         grasp_model_kwargs['y']['do_inpainting'] = args.inpainting  # Control whether to do inpainting during sampling
 
         grasp_model_kwargs['y']['cond_until'] = cond_until
-        grasp_model_kwargs['y']['impute_until'] = impute_until
+        grasp_model_kwargs['y']['impute_until'] = impute_until_grasp
         grasp_model_kwargs['y']['impute_until_second_stage'] = cond_until
         grasp_model_kwargs['y']['inpainted_motion_second_stage'] = inpaint_traj_points[:, :motion_gt_grasp.shape[1]].to(model_device)
         grasp_model_kwargs['y']['inpainting_mask_second_stage'] = inpaint_traj_mask_points[:, :motion_gt_grasp.shape[1]].to(model_device)
@@ -303,8 +305,9 @@ def main():
 
         # Setup guidance for Stage 1
         if args.guidance:
+            CondKeyLocationsClass = get_guidance_class(is_flow_matching)
             if is_flow_matching:
-                cond_fn_traj = CondKeyLocations(
+                cond_fn_traj = CondKeyLocationsClass(
                     target=target,
                     target_mask=target_mask,
                     inv_transform=data.dataset.t2m_dataset.inv_transform_th,
@@ -369,6 +372,9 @@ def main():
             (args.num_samples, data_interaction.dataset.t2m_dataset.mean.shape[0], 1, n_frames_post),
             dtype=torch.float32).to(model_device)
         model_kwargs['y']['do_inpainting'] = args_interaction.inpainting
+        # Stage 2: inpainted_motion is in POSE space (from sample_to_hand_motion which applies inv_transform)
+        # The smoothflow code will transform it to normalized space using data_transform_fn
+        model_kwargs['y']['inpainted_in_pose_space'] = True
 
         # Inpainted motion should be in POSE SPACE (untransformed)
         # Fill in the known grasp trajectory from Stage 1
@@ -384,6 +390,9 @@ def main():
         if args_interaction.pre_grasp:
             model_kwargs['y']['inpainted_motion'] = inpaint_traj_p2p.to(model_device)
             model_kwargs['y']['inpainting_mask'] = inpaint_traj_mask_p2p.to(model_device)
+            # inpaint_traj_p2p is already in normalized space (from get_grasp_references)
+            # Override the pose space flag set at line 374
+            model_kwargs['y']['inpainted_in_pose_space'] = False
             args.do_inpaint = True
 
         if not args.do_inpaint and "inpainted_motion" in model_kwargs['y'].keys():
@@ -392,7 +401,7 @@ def main():
 
         model_kwargs['y']['log_id'] = rep_i
         model_kwargs['y']['cond_until'] = cond_until
-        model_kwargs['y']['impute_until'] = impute_until
+        model_kwargs['y']['impute_until'] = impute_until_interaction
 
         diffusion.data_get_mean_fn = data_interaction.dataset.t2m_dataset.get_std_mean
         diffusion.data_transform_fn = data_interaction.dataset.t2m_dataset.transform_th
@@ -412,14 +421,17 @@ def main():
 
             target_mask_s2 = model_kwargs['y']['inpainting_mask'].permute(0, 3, 2, 1)
 
+            CondKeyLocationsClass = get_guidance_class(is_flow_matching)
             if is_flow_matching:
-                cond_fn = CondKeyLocations(
+                # Note: use_rand_projection=False for guidance to avoid gradient numerical instability
+                # The random projection inverse is not well-conditioned for gradient computation
+                cond_fn = CondKeyLocationsClass(
                     target=target_s2,
                     target_mask=target_mask_s2,
                     inv_transform=data_interaction.dataset.t2m_dataset.inv_transform_th,
                     classifier_scale=args_interaction.classifier_scale,
                     use_mse_loss=args_interaction.gen_mse_loss,
-                    use_rand_projection=args_interaction.use_random_proj,
+                    use_rand_projection=False,  # Disabled for numerical stability in guidance
                     cut_frame=n_frames_post,
                     stop_cond_from=model_kwargs['y'].get('cond_until', 0),
                 )
@@ -459,6 +471,17 @@ def main():
             data_interaction.dataset.t2m_dataset.inv_transform)
 
         cur_motions_pose_space = np.array(cur_motions_pose_space)[0]
+
+        # POSTPROCESS: Force object pose to be static for grasp frames
+        # This fixes the issue where impute_until < 1.0 allows the model to modify
+        # object pose in the final sampling steps, causing unintended object movement
+        if args_interaction.inpainting:
+            # Get initial object pose from GT and replicate for all grasp frames
+            obj_pose_gt_initial = motion_gt[:, :, obj_pose_idcs[0]:obj_pose_idcs[1], 0:1].cpu().numpy()  # [bs, 1, 9, 1]
+            obj_pose_gt_static = np.tile(obj_pose_gt_initial, (1, 1, 1, n_frames))  # [bs, 1, 9, n_frames]
+            # cur_motions_pose_space shape: [bs, 1, T, D], object pose at D=108:117
+            cur_motions_pose_space[:, :, :n_frames, obj_pose_idcs[0]:obj_pose_idcs[1]] = \
+                obj_pose_gt_static.transpose(0, 1, 3, 2)
 
         # Postprocess
         positions_left, positions_right, global_orient_l, global_orient_r, obj_pos = recover_from_ric(

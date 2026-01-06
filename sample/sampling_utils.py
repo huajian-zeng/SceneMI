@@ -324,24 +324,31 @@ def fix_ambiguous_object_names(texts_pre: List[str], texts: List[str]) -> Tuple[
     return texts_pre, texts
 
 
-def get_conditioning_thresholds(is_flow_matching: bool) -> Tuple[float, float]:
+def get_conditioning_thresholds(is_flow_matching: bool) -> Tuple[float, float, float]:
     """Get conditioning thresholds based on diffusion type.
 
     For Flow Matching: t in [0, 1], t=0 is noise, t=1 is data
         - Stop conditioning when t > threshold (near data)
     For DDPM: t in [1000, 0], t=1000 is noise, t=0 is data
         - Stop conditioning when t < threshold (near data)
+
+    Returns:
+        cond_until: threshold for guidance
+        impute_until_grasp: threshold for grasp stage inpainting
+        impute_until_interaction: threshold for interaction stage inpainting
     """
     if is_flow_matching:
         # Flow Matching: higher values = closer to data
-        cond_until = 0.98    # Stop guidance when t > 0.98
-        impute_until = 1.0   # Stop inpainting when t > 0.9
+        cond_until = 0.98             # Stop guidance when t > 0.98
+        impute_until_grasp = 0.9 # Grasp: high constraint to follow keyframe trajectory
+        impute_until_interaction = 0.5 # Interaction: constraint for grasp frames inpainting
     else:
         # DDPM: lower values = closer to data
-        cond_until = 20      # Stop guidance when t < 20
-        impute_until = 100   # Stop inpainting when t < 100
+        cond_until = 20                # Stop guidance when t < 20
+        impute_until_grasp = 100       # Stop inpainting when t < 100
+        impute_until_interaction = 100
 
-    return cond_until, impute_until
+    return cond_until, impute_until_grasp, impute_until_interaction
 
 
 def sample_ddpm(

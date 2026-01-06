@@ -141,12 +141,16 @@ class CondKeyLocationsFlowMatching:
     def __call__(self, x_t, t, y=None):
         """
         x_t: noisy sample (requires_grad=True)
-        t: time
+        t: time in [0, 1], where t=0 is noise and t=1 is data
         y: dict, may contain:
             - grasp_model: whether running in trajectory-only mode
+
+        Note: For Flow Matching, we STOP guidance when t > stop_cond_from (near data)
+        This is opposite to DDPM where we stop when t < threshold
         """
         t_val = t[0].item() if t.dim() > 0 else float(t)
-        if t_val < self.stop_cond_from:
+        # Stop guidance when t > stop_cond_from (near clean data)
+        if t_val > self.stop_cond_from:
             return torch.zeros_like(x_t)
 
         if y is None:

@@ -108,7 +108,7 @@ def main():
     print(f"NUM REPS: {num_reps}")
 
     # Get conditioning thresholds based on diffusion type
-    cond_until, impute_until = get_conditioning_thresholds(is_flow_matching)
+    cond_until, impute_until, _ = get_conditioning_thresholds(is_flow_matching)
 
     # Initialize result containers
     all_motions = []

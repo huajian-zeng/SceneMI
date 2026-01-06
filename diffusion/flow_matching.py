@@ -350,6 +350,20 @@ class FlowMatching:
         inpainting_enabled = y.get('do_inpainting', False)
         do_inpainting = inpainting_enabled and inpainted_motion is not None and inpainting_mask is not None
 
+        # Check if inpainted_motion is in pose space (needs transformation) or normalized space (use directly)
+        # - Stage 1: inpaint_traj_p2p is already in normalized space -> inpainted_in_pose_space = False
+        # - Stage 2: cur_motions_grasp_pose_space is in pose space -> inpainted_in_pose_space = True
+        inpainted_in_pose_space = y.get('inpainted_in_pose_space', False)
+
+        # DEBUG: Print inpainting setup
+        print(f"[DEBUG FlowMatching] do_inpainting: {do_inpainting}, inpainting_enabled: {inpainting_enabled}")
+        print(f"[DEBUG FlowMatching] inpainted_in_pose_space: {inpainted_in_pose_space}")
+        print(f"[DEBUG FlowMatching] impute_until: {impute_until}")
+        print(f"[DEBUG FlowMatching] has transform_fn: {hasattr(self, 'data_transform_fn') and self.data_transform_fn is not None}")
+        if inpainted_motion is not None:
+            print(f"[DEBUG FlowMatching] inpainted_motion shape: {inpainted_motion.shape}, mask shape: {inpainting_mask.shape}")
+            print(f"[DEBUG FlowMatching] mask True count: {inpainting_mask.sum().item()}, total: {inpainting_mask.numel()}")
+
         # Pre-sample fixed noise for consistent inpainting trajectory
         if do_inpainting:
             inpaint_noise = torch.randn_like(inpainted_motion)
@@ -358,7 +372,8 @@ class FlowMatching:
             else:
                 inpaint_noise_s2 = None
 
-        iterator = range(self.num_sampling_steps)
+        N = self.num_sampling_steps
+        iterator = range(N)
         if progress:
             iterator = tqdm(iterator, desc="Flow Matching Sampling")
 
@@ -368,6 +383,8 @@ class FlowMatching:
         # impute_until = 0.9 means: apply inpainting when t <= 0.9, stop when t > 0.9
         # impute_until_s2 = 0.98 means: apply second stage when 0.9 < t <= 0.98
         def get_inpaint_params(t_val):
+            if not do_inpainting:
+                return None, None, None
             # Check second stage first (higher threshold, finer inpainting near data)
             if inpainted_motion_s2 is not None and impute_until < t_val <= impute_until_s2:
                 mask = inpainting_mask_s2 if inpainting_mask_s2 is not None else inpainting_mask
@@ -378,21 +395,58 @@ class FlowMatching:
                 return inpainted_motion, inpainting_mask, inpaint_noise
             return None, None, None
 
+        def apply_inpainting(x_curr, next_t_val, step_idx):
+            """Apply inpainting to x_curr at next_t_val.
+
+            Following SmoothFlow approach: do inpainting in normalized space.
+            - If inpainted_motion is in pose space, transform to normalized first
+            - Then inpaint directly in normalized space
+            """
+            target, mask, fixed_noise = get_inpaint_params(next_t_val)
+
+            # DEBUG: Print on first and last steps
+            if step_idx == 0 or step_idx == N - 1:
+                print(f"[DEBUG FlowMatching] Step {step_idx}, next_t_val: {next_t_val:.3f}, target is None: {target is None}")
+
+            if target is None:
+                return x_curr
+
+            # Check if inpainted_motion is in pose space and needs transformation
+            # inpainted_in_pose_space=True means target is in pose space (Stage 2)
+            # inpainted_in_pose_space=False means target is already in normalized space (Stage 1)
+            if inpainted_in_pose_space and hasattr(self, 'data_transform_fn') and self.data_transform_fn is not None:
+                # Transform target from pose space to normalized space
+                target_normalized = self.data_transform_fn(
+                    target.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+                # NOTE: Do NOT transform noise! Noise should remain standard Gaussian.
+                # The OT path x_t = t * x1 + (1-t) * noise expects x1 in normalized space
+                # and noise as standard Gaussian.
+            else:
+                # Target is already in normalized space
+                target_normalized = target
+
+            # Use the original fixed_noise (standard Gaussian) - do NOT transform it
+            noise_for_inpaint = fixed_noise
+
+            next_t_expanded = torch.ones(B, 1, 1, 1, device=device) * next_t_val
+            # Compute noised target in normalized space: x_t = t * x1 + (1-t) * noise
+            inpainted_x_next = self.get_x_t(target_normalized, noise_for_inpaint, next_t_expanded)
+
+            # Inpaint directly in normalized space
+            x_curr = x_curr * (~mask) + inpainted_x_next * mask
+
+            # DEBUG: Verify inpainting worked at this step
+            if step_idx == N - 2:
+                diff_at_step = (x_curr[mask] - inpainted_x_next[mask]).abs()
+                print(f"[DEBUG FlowMatching] Step {step_idx} inpaint check - max diff: {diff_at_step.max().item():.6f}")
+
+            return x_curr
+
         # Euler integration from t=0 (noise) to t=1 (data)
         for i in iterator:
-            t_val = i / self.num_sampling_steps
+            t_val = i / N
             t = torch.ones(B, device=device) * t_val
             t_expanded = t[:, None, None, None]
-
-            # Apply inpainting BEFORE model prediction
-            # This ensures model sees correct OT path in masked regions
-            if do_inpainting:
-                target, mask, fixed_noise = get_inpaint_params(t_val)
-                if target is not None:
-                    # Compute noised target: x_t = t * x1 + (1-t) * noise
-                    inpainted_x_t = self.get_x_t(target, fixed_noise, t_expanded)
-                    # Replace masked regions
-                    x = x * (~mask) + inpainted_x_t * mask
 
             # Model forward (no grad needed for model itself)
             with torch.no_grad():
@@ -406,21 +460,55 @@ class FlowMatching:
                 with torch.enable_grad():
                     grad = cond_fn(x, t, y=y)
                 if grad is not None:
-                    v = v + grad.detach()
+                    # Time-dependent scaling: reduce guidance as we approach clean data (t->1)
+                    # At t=0 (noise): full guidance, at t=1 (data): no guidance
+                    # This matches the intuition that we need more guidance early in sampling
+                    guidance_scale = (1.0 - t_val)
+
+                    # DEBUG: Print gradient statistics
+                    grad_norm = grad.norm().item()
+                    grad_max = grad.abs().max().item()
+                    if i == 0 or i == N // 2 or i == N - 1:
+                        print(f"[DEBUG Guidance] Step {i}, t={t_val:.3f}, scale={guidance_scale:.3f}, "
+                              f"grad_norm={grad_norm:.4f}, grad_max={grad_max:.4f}")
+
+                    # Clip gradient to prevent numerical instability
+                    grad = torch.clamp(grad, -1.0, 1.0)
+                    v = v + grad.detach() * guidance_scale
                 x = x.detach()
 
             # Euler step
             x = x + v * dt
 
-            # Apply inpainting AFTER Euler step to enforce constraint
-            # This prevents drift in masked regions caused by the velocity update
+            # Apply inpainting AFTER Euler step to enforce constraint (like SmoothFlow)
             if do_inpainting:
-                next_t_val = (i + 1) / self.num_sampling_steps
-                target, mask, fixed_noise = get_inpaint_params(next_t_val)
-                if target is not None:
-                    next_t_expanded = torch.ones(B, 1, 1, 1, device=device) * next_t_val
-                    inpainted_x_next = self.get_x_t(target, fixed_noise, next_t_expanded)
-                    x = x * (~mask) + inpainted_x_next * mask
+                next_t_val = (i + 1) / N
+                x = apply_inpainting(x, next_t_val, i)
+
+        # DEBUG: Verify inpainting consistency at the end of sampling
+        if do_inpainting and inpainted_motion is not None:
+            # Check if inpainted_motion is in pose space
+            if inpainted_in_pose_space and hasattr(self, 'data_transform_fn') and self.data_transform_fn is not None:
+                # Transform target from pose to normalized space for comparison
+                target_normalized = self.data_transform_fn(
+                    inpainted_motion.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+            else:
+                # Target is already in normalized space
+                target_normalized = inpainted_motion
+
+            # Compare in normalized space
+            x_masked = x[inpainting_mask]
+            target_masked = target_normalized[inpainting_mask]
+
+            diff = (x_masked - target_masked).abs()
+            max_diff = diff.max().item()
+            mean_diff = diff.mean().item()
+
+            print(f"[DEBUG FlowMatching Inpainting] Max diff: {max_diff:.6f}, Mean diff: {mean_diff:.6f}")
+            if max_diff > 0.01:
+                print(f"[WARNING FlowMatching] Inpainting mismatch! Max diff {max_diff:.6f} > 0.01")
+                print(f"  x_masked sample: {x_masked[:5].tolist()}")
+                print(f"  target_masked sample: {target_masked[:5].tolist()}")
 
         return x
 
