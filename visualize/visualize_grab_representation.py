@@ -806,7 +806,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--scene_max_points",
         type=int,
-        default=5000,
+        default=50000,
         help="Maximum number of scene points to display.",
     )
     parser.add_argument(

@@ -188,6 +188,9 @@ def render_sequence(
                 sbj_vtemp_rhand = trimesh.load("assets/" + GENDER_MAP[sbj_id] + "/" + sbj_id + "_rhand.ply")
 
             # Load MANO hand models
+            # HOT3D uses 15D PCA, GRAB uses 24D PCA
+            num_pca = 15 if dataset == 'hot3d' else 24
+
             if sbj_vtemp_lhand is not None:
                 smpl_layer_lhand = SMPLLayer(
                     model_type="mano",
@@ -195,7 +198,7 @@ def render_sequence(
                     v_template=sbj_vtemp_lhand.vertices,
                     flat_hand_mean=True,
                     is_rhand=False,
-                    num_pca_comps=24,
+                    num_pca_comps=num_pca,
                 )
                 smpl_layer_rhand = SMPLLayer(
                     model_type="mano",
@@ -203,7 +206,7 @@ def render_sequence(
                     v_template=sbj_vtemp_rhand.vertices,
                     flat_hand_mean=True,
                     is_rhand=True,
-                    num_pca_comps=24,
+                    num_pca_comps=num_pca,
                 )
             else:
                 # HOT3D: use default MANO templates with flat_hand_mean=False
@@ -212,14 +215,14 @@ def render_sequence(
                     use_pca=args.is_pca,
                     flat_hand_mean=False,
                     is_rhand=False,
-                    num_pca_comps=24,
+                    num_pca_comps=num_pca,
                 )
                 smpl_layer_rhand = SMPLLayer(
                     model_type="mano",
                     use_pca=args.is_pca,
                     flat_hand_mean=False,
                     is_rhand=True,
-                    num_pca_comps=24,
+                    num_pca_comps=num_pca,
                 )
 
             if vis_gt:
@@ -262,7 +265,8 @@ def render_sequence(
                 )
 
             # Get object pose
-            obj_verts = obj_mesh.vertices
+            obj_verts = obj_mesh.vertices.copy()
+
             obj_rot = rotation_6d_to_matrix(torch.tensor(feature_vec[:, -6:])).reshape(
                 -1, 3, 3
             ).numpy()
@@ -281,8 +285,13 @@ def render_sequence(
             ).as_rotvec()
 
             # Retrieve local hand rotations
-            joint_rotations_l = feature_vec[:, 6:30]
-            joint_rotations_r = feature_vec[:, 36:60]
+            # HOT3D uses 15D PCA (6:21 and 36:51), GRAB uses 24D PCA (6:30 and 36:60)
+            if dataset == 'hot3d':
+                joint_rotations_l = feature_vec[:, 6:21]
+                joint_rotations_r = feature_vec[:, 36:51]
+            else:
+                joint_rotations_l = feature_vec[:, 6:30]
+                joint_rotations_r = feature_vec[:, 36:60]
 
             # Translate sequence to avoid overlap
             if not save_video:
@@ -293,11 +302,11 @@ def render_sequence(
 
             trans_l = (
                 pos_left
-                - smpl_layer_lhand.bm(hand_pose=torch.zeros((1, 24)).to(device)).joints[0, 0]
+                - smpl_layer_lhand.bm(hand_pose=torch.zeros((1, num_pca)).to(device)).joints[0, 0]
             ).detach().cpu().numpy()
             trans_r = (
                 pos_right
-                - smpl_layer_rhand.bm(hand_pose=torch.zeros((1, 24)).to(device))
+                - smpl_layer_rhand.bm(hand_pose=torch.zeros((1, num_pca)).to(device))
                 .joints[0, 0]
             ).detach().cpu().numpy()
 
@@ -320,7 +329,8 @@ def render_sequence(
             )
 
             # Create object sequences
-            obj_verts = np.matmul(obj_verts, obj_rot)
+            # Apply rotation: vertices @ R^T (same as visualize_grab_representation.py)
+            obj_verts = np.matmul(obj_verts, obj_rot.transpose(0, 2, 1))
             obj_verts += feature_vec[:, np.newaxis, -9:-6]
 
             if not save_video:
@@ -360,9 +370,9 @@ def render_sequence(
                 obj_rot_kf = rotation_6d_to_matrix(
                     torch.tensor(feature_vec_kf[:, -6:])
                 ).reshape(-1, 3, 3)
-                obj_verts_kf = obj_mesh.vertices
+                obj_verts_kf = obj_mesh.vertices.copy()
                 obj_verts_kf = np.tile(
-                    obj_mesh.vertices, (feature_vec_kf.shape[0], 1, 1)
+                    obj_verts_kf, (feature_vec_kf.shape[0], 1, 1)
                 )
 
                 pos_left_kf = feature_vec_kf[:, np.newaxis, :3]
@@ -385,12 +395,17 @@ def render_sequence(
                     ).numpy()
                 ).as_rotvec()
 
-                joint_rotations_l_kf = feature_vec_kf[:, 6:30]
-                joint_rotations_r_kf = feature_vec_kf[:, 36:60]
+                # HOT3D uses 15D PCA, GRAB uses 24D PCA
+                if dataset == 'hot3d':
+                    joint_rotations_l_kf = feature_vec_kf[:, 6:21]
+                    joint_rotations_r_kf = feature_vec_kf[:, 36:51]
+                else:
+                    joint_rotations_l_kf = feature_vec_kf[:, 6:30]
+                    joint_rotations_r_kf = feature_vec_kf[:, 36:60]
 
                 trans_l_kf = (
                     pos_left_kf[:, 0]
-                    - smpl_layer_lhand.bm(hand_pose=torch.zeros((1, 24)).to(device))
+                    - smpl_layer_lhand.bm(hand_pose=torch.zeros((1, num_pca)).to(device))
                     .joints[0, 0]
                     .detach()
                     .cpu()
@@ -398,7 +413,7 @@ def render_sequence(
                 )
                 trans_r_kf = (
                     pos_right_kf[:, 0]
-                    - smpl_layer_rhand.bm(hand_pose=torch.zeros((1, 24)).to(device))
+                    - smpl_layer_rhand.bm(hand_pose=torch.zeros((1, num_pca)).to(device))
                     .joints[0, 0]
                     .detach()
                     .cpu()
@@ -426,8 +441,9 @@ def render_sequence(
                 )
 
 
+                # Apply rotation: vertices @ R^T
                 obj_verts_kf = torch.matmul(
-                    torch.tensor(obj_verts_kf, dtype=torch.float32), obj_rot_kf
+                    torch.tensor(obj_verts_kf, dtype=torch.float32), obj_rot_kf.transpose(1, 2)
                 ).numpy()
 
                 if not save_video:
