@@ -2133,30 +2133,36 @@ class EgodexPipeline:
             # Step 5: MANO fitting
             mano_path = self._get_output_path(self.mano_dir, category, index, "_mano.npz")
             if start_step <= 4:
-                if self.config.verbose:
-                    print("[Step 5/6] Fitting MANO parameters...")
+                # Skip if MANO fits already exist
+                if mano_path.exists():
+                    if self.config.verbose:
+                        print(f"[Step 5/6] MANO fits already exist, loading from {mano_path}")
+                    mano_fits = dict(np.load(mano_path))
+                else:
+                    if self.config.verbose:
+                        print("[Step 5/6] Fitting MANO parameters...")
 
-                h5_path_for_mano = Path(meta['hdf5_path'])
-                step = int(meta.get('downsample_step', 1))
+                    h5_path_for_mano = Path(meta['hdf5_path'])
+                    step = int(meta.get('downsample_step', 1))
 
-                with h5py.File(h5_path_for_mano, 'r') as root:
-                    n_frames = root['/transforms/leftHand'].shape[0]
-                frame_indices = np.arange(0, n_frames, step)
+                    with h5py.File(h5_path_for_mano, 'r') as root:
+                        n_frames = root['/transforms/leftHand'].shape[0]
+                    frame_indices = np.arange(0, n_frames, step)
 
-                mano_fits = fit_mano_sequence(
-                    self.model_manager,
-                    h5_path_for_mano,
-                    frame_indices,
-                    verbose=self.config.verbose,
-                    use_batch=self.config.mano_use_batch,
-                    batch_size=self.config.mano_batch_size,
-                    temporal_weight=self.config.mano_temporal_weight,
-                )
-                mano_fits['frame_indices'] = frame_indices
-                mano_fits['downsample_step'] = step
+                    mano_fits = fit_mano_sequence(
+                        self.model_manager,
+                        h5_path_for_mano,
+                        frame_indices,
+                        verbose=self.config.verbose,
+                        use_batch=self.config.mano_use_batch,
+                        batch_size=self.config.mano_batch_size,
+                        temporal_weight=self.config.mano_temporal_weight,
+                    )
+                    mano_fits['frame_indices'] = frame_indices
+                    mano_fits['downsample_step'] = step
 
-                # Save MANO fits
-                np.savez(mano_path, **mano_fits)
+                    # Save MANO fits
+                    np.savez(mano_path, **mano_fits)
             else:
                 # Load existing MANO fits
                 if mano_path.exists():

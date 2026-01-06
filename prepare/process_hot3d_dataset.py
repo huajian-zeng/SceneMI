@@ -639,10 +639,17 @@ def process_interaction(
     source_fps: float = 30.0,
     target_fps: float = 20.0,
     verbose: bool = False,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str, np.ndarray]:
     """Process a single interaction segment using hot3d API.
 
     Handles missing frames by detecting invalid data and interpolating.
+
+    Returns:
+        full_seq: Full 117D motion sequence
+        grasp_seq: Grasp phase (interpolated to grasp_len)
+        inter_seq: Interaction phase
+        text: Action label text
+        anchor: Anchor position (object position at transition, in transformed coords)
     """
     object_id = interaction['object_id']
     start_ts = interaction['start_timestamp_ns']
@@ -806,7 +813,7 @@ def process_interaction(
 
     text = interaction.get('action_label', '').strip().strip('"')
 
-    return full_seq, grasp_interp, inter_seq, text
+    return full_seq, grasp_interp, inter_seq, text, anchor
 
 
 # =============================================================================
@@ -825,8 +832,9 @@ class Hot3dPipeline:
         self.grasp_dir = self.out_root / 'diffh2o_representation_grasp'
         self.inter_dir = self.out_root / 'diffh2o_representation_interaction'
         self.texts_dir = self.out_root / 'texts_detailed'
+        self.anchors_dir = self.out_root / 'anchors'
 
-        for d in [self.full_dir, self.grasp_dir, self.inter_dir, self.texts_dir]:
+        for d in [self.full_dir, self.grasp_dir, self.inter_dir, self.texts_dir, self.anchors_dir]:
             d.mkdir(parents=True, exist_ok=True)
 
         # Load spacy
@@ -994,7 +1002,7 @@ class Hot3dPipeline:
                 continue
 
             try:
-                full_seq, grasp_seq, inter_seq, text = process_interaction(
+                full_seq, grasp_seq, inter_seq, text, anchor = process_interaction(
                     interaction,
                     data_provider,
                     self.object_meshes[object_id],
@@ -1007,6 +1015,7 @@ class Hot3dPipeline:
                 np.save(self.full_dir / f'{seq_id}.npy', full_seq)
                 np.save(self.grasp_dir / f'{seq_id}.npy', grasp_seq)
                 np.save(self.inter_dir / f'{seq_id}.npy', inter_seq)
+                np.save(self.anchors_dir / f'{seq_id}.npy', anchor)
 
                 formatted_text = format_text_diffh2o(text, self.nlp)
                 with open(self.texts_dir / f'{seq_id}.txt', 'w') as f:
@@ -1020,6 +1029,7 @@ class Hot3dPipeline:
                     'grasp_len': len(grasp_seq),
                     'inter_len': len(inter_seq),
                     'text': text,
+                    'anchor': anchor.tolist(),
                 })
 
                 if self.config.verbose:
