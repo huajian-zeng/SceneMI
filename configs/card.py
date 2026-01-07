@@ -347,3 +347,50 @@ class hot3d_full_dit_smoothflow(
     time_mu: float = -0.8
     time_sigma: float = 0.8
     guidance_scale: float = 2.5
+
+
+# ============================================================================
+# EgoDex Experiment Configurations (Grasp only - EgoDex has no full/interaction data)
+# ============================================================================
+
+# Grasp with UNet (DDPM)
+@dataclass
+class egodex_grasp(
+        data.egodex_grasp,
+        model.traj_unet_adagn_swx,
+):
+    save_dir: str = 'save/egodex_grasp'
+
+# Grasp with DiT (DDPM)
+@dataclass
+class egodex_grasp_dit(
+        data.egodex_grasp,
+        model.traj_dit_prenorm,
+):
+    save_dir: str = 'save/egodex_grasp_dit'
+
+# Grasp with DiT + Flow Matching
+@dataclass
+class egodex_grasp_dit_flow(
+        data.egodex_grasp,
+        model.traj_dit_prenorm,
+):
+    save_dir: str = 'save/egodex_grasp_dit_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+
+# Grasp with DiT + SmoothFlow
+@dataclass
+class egodex_grasp_dit_smoothflow(
+        data.egodex_grasp,
+        model.traj_dit_prenorm,
+):
+    save_dir: str = 'save/egodex_grasp_dit_smoothflow'
+    use_flow_matching: bool = True
+    use_smoothflow: bool = True
+    num_sampling_steps: int = 50
+    sigma_min: float = 0.0
+    clip_tau: float = 0.05
+    time_mu: float = -0.8
+    time_sigma: float = 0.8
+    guidance_scale: float = 2.5

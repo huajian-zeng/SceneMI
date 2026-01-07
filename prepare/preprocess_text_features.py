@@ -48,7 +48,7 @@ def parse_args():
     parser.add_argument('--batch_size', type=int, default=256,
                         help='Batch size for encoding')
     parser.add_argument('--datasets', nargs='+', default=['grab', 'hot3d'],
-                        choices=['grab', 'hot3d'],
+                        choices=['grab', 'hot3d', 'egodex'],
                         help='Datasets to process')
     return parser.parse_args()
 
@@ -179,6 +179,7 @@ def main():
     dataset_roots = {
         'grab': 'dataset/GRAB_HANDS',
         'hot3d': 'dataset/HOT3D_HANDS',
+        'egodex': 'dataset/EGODEX_HANDS',
     }
 
     # Process each dataset

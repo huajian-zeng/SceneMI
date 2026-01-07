@@ -71,6 +71,12 @@ def get_dataset_fps(args) -> int:
     return 15 if is_hot3d_dataset(args) else 30
 
 
+def is_egodex_dataset(args) -> bool:
+    """Check if using EgoDex dataset."""
+    dataset_name = getattr(args, 'dataset', 'grab')
+    return 'egodex' in dataset_name.lower()
+
+
 def create_evaluator(args):
     """Create the appropriate evaluator based on dataset type.
 
@@ -78,9 +84,12 @@ def create_evaluator(args):
         args: Arguments containing dataset type and model paths
 
     Returns:
-        Evaluator instance (EvalNode for GRAB, EvalNodeHOT3D for HOT3D)
+        Evaluator instance (EvalNode for GRAB, EvalNodeHOT3D for HOT3D, EvalNodeEgoDex for EgoDex)
     """
-    if is_hot3d_dataset(args):
+    if is_egodex_dataset(args):
+        from eval.eval_egodex import EvalNodeEgoDex
+        return EvalNodeEgoDex(mano_model_path=args.mano_model_path)
+    elif is_hot3d_dataset(args):
         from eval.eval_hot3d import EvalNodeHOT3D
         return EvalNodeHOT3D(mano_model_path=args.mano_model_path)
     else:
@@ -206,6 +215,8 @@ def load_dataset(args, max_frames: int, n_frames: int, shuffle: bool = None):
         clip_features_path = f'dataset/GRAB_HANDS/{text_encoder_type}_features_{text_type}.pt'
     elif args.dataset == 'hot3d':
         clip_features_path = f'dataset/HOT3D_HANDS/{text_encoder_type}_features_{text_type}.pt'
+    elif args.dataset == 'egodex':
+        clip_features_path = f'dataset/EGODEX_HANDS/{text_encoder_type}_features_{text_type}.pt'
     else:
         clip_features_path = None
 

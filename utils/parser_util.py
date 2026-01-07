@@ -122,33 +122,33 @@ class ModelOptions:
         default=128,
         metadata={"help": "Embedding dimension for initial position encoder."})
 
-    # Scene global condition (AdaLN)
-    use_scene_global: bool = field(
-        default=False,
-        metadata={"help": "Use scene global pooling as AdaLN condition."})
-    scene_global_dim: int = field(
-        default=128,
-        metadata={"help": "Embedding dimension for scene global encoder."})
-    scene_global_pool: str = field(
-        default="mean",
-        metadata={"help": "Pooling type for scene global condition: 'mean' or 'mean_std'."})
-
     # Scene local cross-attention condition
     use_scene_local: bool = field(
         default=False,
         metadata={"help": "Use scene point cloud for local cross-attention conditioning (fine-grained spatial)."})
     scene_feature_dim: int = field(
-        default=3,
-        metadata={"help": "Feature dimension of scene points (3 for XYZ, or 3+F with features)."})
+        default=771,
+        metadata={"help": "Feature dimension of scene points (771 = 3 xyz + 768 langfeat for HOT3D)."})
     cross_attn_layers: str = field(
         default="all",
         metadata={"help": "Which layers to apply cross-attention: 'all', 'even', 'odd', or comma-separated indices."})
     max_scene_points: int = field(
-        default=50000,
+        default=10000,
         metadata={"help": "Maximum number of scene points to use."})
     scene_downsample: int = field(
-        default=50000,
+        default=10000,
         metadata={"help": "Use pre-downsampled scene data with this many points. 0 = use original files."})
+
+    # Grasp conditioning (cross-attention) - for 2-stage generation
+    use_grasp_condition: bool = field(
+        default=False,
+        metadata={"help": "Use grasp trajectory as cross-attention condition for Stage 2 (interaction model)."})
+    grasp_feature_dim: int = field(
+        default=108,
+        metadata={"help": "Feature dimension of grasp trajectory (108 = hand trajectory excluding object)."})
+    grasp_temporal_layers: int = field(
+        default=2,
+        metadata={"help": "Number of temporal transformer layers in grasp encoder."})
 
 
 @dataclass
@@ -255,12 +255,12 @@ class DataOptions:
                   "Auto-set based on text_encoder_type if not specified."})
 
     # Scene point cloud data options (for HOT3D dataset)
-    # Note: Scene points are automatically loaded when use_scene_global or use_scene_local is True
+    # Note: Scene points are automatically loaded when use_scene_local is True
     scene_data_root: str = field(
         default="/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed",
         metadata={"help": "Root directory containing preprocessed scene data."})
     scene_data_max_points: int = field(
-        default=50000,
+        default=10000,
         metadata={"help": "Maximum number of scene points to load per sequence."})
     siglip_model_name: str = field(
         default="google/siglip2-base-patch16-512",

@@ -72,9 +72,9 @@ class Text2MotionDatasetV2(data.Dataset):
                  # Scene point cloud options
                  use_scene_points=False,
                  scene_data_root='/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed',
-                 max_scene_points=50000,
+                 max_scene_points=10000,
                  scene_feature_dim=771,
-                 scene_downsample=0):
+                 scene_downsample=10000):
         self.opt = opt
         self.dataset_name = dataset_name
         self.w_vectorizer = w_vectorizer
@@ -503,6 +503,7 @@ class Text2MotionDatasetV2(data.Dataset):
         # Extract object name from data_id (more reliable than caption matching)
         # HOT3D format: P{id}_{hash}_{object_name}_{seq_num}
         # GRAB format: s{id}_{object_name}_{action}_{seq_num}
+        # EgoDex format: numeric ID (e.g., "0", "10001")
         if self.dataset_name == 'hot3d':
             # HOT3D: P0001_10a27bf7_cellphone_000 -> cellphone
             # HOT3D: P0001_10a27bf7_dumbbell_5lb_000 -> dumbbell_5lb
@@ -510,14 +511,37 @@ class Text2MotionDatasetV2(data.Dataset):
             # Object name is between index 2 and last index (seq_num)
             obj_name_from_id = '_'.join(parts[2:-1])
             obj_name = [obj_name_from_id]
+        elif self.dataset_name == 'egodex':
+            # EgoDex: Extract object from caption using regex
+            # Caption format: "Pick up X from Y." or "the human grasps the X."
+            import re
+            caption_lower = caption.lower()
+            # Try "pick up the/a [adj] OBJECT from"
+            match = re.search(r'pick up (?:the |a |an )?(.+?)(?:\s+from|\s+with|\s*\.)', caption_lower)
+            if match:
+                obj_name = [match.group(1).strip()]
+            else:
+                # Try "grasps/grabs/takes the OBJECT"
+                match = re.search(r'(?:grasps|grabs|takes|grips|picks up) the (.+?)(?:\s*\.)', caption_lower)
+                if match:
+                    obj_name = [match.group(1).strip()]
+                else:
+                    obj_name = ['egodex_placeholder']
         else:
             # GRAB: use caption matching
             obj_name = [s for s in self.object_list_new if s in caption]
 
-        if mirrored:
-            obj_bps = self.bps_mirrored.item()[self.object_new2original_dict.get(obj_name[0], obj_name[0])]
-        else:
-            obj_bps = self.bps.item()[self.object_new2original_dict.get(obj_name[0], obj_name[0])]
+        # Get BPS encoding with fallback to placeholder
+        bps_dict = self.bps_mirrored.item() if mirrored else self.bps.item()
+        bps_key = self.object_new2original_dict.get(obj_name[0], obj_name[0]) if self.object_new2original_dict else obj_name[0]
+        if bps_key not in bps_dict:
+            # Fallback to placeholder for unknown objects
+            if 'egodex_placeholder' in bps_dict:
+                bps_key = 'egodex_placeholder'
+            else:
+                # Use first available key as last resort
+                bps_key = list(bps_dict.keys())[0]
+        obj_bps = bps_dict[bps_key]
 
         # Get precomputed CLIP embedding if available
         clip_emb = None
@@ -592,13 +616,15 @@ class Text2MotionDatasetV2(data.Dataset):
     def random_projection(self, motion, mode="np"):
 
         if mode == "th":
-            return torch.matmul(motion, self.proj_matrix_th.to(motion.device))
+            proj_matrix = self.proj_matrix_th.to(device=motion.device, dtype=motion.dtype)
+            return torch.matmul(motion, proj_matrix)
 
         return np.matmul(motion, self.proj_matrix)
 
     def inv_random_projection(self, data, mode="np"):
         if mode == "th":
-            return torch.matmul(data, self.inv_proj_matrix_th.to(data.device))
+            inv_proj_matrix = self.inv_proj_matrix_th.to(device=data.device, dtype=data.dtype)
+            return torch.matmul(data, inv_proj_matrix)
         return np.matmul(data, self.inv_proj_matrix)
 
 
@@ -632,9 +658,9 @@ class HumanML3D(data.Dataset):
                  # Scene point cloud options
                  use_scene_points=False,
                  scene_data_root='/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed',
-                 max_scene_points=50000,
+                 max_scene_points=10000,
                  scene_feature_dim=771,
-                 scene_downsample=50000,
+                 scene_downsample=10000,
                  **kwargs):
         self.mode = mode
         # dataset_name will be set from opt after get_opt() call
@@ -765,6 +791,29 @@ class HOT3D(HumanML3D):
             datapath,
             split,
             file_names_path='dataset/file_names_hot3d.txt',
+            object_list_new=None,
+            object_new2original_dict=None,
+            **kwargs)
+
+
+# EgoDex dataset wrapper
+class EGODEX(HumanML3D):
+    def __init__(self,
+                mode,
+                datapath='./dataset/egodex_opt.txt',
+                split="train",
+                **kwargs):
+        # EgoDex only has training data (no test split)
+        # Force split to "train" regardless of requested split
+        if split != "train":
+            print(f"Warning: EgoDex only has training data. Ignoring requested split '{split}', using 'train'.")
+            split = "train"
+        # EgoDex uses object names from JSON metadata
+        super(EGODEX, self).__init__(
+            mode,
+            datapath,
+            split,
+            file_names_path='dataset/EGODEX_HANDS/file_names.txt',
             object_list_new=None,
             object_new2original_dict=None,
             **kwargs)

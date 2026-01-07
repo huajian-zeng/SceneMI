@@ -132,3 +132,4 @@ dataset/rand_proj_hot3d_grasp.npy
 dataset/HOT3D_HANDS/pipeline_status.json
 dataset/HOT3D_HANDS/preprocess_log.json
 dataset/HOT3D_HANDS/anchors/
+dataset/EGODEX_HANDS/

@@ -134,6 +134,8 @@ def render_sequence(
     # Select file names mapping based on dataset
     if dataset == 'hot3d':
         file_names_path = "dataset/file_names_hot3d.txt"
+    elif dataset == 'egodex':
+        file_names_path = "dataset/EGODEX_HANDS/file_names.txt"
     else:
         file_names_path = "dataset/file_names.txt"
 
@@ -154,8 +156,8 @@ def render_sequence(
         for i in range(range_min // num_reps, range_max // num_reps):
             # Get sequence name from results file (same for both generated and GT)
             seq_name = feature_vec_in.item()['data_id'][i]
-            # For HOT3D, seq_name is the same as seq_id (no mapping needed)
-            if dataset == 'hot3d':
+            # For HOT3D and EgoDex, seq_name is the same as seq_id (no mapping needed)
+            if dataset in ['hot3d', 'egodex']:
                 seq_id = seq_name
             else:
                 seq_id = id_dict[seq_name]
@@ -170,6 +172,12 @@ def render_sequence(
                 # e.g., aria_small from P0001_4bf4e21a_aria_small_000
                 obj_name = '_'.join(parts[2:-1])
                 intent_name = parts[-1]  # 000
+            elif dataset == 'egodex':
+                # EgoDex format: basic_pick_place_0
+                # Use generic subject ID since EgoDex doesn't have subject-specific templates
+                sbj_id = 'generic'
+                obj_name = 'object'  # EgoDex objects are diverse, use placeholder
+                intent_name = seq_name.split('_')[-1]
             else:
                 # GRAB format: S1_ChocolateSim_C13
                 sbj_id = seq_name.split('_')[0]
@@ -179,8 +187,8 @@ def render_sequence(
             data = [[seq_id, sbj_id, obj_name, intent_name]]
 
             # Load hand templates based on dataset
-            if dataset == 'hot3d':
-                # HOT3D uses generic MANO hand templates
+            if dataset in ['hot3d', 'egodex']:
+                # HOT3D and EgoDex use generic MANO hand templates
                 sbj_vtemp_lhand = None
                 sbj_vtemp_rhand = None
             else:
@@ -191,12 +199,16 @@ def render_sequence(
             # HOT3D uses 15D PCA, GRAB uses 24D PCA
             num_pca = 15 if dataset == 'hot3d' else 24
 
+            # flat_hand_mean: True for GRAB/EgoDex, False for HOT3D
+            # (consistent with visualize_grab_representation.py)
+            use_flat_hand_mean = (dataset != 'hot3d')
+
             if sbj_vtemp_lhand is not None:
                 smpl_layer_lhand = SMPLLayer(
                     model_type="mano",
                     use_pca=args.is_pca,
                     v_template=sbj_vtemp_lhand.vertices,
-                    flat_hand_mean=True,
+                    flat_hand_mean=use_flat_hand_mean,
                     is_rhand=False,
                     num_pca_comps=num_pca,
                 )
@@ -204,23 +216,24 @@ def render_sequence(
                     model_type="mano",
                     use_pca=args.is_pca,
                     v_template=sbj_vtemp_rhand.vertices,
-                    flat_hand_mean=True,
+                    flat_hand_mean=use_flat_hand_mean,
                     is_rhand=True,
                     num_pca_comps=num_pca,
                 )
             else:
-                # HOT3D: use default MANO templates with flat_hand_mean=False
+                # HOT3D/EgoDex: use default MANO templates
+                # HOT3D: flat_hand_mean=False, EgoDex: flat_hand_mean=True
                 smpl_layer_lhand = SMPLLayer(
                     model_type="mano",
                     use_pca=args.is_pca,
-                    flat_hand_mean=False,
+                    flat_hand_mean=use_flat_hand_mean,
                     is_rhand=False,
                     num_pca_comps=num_pca,
                 )
                 smpl_layer_rhand = SMPLLayer(
                     model_type="mano",
                     use_pca=args.is_pca,
-                    flat_hand_mean=False,
+                    flat_hand_mean=use_flat_hand_mean,
                     is_rhand=True,
                     num_pca_comps=num_pca,
                 )
@@ -229,6 +242,8 @@ def render_sequence(
                 # Load GT motion from dataset directory using seq_id (files are named by numeric ID)
                 if dataset == 'hot3d':
                     gt_path = os.path.join('dataset/HOT3D_HANDS/diffh2o_representation_full', seq_name + '.npy')
+                elif dataset == 'egodex':
+                    gt_path = os.path.join('dataset/EGODEX_HANDS/diffh2o_representation_grasp', seq_id + '.npy')
                 else:
                     gt_path = os.path.join('dataset/GRAB_HANDS/diffh2o_representation_full', seq_id + '.npy')
                 feature_vec = np.load(gt_path)
@@ -257,6 +272,9 @@ def render_sequence(
                 else:
                     print(f"Warning: Object {obj_name} not in HOT3D mapping, using placeholder")
                     obj_mesh = trimesh.creation.box(extents=[0.05, 0.05, 0.05])
+            elif dataset == 'egodex':
+                # EgoDex has diverse objects without standard meshes, use placeholder box
+                obj_mesh = trimesh.creation.box(extents=[0.05, 0.05, 0.05])
             else:
                 obj_mesh = trimesh.load(
                     "assets/contact_meshes/"
@@ -538,7 +556,7 @@ if __name__ == "__main__":
     parser.add_argument("--range_min", default=0, type=int, help="The index of the first sequence to be visualized")
     parser.add_argument("--range_max", default=20, type=int, help="The index of the last sequence to be visualized")
     parser.add_argument("--resolution", default="high", type=str, help="The resolution of the visualization. Either 'high', 'medium', or 'low'")
-    parser.add_argument("--dataset", default="grab", type=str, choices=["grab", "hot3d"], help="Dataset type: 'grab' or 'hot3d'")
+    parser.add_argument("--dataset", default="grab", type=str, choices=["grab", "hot3d", "egodex"], help="Dataset type: 'grab', 'hot3d', or 'egodex'")
 
     args = parser.parse_args()
 

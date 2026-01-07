@@ -252,6 +252,22 @@ class TrainLoop:
                 if self.args.drop_redundant:
                     cond['y']['motion_target'] =  motion_target.to(self.device)
 
+                # Extract grasp trajectory for cross-attention conditioning
+                # (only for interaction model with grasp conditioning enabled)
+                if getattr(self.args, 'use_grasp_condition', False):
+                    n_grasp_frames = getattr(self.args, 'max_frames_grasp', 50)
+                    grasp_feature_dim = getattr(self.args, 'grasp_feature_dim', 108)
+                    # motion shape: [bs, features, 1, T] or [bs, features, T]
+                    if motion.dim() == 4:
+                        # Extract grasp portion: [bs, features, 1, n_grasp] -> [bs, n_grasp, features]
+                        grasp_traj = motion[:, :grasp_feature_dim, :, :n_grasp_frames]
+                        grasp_traj = grasp_traj.squeeze(2).permute(0, 2, 1)  # [bs, n_grasp, features]
+                    else:
+                        # [bs, features, T] -> [bs, n_grasp, features]
+                        grasp_traj = motion[:, :grasp_feature_dim, :n_grasp_frames]
+                        grasp_traj = grasp_traj.permute(0, 2, 1)
+                    cond['y']['grasp_trajectory'] = grasp_traj
+
                 self.run_step(motion, cond)
                 if self.step % self.log_interval == 0:
                     for k, v in logger.get_current().name2val.items():

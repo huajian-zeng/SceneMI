@@ -26,6 +26,7 @@ import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 import copy
+import time
 import numpy as np
 import torch
 
@@ -178,6 +179,9 @@ def main():
         # Acceleration metrics (always computed for HOT3D)
         'acc_glob_pos': [], 'acc_loc_pos': [], 'acc_glob_rot': [], 'acc_loc_rot': [],
     }
+
+    # Inference time tracking
+    inference_times = []
 
     pos_left_idcs = REPRESENTATION_IDCS['pos_left']
     pos_right_idcs = REPRESENTATION_IDCS['pos_right']
@@ -333,12 +337,15 @@ def main():
 
         # Sample Stage 1
         shape_grasp = (args.batch_size, grasp_model.njoints, grasp_model.nfeats, n_frames)
+        inference_start_time = time.time()
         if is_flow_matching:
             grasp_sample = sample_flow_matching(
                 grasp_model, grasp_diffusion, shape_grasp, grasp_model_kwargs, cond_fn=cond_fn_traj)
         else:
             grasp_sample = sample_ddpm(
                 grasp_model, grasp_diffusion, shape_grasp, grasp_model_kwargs, args, cond_fn=cond_fn_traj)
+        stage1_time = time.time() - inference_start_time
+        print(f"Stage 1 inference time: {stage1_time:.4f}s")
 
         gen_eff_len = min(grasp_sample[0].shape[-1], n_frames)
         print(f'cut the grasp motion length to {gen_eff_len}')
@@ -378,14 +385,23 @@ def main():
 
         # Inpainted motion should be in POSE SPACE (untransformed)
         # Fill in the known grasp trajectory from Stage 1
-        model_kwargs['y']['inpainted_motion'][:, :obj_pose_idcs[0], :, :n_frames] = torch.tensor(
+        grasp_traj_tensor = torch.tensor(
             np.array(cur_motions_grasp_pose_space)[-1]).permute(0, 3, 1, 2)[:, :obj_pose_idcs[0], :, -n_frames:].to(model_device)
+        model_kwargs['y']['inpainted_motion'][:, :obj_pose_idcs[0], :, :n_frames] = grasp_traj_tensor
         # Object pose: use GT frame 0 and keep static for all grasp frames
         # (object doesn't move until interaction phase)
         obj_pose_initial = motion_gt[:, :, obj_pose_idcs[0]:obj_pose_idcs[1], 0:1]  # [bs, 1, 9, 1]
         obj_pose_static = obj_pose_initial.expand(-1, -1, -1, n_frames)  # [bs, 1, 9, n_frames]
         model_kwargs['y']['inpainted_motion'][:, obj_pose_idcs[0]:obj_pose_idcs[1], :, :n_frames] = \
             obj_pose_static.permute(0, 2, 1, 3).to(model_device)
+
+        # Grasp trajectory for cross-attention conditioning (if model supports it)
+        # Shape: [bs, n_frames, grasp_feature_dim] where grasp_feature_dim = 108 (hand trajectory)
+        if getattr(args_interaction, 'use_grasp_condition', False):
+            # grasp_traj_tensor shape: [bs, 108, 1, n_frames] -> [bs, n_frames, 108]
+            grasp_trajectory = grasp_traj_tensor.squeeze(2).permute(0, 2, 1)
+            model_kwargs['y']['grasp_trajectory'] = grasp_trajectory
+            print(f"[Grasp Conditioning] Using grasp trajectory shape: {grasp_trajectory.shape}")
 
         if args_interaction.pre_grasp:
             model_kwargs['y']['inpainted_motion'] = inpaint_traj_p2p.to(model_device)
@@ -452,12 +468,22 @@ def main():
 
         # Sample Stage 2
         shape_interaction = (args.batch_size, model.njoints, model.nfeats, n_frames_post)
+        stage2_start_time = time.time()
         if is_flow_matching:
             sample = sample_flow_matching(
                 model, diffusion, shape_interaction, model_kwargs, cond_fn=cond_fn)
         else:
             sample = sample_ddpm(
                 model, diffusion, shape_interaction, model_kwargs, args_interaction, cond_fn=cond_fn)
+        stage2_time = time.time() - stage2_start_time
+        print(f"Stage 2 inference time: {stage2_time:.4f}s")
+
+        # Record total inference time for this batch
+        batch_inference_time = stage1_time + stage2_time
+        per_sample_time = batch_inference_time / args.batch_size
+        inference_times.append(per_sample_time)
+        print(f"Total batch inference time: {batch_inference_time:.4f}s "
+              f"({per_sample_time:.4f}s per sample)")
 
         gen_eff_len = min(sample[0].shape[-1], n_frames_post)
         print(f'cut the interaction motion length to {gen_eff_len}')
@@ -572,10 +598,29 @@ def main():
     else:
         overall_diversity = 0.0
 
+    # Compute inference time statistics
+    if inference_times:
+        avg_inference_time = np.mean(inference_times)
+        std_inference_time = np.std(inference_times)
+        total_inference_time = sum(inference_times) * args.batch_size
+
+        print("=" * 50)
+        print("INFERENCE TIME STATISTICS (Two-Stage)")
+        print("=" * 50)
+        print(f"Total inference time: {total_inference_time:.4f}s")
+        print(f"Average time per sample: {avg_inference_time:.4f}s")
+        print(f"Std time per sample: {std_inference_time:.4f}s")
+        print(f"Throughput: {1.0 / avg_inference_time:.2f} samples/s")
+        print("=" * 50)
+    else:
+        avg_inference_time = 0.0
+        std_inference_time = 0.0
+
     # Save results
     save_results(
         out_path, all_motions, all_text, all_lengths, all_data_id,
-        all_gt_kf, metrics, args, n_frames_post, overall_diversity)
+        all_gt_kf, metrics, args, n_frames_post, overall_diversity,
+        inference_times=inference_times)
 
     abs_path = os.path.abspath(out_path)
     print(f'[Done] Results are at [{abs_path}]')

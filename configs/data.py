@@ -165,3 +165,32 @@ class hot3d_full(hot3d_motion_rel_pca):
     mean_name: str = 'Mean_hot3d_full.npy'
     std_name: str = 'Std_hot3d_full.npy'
     proj_matrix_name: str = 'rand_proj_hot3d_full.npy'
+
+
+# ============================================================================
+# EgoDex Dataset Configurations
+# ============================================================================
+
+@dataclass
+class egodex_motion_rel_pca(BaseOptions, DataOptions):
+    dataset: str = 'egodex'
+    data_dir: str = ''
+    abs_3d: bool = False
+    use_pca: bool = True
+
+## EgoDex GRASPING (EgoDex only has grasp data)
+@dataclass
+class egodex_grasp(egodex_motion_rel_pca):
+    traj_only: bool = True
+    pre_grasp: bool = True
+    hands_only: bool = True
+    use_random_proj: bool = True
+    obj_enc: bool = True
+    text_detailed: bool = False
+    diffusion_steps: int = 1000
+    motion_enc_frames: int = 1
+    random_proj_scale: float = 10
+    data_repr: str = 'diffh2o_representation_grasp'
+    mean_name: str = 'Mean_egodex_grasp.npy'
+    std_name: str = 'Std_egodex_grasp.npy'
+    proj_matrix_name: str = 'rand_proj_egodex_grasp.npy'

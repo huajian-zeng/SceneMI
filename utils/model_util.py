@@ -58,7 +58,7 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
     action_emb = 'tensor'
     if args.unconstrained:
         cond_mode = 'no_cond'
-    elif args.dataset in ['kit', 'humanml', 'grab', 'hot3d']:
+    elif args.dataset in ['kit', 'humanml', 'grab', 'hot3d', 'egodex']:
         cond_mode = 'text'
     else:
         cond_mode = 'action'
@@ -72,7 +72,7 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
     njoints = 25
     nfeats = 6
 
-    if args.dataset in ['humanml', 'grab', 'hot3d']:
+    if args.dataset in ['humanml', 'grab', 'hot3d', 'egodex']:
         data_rep = 'hml_vec'
         nfeats = 1
         if getattr(args, 'wrist_only', False):
@@ -147,15 +147,11 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
         'use_initial_pos': getattr(args, 'use_initial_pos', False),
         'initial_pos_dim': getattr(args, 'initial_pos_dim', 117),
         'pos_embed_dim': getattr(args, 'pos_embed_dim', 128),
-        # Scene global condition (DiT only)
-        'use_scene_global': getattr(args, 'use_scene_global', False),
-        'scene_global_dim': getattr(args, 'scene_global_dim', 128),
-        'scene_global_pool': getattr(args, 'scene_global_pool', 'mean'),
         # Scene cross-attention condition (DiT only)
         'use_scene_local': getattr(args, 'use_scene_local', False),
-        'scene_feature_dim': getattr(args, 'scene_feature_dim', 3),
+        'scene_feature_dim': getattr(args, 'scene_feature_dim', 771),  # 3 (xyz) + 768 (langfeat)
         'cross_attn_layers': getattr(args, 'cross_attn_layers', 'all'),
-        'max_scene_points': getattr(args, 'max_scene_points', 5000),
+        'max_scene_points': getattr(args, 'max_scene_points', 10000),
     }
 
 

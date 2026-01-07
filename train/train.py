@@ -55,7 +55,7 @@ from configs import card
 
 def is_experiment_config(name: str) -> bool:
     """Check if a name represents an experiment config (not base classes)."""
-    prefixes = ('diffh2o_', 'hot3d_', 'mdm_')
+    prefixes = ('diffh2o_', 'hot3d_', 'mdm_', 'egodex_')
     return any(name.startswith(p) for p in prefixes)
 
 
@@ -152,6 +152,8 @@ def main():
             clip_features_path = f'dataset/GRAB_HANDS/{text_encoder_type}_features_{text_type}.pt'
         elif args.dataset == 'hot3d':
             clip_features_path = f'dataset/HOT3D_HANDS/{text_encoder_type}_features_{text_type}.pt'
+        elif args.dataset == 'egodex':
+            clip_features_path = f'dataset/EGODEX_HANDS/{text_encoder_type}_features_{text_type}.pt'
         print(f"Using precomputed {text_encoder_type.upper()} features from: {clip_features_path}")
 
     data_conf = DatasetConfig(
@@ -178,13 +180,12 @@ def main():
         wrist_only=getattr(args, 'wrist_only', False),
         use_precomputed_clip=use_precomputed_clip,
         clip_features_path=clip_features_path,
-        # Scene point cloud options (auto-load when scene_global or scene_local is enabled)
-        use_scene_global=getattr(args, 'use_scene_global', False),
+        # Scene point cloud options (auto-load when scene_local is enabled)
         use_scene_local=getattr(args, 'use_scene_local', False),
         scene_data_root=getattr(args, 'scene_data_root', '/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed'),
-        max_scene_points=getattr(args, 'scene_data_max_points', 5000),
+        max_scene_points=getattr(args, 'scene_data_max_points', 10000),
         scene_feature_dim=getattr(args, 'scene_feature_dim', 771),
-        scene_downsample=getattr(args, 'scene_downsample', 50000),
+        scene_downsample=getattr(args, 'scene_downsample', 10000),
     )
     data = get_dataset_loader(data_conf)
 

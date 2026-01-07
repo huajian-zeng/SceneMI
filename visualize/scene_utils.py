@@ -79,7 +79,7 @@ def compute_pca_colors(
 def load_scene_points(
     recording_id: str,
     scene_data_root: str = SCENE_DATA_ROOT,
-    max_points: int = 50000,
+    max_points: int = 10000,
     pca_params: Optional[dict] = None,
     return_features: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -174,7 +174,7 @@ def load_scene_points_aligned(
     seq_name: str,
     scene_data_root: str = SCENE_DATA_ROOT,
     anchors_root: str = ANCHORS_ROOT,
-    max_points: int = 50000,
+    max_points: int = 10000,
     pca_params: Optional[dict] = None,
 ) -> Tuple[np.ndarray, np.ndarray, bool]:
     """Load scene point cloud aligned with motion data.

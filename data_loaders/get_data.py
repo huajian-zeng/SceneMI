@@ -8,9 +8,11 @@ from dataclasses import dataclass
 
 
 def get_dataset_class(name):
-    from data_loaders.humanml.data.dataset import GRAB, HOT3D
+    from data_loaders.humanml.data.dataset import GRAB, HOT3D, EGODEX
     if name == 'hot3d':
         return HOT3D
+    if name == 'egodex':
+        return EGODEX
     return GRAB
 
 
@@ -18,7 +20,7 @@ def get_collate_fn(name, hml_mode='train'):
     if hml_mode == 'gt':
         from data_loaders.humanml.data.dataset import collate_fn as t2m_eval_collate
         return t2m_eval_collate
-    if name in ["grab", "hot3d"]:
+    if name in ["grab", "hot3d", "egodex"]:
         return t2m_collate
     else:
         return all_collate
@@ -55,19 +57,18 @@ class DatasetConfig:
     wrist_only: bool = False
     use_precomputed_clip: bool = False
     clip_features_path: str = None
-    # Scene point cloud options (auto-loaded when use_scene_global or use_scene_local is True)
-    use_scene_global: bool = False
+    # Scene point cloud options (auto-loaded when use_scene_local is True)
     use_scene_local: bool = False
     scene_data_root: str = '/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed'
-    max_scene_points: int = 50000
+    max_scene_points: int = 10000
     scene_feature_dim: int = 771  # 3 (xyz) + 768 (langfeat)
-    scene_downsample: int = 50000  # Use pre-downsampled files with this many points. 0 = original files
+    scene_downsample: int = 10000  # Use pre-downsampled files with this many points. 0 = original files
 
 
 def get_dataset(conf: DatasetConfig):
     DATA = get_dataset_class(conf.name)
 
-    if conf.name in ["grab", "hot3d"]:
+    if conf.name in ["grab", "hot3d", "egodex"]:
         dataset = DATA(split=conf.split,
                        split_set=conf.split_set,
                        num_frames=conf.num_frames,
@@ -93,8 +94,8 @@ def get_dataset(conf: DatasetConfig):
                        wrist_only=conf.wrist_only,
                        use_precomputed_clip=conf.use_precomputed_clip,
                        clip_features_path=conf.clip_features_path,
-                       # Scene point cloud options (auto-load when scene_global or scene_local is enabled)
-                       use_scene_points=(conf.use_scene_global or conf.use_scene_local),
+                       # Scene point cloud options (auto-load when scene_local is enabled)
+                       use_scene_points=conf.use_scene_local,
                        scene_data_root=conf.scene_data_root,
                        max_scene_points=conf.max_scene_points,
                        scene_feature_dim=conf.scene_feature_dim,

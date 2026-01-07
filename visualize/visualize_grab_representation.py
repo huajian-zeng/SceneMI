@@ -263,16 +263,29 @@ def main(args: argparse.Namespace):
             # - Flat: <data_root>/<data_repr>/<seq_id>.npy
             # - Hierarchical: <data_root>/<data_repr>/<category>/<index>.npy
             parent = seq_path.parent
-            if parent.name == args.data_repr:
-                # Flat structure
-                inferred_root = parent.parent
-                print(f"Inferred data_root from seq_path: {inferred_root}")
-                args.data_root = str(inferred_root)
-            elif parent.parent.name == args.data_repr:
-                # Hierarchical structure
-                inferred_root = parent.parent.parent
-                print(f"Inferred data_root from seq_path (hierarchical): {inferred_root}")
-                args.data_root = str(inferred_root)
+            # Check for diffh2o_representation_* pattern in path to auto-detect data_repr
+            for i, p in enumerate(seq_path.parts):
+                if p.startswith("diffh2o_representation_"):
+                    # Found the data_repr folder, infer data_root
+                    data_repr_idx = i
+                    inferred_root = Path(*seq_path.parts[:data_repr_idx])
+                    args.data_root = str(inferred_root)
+                    args.data_repr = p  # Update data_repr to match actual path
+                    print(f"Inferred data_root from seq_path: {inferred_root}")
+                    print(f"Inferred data_repr from seq_path: {p}")
+                    break
+            else:
+                # Fallback to original logic if pattern not found
+                if parent.name == args.data_repr:
+                    # Flat structure
+                    inferred_root = parent.parent
+                    print(f"Inferred data_root from seq_path: {inferred_root}")
+                    args.data_root = str(inferred_root)
+                elif parent.parent.name == args.data_repr:
+                    # Hierarchical structure
+                    inferred_root = parent.parent.parent
+                    print(f"Inferred data_root from seq_path (hierarchical): {inferred_root}")
+                    args.data_root = str(inferred_root)
         # Fall back to defaults if inference failed
         if args.data_root is None:
             if dataset_type == "grab":
@@ -353,7 +366,10 @@ def main(args: argparse.Namespace):
     assets_root = Path(args.assets_root)
 
     # Load object mesh based on dataset type
-    if dataset_type == "grab":
+    # If --mesh is provided, use it directly
+    if args.mesh is not None:
+        obj_mesh_path = Path(args.mesh)
+    elif dataset_type == "grab":
         obj_mesh_path = assets_root / "contact_meshes" / f"{obj_name}.ply"
     elif dataset_type == "egodex":
         # EgoDex object meshes are in meshes_pointmap folder
@@ -741,6 +757,12 @@ if __name__ == "__main__":
         type=str,
         default="dataset/file_names.txt",
         help="Mapping file from sequence id to GRAB sequence name (GRAB only).",
+    )
+    parser.add_argument(
+        "--mesh",
+        type=str,
+        default=None,
+        help="Explicit path to object mesh file (overrides automatic mesh detection).",
     )
     parser.add_argument(
         "--assets_root",
