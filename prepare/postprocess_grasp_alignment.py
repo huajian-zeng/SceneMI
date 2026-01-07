@@ -262,64 +262,108 @@ def validate_grasp(
     return result
 
 
-def compute_object_offset_thumb_first(
+def compute_object_offset_iterative(
     fingertips: np.ndarray,
     obj_mesh: trimesh.Trimesh,
     min_other_fingers: int = 2,
+    thumb_weight: float = 2.0,
+    other_weight: float = 1.0,
+    max_iter: int = 100,
+    tol: float = 1e-4,
+    penetration_weight: float = 3.0,
+    verbose: bool = False,
 ) -> np.ndarray:
     """
-    Compute object offset using thumb-first strategy with refinement.
+    Compute object offset using iterative optimization.
 
-    Two-step strategy:
-    1. First align to thumb (priority) - move object so thumb SDF = 0
-    2. Then refine to also minimize SDF for the 2 closest non-thumb fingers
-
-    The final offset is a weighted combination:
-    - Thumb offset (weight = 1.0, highest priority)
-    - 2 closest other fingers' offsets (weight = 0.5 each)
+    Iteratively finds offset that minimizes weighted distance of selected fingers
+    to object surface. Thumb has higher weight. Penalizes penetration.
 
     Args:
         fingertips: (5, 3) fingertip positions [Index, Middle, Pinky, Ring, Thumb]
         obj_mesh: Object mesh (centered at origin)
         min_other_fingers: Number of non-thumb fingers to include
+        thumb_weight: Weight for thumb (higher = more priority)
+        other_weight: Weight for other fingers
+        max_iter: Maximum iterations
+        tol: Convergence tolerance
+        penetration_weight: Extra weight multiplier for penetrating fingers
+        verbose: Print optimization progress
 
     Returns:
         obj_offset: (3,) object position offset
     """
-    # Step 1: Compute thumb offset (priority)
+    # Select fingers: thumb + closest non-thumb fingers
     thumb_pos = fingertips[4]
-    thumb_closest, _ = find_closest_surface_points(thumb_pos.reshape(1, 3), obj_mesh)
-    thumb_offset = thumb_pos - thumb_closest[0]
 
-    # Step 2: After applying thumb offset, find closest non-thumb fingers
-    # Simulate moving fingertips by -thumb_offset (equivalent to moving object by +thumb_offset)
-    adjusted_fingertips = fingertips - thumb_offset
-
-    # Compute SDF for non-thumb fingers after thumb alignment
+    # Find closest non-thumb fingers to object (initial)
     other_indices = np.array([0, 1, 2, 3])  # Index, Middle, Pinky, Ring
-    other_fingertips = adjusted_fingertips[other_indices]
-    other_sdf = compute_unsigned_distance(other_fingertips, obj_mesh)
-
-    # Select the closest non-thumb fingers
+    other_pos = fingertips[other_indices]
+    other_sdf = compute_unsigned_distance(other_pos, obj_mesh)
     sorted_idx = np.argsort(other_sdf)
     selected_other_idx = other_indices[sorted_idx[:min_other_fingers]]
 
-    # Step 3: Compute offsets for selected non-thumb fingers (in original frame)
-    selected_other_pos = fingertips[selected_other_idx]
-    selected_closest, _ = find_closest_surface_points(selected_other_pos, obj_mesh)
-    other_offsets = selected_other_pos - selected_closest
+    # Selected finger positions: thumb first, then others
+    selected_pos = np.vstack([thumb_pos, fingertips[selected_other_idx]])  # (3, 3)
 
-    # Step 4: Combine offsets with weights
-    # Thumb has highest priority (weight = 1.0)
-    # Other fingers have lower weight (weight = 0.5)
-    thumb_weight = 1.0
-    other_weight = 0.5
+    # Base weights: thumb has higher weight
+    base_weights = np.array([thumb_weight] + [other_weight] * min_other_fingers)
 
-    total_weight = thumb_weight + other_weight * min_other_fingers
-    weighted_offset = thumb_weight * thumb_offset + other_weight * np.sum(other_offsets, axis=0)
-    obj_offset = (weighted_offset / total_weight).astype(np.float32)
+    if verbose:
+        selected_names = ['Thumb'] + [FINGERTIP_NAMES[i] for i in selected_other_idx]
+        print(f"    Selected fingers: {selected_names}")
+        print(f"    Base weights: {base_weights}")
 
-    return obj_offset
+    # Iterative optimization
+    offset = np.zeros(3, dtype=np.float32)
+
+    for iter_idx in range(max_iter):
+        # Compute finger positions relative to current offset
+        relative_pos = selected_pos - offset
+
+        # Find closest surface points and signed distances
+        closest_points, _ = find_closest_surface_points(relative_pos, obj_mesh)
+        signed_dists = compute_signed_distance(relative_pos, obj_mesh)
+
+        # Compute offset needed for each finger: finger_pos - closest_point
+        # Direction: from closest_point to finger_pos
+        finger_offsets = selected_pos - closest_points  # (3, 3)
+
+        # For penetrating fingers (signed_dist < 0), we need to push object away
+        # The offset direction is correct (away from finger), but we increase weight
+        penetrating = signed_dists < 0
+        weights = base_weights.copy()
+        weights[penetrating] *= penetration_weight
+        weights = weights / weights.sum()  # Normalize
+
+        # Weighted average of offsets
+        new_offset = np.sum(finger_offsets * weights[:, None], axis=0)
+
+        # Compute change
+        delta = np.linalg.norm(new_offset - offset)
+
+        if verbose and (iter_idx < 3 or iter_idx % 10 == 0 or delta < tol):
+            dist_str = ", ".join([f"{d*100:.2f}" for d in signed_dists])
+            pen_str = ", ".join(["P" if p else "." for p in penetrating])
+            print(f"    Iter {iter_idx}: signed_dist (cm)=[{dist_str}], pen=[{pen_str}], delta={delta*100:.4f} cm")
+
+        # Check convergence
+        if delta < tol:
+            if verbose:
+                print(f"    Converged at iter {iter_idx}")
+            break
+
+        offset = new_offset.astype(np.float32)
+
+    # Final check
+    if verbose:
+        final_pos = selected_pos - offset
+        final_signed = compute_signed_distance(final_pos, obj_mesh)
+        dist_str = ", ".join([f"{d*100:.2f}" for d in final_signed])
+        pen_count = np.sum(final_signed < 0)
+        print(f"    Final signed distances (cm): [{dist_str}], penetrations: {pen_count}")
+
+    return offset
 
 
 def align_object_to_grasp(
@@ -393,9 +437,9 @@ def align_object_to_grasp(
         result.message = "Already valid"
         return np.zeros(3), np.zeros(24), result
 
-    # Compute object offset using thumb-first strategy
-    obj_offset = compute_object_offset_thumb_first(
-        ft, obj_mesh, min_other_fingers=min_other_fingers
+    # Compute object offset using iterative optimization
+    obj_offset = compute_object_offset_iterative(
+        ft, obj_mesh, min_other_fingers=min_other_fingers, verbose=verbose
     )
 
     if verbose:
