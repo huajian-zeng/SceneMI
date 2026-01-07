@@ -24,9 +24,11 @@ Usage:
 import argparse
 import contextlib
 import io
+import multiprocessing as mp
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -222,24 +224,35 @@ def find_closest_surface_points(
 
 def validate_grasp(
     fingertip_sdf: np.ndarray,
-    contact_threshold: float = 0.03,
+    contact_threshold: float = 0.01,
     min_contacts: int = 3,
     min_other_fingers: int = 2,
     require_thumb: bool = True,
+    signed_sdf: np.ndarray = None,
+    max_penetration: float = 0.01,
 ) -> GraspValidation:
     """
     Validate if grasp is effective.
 
     Args:
-        fingertip_sdf: (5,) SDF values for fingertips [Index, Middle, Pinky, Ring, Thumb]
+        fingertip_sdf: (5,) unsigned SDF values for fingertips [Index, Middle, Pinky, Ring, Thumb]
         contact_threshold: Distance threshold for contact (meters)
         min_contacts: Minimum number of fingertips in contact
         min_other_fingers: Minimum non-thumb fingers in contact
         require_thumb: Whether thumb contact is required
+        signed_sdf: (5,) signed SDF values (negative = penetrating). If provided, checks penetration.
+        max_penetration: Maximum allowed penetration depth (meters). Deeper penetration = invalid.
     """
     result = GraspValidation(fingertip_sdf=fingertip_sdf.copy())
 
+    # Contact: close enough but not too deep penetration
     contact_mask = fingertip_sdf < contact_threshold
+
+    # If signed SDF provided, filter out deep penetrations
+    if signed_sdf is not None:
+        deep_penetration = signed_sdf < -max_penetration
+        contact_mask = contact_mask & ~deep_penetration
+
     result.contact_count = int(contact_mask.sum())
     result.thumb_contact = bool(contact_mask[4])  # Thumb is at index 4
     result.other_finger_contacts = int(contact_mask[:4].sum())
@@ -258,6 +271,12 @@ def validate_grasp(
     if not cond3:
         reasons.append(f"other_fingers={result.other_finger_contacts}<{min_other_fingers}")
 
+    # Add penetration info
+    if signed_sdf is not None:
+        pen_count = int((signed_sdf < -max_penetration).sum())
+        if pen_count > 0:
+            reasons.append(f"deep_pen={pen_count}")
+
     result.reason = "; ".join(reasons) if reasons else "valid"
     return result
 
@@ -272,7 +291,7 @@ def compute_object_offset_iterative(
     tol: float = 1e-4,
     penetration_weight: float = 3.0,
     verbose: bool = False,
-) -> np.ndarray:
+) -> Tuple[np.ndarray, np.ndarray]:
     """
     Compute object offset using iterative optimization.
 
@@ -292,6 +311,7 @@ def compute_object_offset_iterative(
 
     Returns:
         obj_offset: (3,) object position offset
+        selected_indices: (K+1,) selected finger indices [thumb, other1, other2, ...]
     """
     # Select fingers: thumb + closest non-thumb fingers
     thumb_pos = fingertips[4]
@@ -363,7 +383,174 @@ def compute_object_offset_iterative(
         pen_count = np.sum(final_signed < 0)
         print(f"    Final signed distances (cm): [{dist_str}], penetrations: {pen_count}")
 
-    return offset
+    # Return selected finger indices: [thumb, other1, other2, ...]
+    selected_indices = np.array([4] + selected_other_idx.tolist())
+
+    return offset, selected_indices
+
+
+def finetune_mano_pose(
+    mano_forward: 'MANOForward',
+    transl: np.ndarray,
+    pose: np.ndarray,
+    rot6d: np.ndarray,
+    obj_mesh: trimesh.Trimesh,
+    is_right: bool,
+    selected_finger_indices: np.ndarray,
+    obj_offset: np.ndarray,
+    thumb_weight: float = 2.0,
+    other_weight: float = 1.0,
+    penetration_penalty: float = 10.0,
+    lr: float = 0.01,
+    max_iter: int = 100,
+    tol: float = 1e-5,
+    pose_reg: float = 0.1,
+    verbose: bool = False,
+) -> Tuple[np.ndarray, float, int]:
+    """
+    Fine-tune MANO pose parameters to improve grasp quality.
+
+    Uses gradient-based optimization to minimize weighted fingertip-to-surface
+    distance while avoiding penetration.
+
+    Args:
+        mano_forward: MANO forward kinematics
+        transl: (3,) hand translation
+        pose: (24,) MANO PCA pose parameters
+        rot6d: (6,) hand rotation in 6D representation
+        obj_mesh: Object mesh (centered at origin)
+        is_right: Whether to use right hand
+        selected_finger_indices: (K,) indices of fingers to optimize (0-4)
+        obj_offset: (3,) object position offset from iterative optimization
+        thumb_weight: Weight for thumb distance
+        other_weight: Weight for other finger distances
+        penetration_penalty: Penalty for penetration
+        lr: Learning rate
+        max_iter: Maximum optimization iterations
+        tol: Convergence tolerance
+        pose_reg: Regularization weight for pose deviation
+        verbose: Print optimization progress
+
+    Returns:
+        pose_delta: (24,) change in pose parameters
+        final_loss: Final loss value
+        iterations: Number of iterations
+    """
+    device = mano_forward.device
+    mano = mano_forward.mano_right if is_right else mano_forward.mano_left
+
+    # Convert rotation
+    rot_mat = rotation_6d_to_matrix(torch.tensor(rot6d).view(1, 6))[0].numpy()
+    orient = R.from_matrix(rot_mat).as_rotvec().astype(np.float32)
+
+    # Create tensors
+    transl_t = torch.tensor(transl, dtype=torch.float32, device=device).view(1, 3)
+    orient_t = torch.tensor(orient, dtype=torch.float32, device=device).view(1, 3)
+    pose_init = torch.tensor(pose, dtype=torch.float32, device=device).view(1, -1)
+    obj_offset_t = torch.tensor(obj_offset, dtype=torch.float32, device=device)
+
+    # Pose delta as optimizable parameter
+    pose_delta = torch.zeros_like(pose_init, requires_grad=True)
+
+    # Build weight array
+    num_selected = len(selected_finger_indices)
+    weights = []
+    for idx in selected_finger_indices:
+        if idx == 4:  # Thumb
+            weights.append(thumb_weight)
+        else:
+            weights.append(other_weight)
+    weights = torch.tensor(weights, dtype=torch.float32, device=device)
+    weights = weights / weights.sum()
+
+    # Optimizer
+    optimizer = torch.optim.Adam([pose_delta], lr=lr)
+
+    # Precompute mesh vertices for differentiable distance approximation
+    # Note: Using distance to nearest vertex as approximation for surface distance
+    vertices_mesh = torch.tensor(
+        np.asarray(obj_mesh.vertices), dtype=torch.float32, device=device
+    )
+
+    if verbose:
+        print(f"    MANO pose fine-tuning: selected fingers = {selected_finger_indices}")
+
+    prev_loss = float('inf')
+    final_iter = 0
+
+    for iter_idx in range(max_iter):
+        optimizer.zero_grad()
+
+        # Forward MANO with current pose
+        current_pose = pose_init + pose_delta
+        output = mano(
+            hand_pose=current_pose,
+            global_orient=orient_t,
+            transl=transl_t,
+        )
+        vertices = output.vertices[0]  # (778, 3)
+
+        # Get fingertip positions (in world frame, then shift by obj_offset)
+        fingertip_vertices = torch.tensor(MANO_FINGERTIP_VERTICES, device=device)
+        fingertips = vertices[fingertip_vertices]  # (5, 3)
+        selected_fingertips = fingertips[selected_finger_indices]  # (K, 3)
+
+        # Transform to object frame (object moved by obj_offset)
+        fingertips_in_obj = selected_fingertips - obj_offset_t  # (K, 3)
+
+        # Compute distance to mesh surface (approximate using nearest vertex)
+        # For differentiability, we use squared distance to nearest vertex
+        dists_sq = torch.cdist(fingertips_in_obj.unsqueeze(0), vertices_mesh.unsqueeze(0))[0]  # (K, V)
+        min_dist_sq, _ = dists_sq.min(dim=1)  # (K,)
+
+        # Weighted distance loss
+        dist_loss = (weights * min_dist_sq).sum()
+
+        # Penetration penalty: check signed distance
+        with torch.no_grad():
+            pts_np = fingertips_in_obj.detach().cpu().numpy()
+            signed_dist = compute_signed_distance(pts_np, obj_mesh)
+            penetrating = signed_dist < 0
+
+        if np.any(penetrating):
+            # Add penalty for penetrating fingers
+            pen_mask = torch.tensor(penetrating, dtype=torch.float32, device=device)
+            pen_loss = penetration_penalty * (pen_mask * min_dist_sq).sum()
+        else:
+            pen_loss = torch.tensor(0.0, device=device)
+
+        # Regularization: penalize large pose changes
+        reg_loss = pose_reg * (pose_delta ** 2).sum()
+
+        total_loss = dist_loss + pen_loss + reg_loss
+
+        # Backward
+        total_loss.backward()
+        optimizer.step()
+
+        loss_val = total_loss.item()
+
+        if verbose and (iter_idx < 3 or iter_idx % 20 == 0):
+            print(f"    Iter {iter_idx}: loss={loss_val:.6f} (dist={dist_loss.item():.6f}, "
+                  f"pen={pen_loss.item():.6f}, reg={reg_loss.item():.6f})")
+
+        # Check convergence
+        if abs(prev_loss - loss_val) < tol:
+            if verbose:
+                print(f"    Converged at iter {iter_idx}")
+            final_iter = iter_idx
+            break
+
+        prev_loss = loss_val
+        final_iter = iter_idx
+
+    # Return pose delta as numpy
+    pose_delta_np = pose_delta.detach().cpu().numpy().flatten()
+
+    if verbose:
+        print(f"    Final pose delta norm: {np.linalg.norm(pose_delta_np):.4f}")
+
+    return pose_delta_np, prev_loss, final_iter
 
 
 def align_object_to_grasp(
@@ -372,18 +559,20 @@ def align_object_to_grasp(
     mano_forward: MANOForward,
     frame_idx: int,
     is_right: bool,
-    contact_threshold: float = 0.03,
+    contact_threshold: float = 0.01,
     min_other_fingers: int = 2,
+    enable_pose_finetune: bool = True,
+    pose_finetune_lr: float = 0.01,
+    pose_finetune_max_iter: int = 100,
+    pose_finetune_reg: float = 0.1,
     verbose: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, OptimizationResult]:
     """
-    Align object position to grasp using thumb-first strategy (no hand pose optimization).
+    Align object position to grasp, optionally with hand pose fine-tuning.
 
     Strategy:
-    1. Move object so thumb SDF = 0 (thumb is priority)
-    2. Verify that at least 2 non-thumb fingers are also in contact
-
-    Hand pose is NOT modified.
+    1. Iteratively move object so selected fingers (thumb + 2 others) are close to surface
+    2. If still not valid and enable_pose_finetune=True, fine-tune MANO pose parameters
 
     Args:
         data: (T, 117) representation
@@ -393,10 +582,14 @@ def align_object_to_grasp(
         is_right: Whether to use right hand
         contact_threshold: Distance for valid contact (meters)
         min_other_fingers: Minimum non-thumb fingers required for valid grasp
+        enable_pose_finetune: Whether to fine-tune MANO pose if iterative fails
+        pose_finetune_lr: Learning rate for pose fine-tuning
+        pose_finetune_max_iter: Max iterations for pose fine-tuning
+        pose_finetune_reg: Regularization weight for pose changes
 
     Returns:
         obj_offset: (3,) object position offset
-        pose_delta: (24,) always zeros (no pose change)
+        pose_delta: (24,) pose parameter change (zeros if no fine-tuning)
         result: OptimizationResult
     """
     result = OptimizationResult()
@@ -422,8 +615,8 @@ def align_object_to_grasp(
     # For validation, use absolute distance (unsigned)
     init_ft_unsigned = np.abs(init_ft_sdf)
 
-    # Validate initial grasp
-    init_valid = validate_grasp(init_ft_unsigned, contact_threshold)
+    # Validate initial grasp (pass signed SDF to check penetration)
+    init_valid = validate_grasp(init_ft_unsigned, contact_threshold, signed_sdf=init_ft_sdf)
     result.original_valid = init_valid.is_valid
 
     if verbose:
@@ -438,28 +631,73 @@ def align_object_to_grasp(
         return np.zeros(3), np.zeros(24), result
 
     # Compute object offset using iterative optimization
-    obj_offset = compute_object_offset_iterative(
+    obj_offset, selected_indices = compute_object_offset_iterative(
         ft, obj_mesh, min_other_fingers=min_other_fingers, verbose=verbose
     )
 
     if verbose:
         print(f"  Object offset (cm): {obj_offset * 100}")
 
-    # Verify final grasp by computing SDF in new object frame
+    # Verify grasp after iterative optimization
     # Moving object by offset = moving hand by -offset in object frame
     points_in_obj_frame = all_points - obj_offset
-    final_sdf_21 = compute_signed_distance(points_in_obj_frame, obj_mesh)
-    final_ft_sdf = final_sdf_21[16:21]
-    final_ft_unsigned = np.abs(final_ft_sdf)
+    iter_sdf_21 = compute_signed_distance(points_in_obj_frame, obj_mesh)
+    iter_ft_sdf = iter_sdf_21[16:21]
+    iter_ft_unsigned = np.abs(iter_ft_sdf)
 
-    final_valid = validate_grasp(final_ft_unsigned, contact_threshold)
+    iter_valid = validate_grasp(iter_ft_unsigned, contact_threshold, signed_sdf=iter_ft_sdf)
+
+    if verbose:
+        print(f"  After iterative - fingertip signed dist (cm): {[f'{s*100:.1f}' for s in iter_ft_sdf]}")
+        print(f"  After iterative - fingertip unsigned dist (cm): {[f'{s*100:.1f}' for s in iter_ft_unsigned]}")
+        print(f"  After iterative - validation: {iter_valid.reason}")
+
+    # Initialize pose_delta
+    pose_delta = np.zeros(24, dtype=np.float32)
+
+    # If still not valid and pose fine-tuning is enabled, fine-tune MANO pose
+    if not iter_valid.is_valid and enable_pose_finetune:
+        if verbose:
+            print(f"  Iterative optimization incomplete, starting MANO pose fine-tuning...")
+
+        pose_delta, final_loss, pose_iters = finetune_mano_pose(
+            mano_forward=mano_forward,
+            transl=transl,
+            pose=pose,
+            rot6d=rot6d,
+            obj_mesh=obj_mesh,
+            is_right=is_right,
+            selected_finger_indices=selected_indices,
+            obj_offset=obj_offset,
+            lr=pose_finetune_lr,
+            max_iter=pose_finetune_max_iter,
+            pose_reg=pose_finetune_reg,
+            verbose=verbose,
+        )
+
+        result.iterations = pose_iters
+        result.final_loss = final_loss
+
+        # Verify final grasp with updated pose
+        _, final_ft, _ = mano_forward.get_hand_data(transl, pose + pose_delta, rot6d, is_right)
+        final_ft_in_obj = final_ft - obj_offset
+        final_ft_sdf = compute_signed_distance(final_ft_in_obj, obj_mesh)
+        final_ft_unsigned = np.abs(final_ft_sdf)
+        final_valid = validate_grasp(final_ft_unsigned, contact_threshold, signed_sdf=final_ft_sdf)
+
+        if verbose:
+            print(f"  After pose fine-tune - fingertip signed dist (cm): {[f'{s*100:.1f}' for s in final_ft_sdf]}")
+            print(f"  After pose fine-tune - fingertip unsigned dist (cm): {[f'{s*100:.1f}' for s in final_ft_unsigned]}")
+            print(f"  After pose fine-tune - validation: {final_valid.reason}")
+    else:
+        final_ft_sdf = iter_ft_sdf
+        final_ft_unsigned = iter_ft_unsigned
+        final_valid = iter_valid
 
     result.obj_offset = obj_offset
-    result.pose_delta = np.zeros(24, dtype=np.float32)
+    result.pose_delta = pose_delta
     result.final_valid = final_valid.is_valid
     result.success = final_valid.is_valid
-    result.iterations = 0
-    result.final_loss = 0.0
 
     if verbose:
         print(f"  Final fingertip signed dist (cm): {[f'{s*100:.1f}' for s in final_ft_sdf]}")
@@ -471,7 +709,7 @@ def align_object_to_grasp(
     else:
         result.message = f"Alignment incomplete: {final_valid.reason}"
 
-    return obj_offset, np.zeros(24, dtype=np.float32), result
+    return obj_offset, pose_delta, result
 
 
 def apply_correction(
@@ -588,6 +826,10 @@ def process_single_file(
     transition_frame: int = 49,
     contact_threshold: float = 0.03,
     min_other_fingers: int = 2,
+    enable_pose_finetune: bool = True,
+    pose_finetune_lr: float = 0.01,
+    pose_finetune_max_iter: int = 100,
+    pose_finetune_reg: float = 0.1,
     verbose: bool = True,
 ) -> Dict:
     """Process a single grasp sequence file."""
@@ -631,6 +873,10 @@ def process_single_file(
         is_right=is_right,
         contact_threshold=contact_threshold,
         min_other_fingers=min_other_fingers,
+        enable_pose_finetune=enable_pose_finetune,
+        pose_finetune_lr=pose_finetune_lr,
+        pose_finetune_max_iter=pose_finetune_max_iter,
+        pose_finetune_reg=pose_finetune_reg,
         verbose=verbose,
     )
 
@@ -646,24 +892,161 @@ def process_single_file(
         'message': opt_result.message,
     }
 
-    if opt_result.success:
-        corrected_data = apply_correction(
-            data, obj_mesh, mano_forward,
-            obj_offset, pose_delta, is_right,
-            transition_frame=transition_frame,
-            verbose=verbose,
-        )
+    # Always apply correction and save (even if validation didn't pass)
+    corrected_data = apply_correction(
+        data, obj_mesh, mano_forward,
+        obj_offset, pose_delta, is_right,
+        transition_frame=transition_frame,
+        verbose=verbose,
+    )
 
-        if output_path is not None:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            np.save(output_path, corrected_data)
-            if verbose:
-                print(f"  Saved to: {output_path}")
-    else:
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(output_path, corrected_data)
         if verbose:
-            print(f"  SKIP: {opt_result.message}")
+            status = "OK" if opt_result.success else f"WARN: {opt_result.message}"
+            print(f"  Saved to: {output_path} [{status}]")
 
     return info
+
+
+# Global MANO model for multiprocessing workers
+_worker_mano_forward = None
+
+
+def _init_worker(mano_root: str, device: str):
+    """Initialize MANO model for worker process."""
+    global _worker_mano_forward
+    import os
+    pid = os.getpid()
+    print(f"Worker {pid} initializing MANO...", flush=True)
+    _worker_mano_forward = MANOForward(Path(mano_root), device=device)
+    print(f"Worker {pid} ready", flush=True)
+
+
+def _process_file_worker(args_tuple: Tuple) -> Dict:
+    """Worker function for multiprocessing."""
+    (
+        input_path,
+        mesh_path,
+        output_path,
+        transition_frame,
+        contact_threshold,
+        min_other_fingers,
+        enable_pose_finetune,
+        pose_finetune_lr,
+        pose_finetune_max_iter,
+        pose_finetune_reg,
+    ) = args_tuple
+
+    global _worker_mano_forward
+
+    try:
+        info = process_single_file(
+            Path(input_path),
+            Path(mesh_path),
+            _worker_mano_forward,
+            output_path=Path(output_path) if output_path else None,
+            transition_frame=transition_frame,
+            contact_threshold=contact_threshold,
+            min_other_fingers=min_other_fingers,
+            enable_pose_finetune=enable_pose_finetune,
+            pose_finetune_lr=pose_finetune_lr,
+            pose_finetune_max_iter=pose_finetune_max_iter,
+            pose_finetune_reg=pose_finetune_reg,
+            verbose=False,
+        )
+        return {'status': 'success', 'info': info, 'file': str(input_path)}
+    except Exception as e:
+        return {'status': 'error', 'error': str(e), 'file': str(input_path)}
+
+
+def process_batch_parallel(
+    grasp_files: List[Path],
+    mesh_dir: Path,
+    grasp_dir: Path,
+    output_suffix: str,
+    mano_root: str,
+    device: str,
+    num_workers: int,
+    transition_frame: int,
+    contact_threshold: float,
+    min_other_fingers: int,
+    enable_pose_finetune: bool,
+    pose_finetune_lr: float,
+    pose_finetune_max_iter: int,
+    pose_finetune_reg: float,
+) -> Dict:
+    """Process batch of files in parallel using multiprocessing."""
+    # Prepare task arguments
+    tasks = []
+    skipped_no_mesh = 0
+
+    for f in grasp_files:
+        rel_path = f.relative_to(grasp_dir)
+        mesh_file = mesh_dir / rel_path.parent / f"{f.stem}_mesh_world.ply"
+
+        if not mesh_file.exists():
+            skipped_no_mesh += 1
+            continue
+
+        output_file = f.parent / f"{f.stem}{output_suffix}.npy"
+
+        tasks.append((
+            str(f),
+            str(mesh_file),
+            str(output_file),
+            transition_frame,
+            contact_threshold,
+            min_other_fingers,
+            enable_pose_finetune,
+            pose_finetune_lr,
+            pose_finetune_max_iter,
+            pose_finetune_reg,
+        ))
+
+    print(f"Processing {len(tasks)} files with {num_workers} workers...")
+    print(f"Skipped {skipped_no_mesh} files (no mesh)")
+
+    stats = {
+        'already_valid': 0,
+        'optimized': 0,
+        'failed': 0,
+        'no_mesh': skipped_no_mesh,
+        'error': 0
+    }
+
+    # Use multiprocessing pool
+    # Use spawn for CUDA compatibility
+    ctx = mp.get_context('spawn') if 'cuda' in device else mp.get_context('fork')
+    print(f"Initializing {num_workers} workers (this may take a moment)...")
+
+    with ctx.Pool(
+        processes=num_workers,
+        initializer=_init_worker,
+        initargs=(mano_root, device),
+    ) as pool:
+        # Use chunksize=1 for more frequent progress updates
+        results = list(tqdm(
+            pool.imap_unordered(_process_file_worker, tasks, chunksize=1),
+            total=len(tasks),
+            desc="Processing",
+        ))
+
+    # Aggregate results
+    for result in results:
+        if result['status'] == 'error':
+            stats['error'] += 1
+        else:
+            info = result['info']
+            if info['original_valid']:
+                stats['already_valid'] += 1
+            elif info['success']:
+                stats['optimized'] += 1
+            else:
+                stats['failed'] += 1
+
+    return stats
 
 
 def main():
@@ -675,11 +1058,23 @@ def main():
     parser.add_argument("--output_suffix", type=str, default="_corrected", help="Output suffix")
     parser.add_argument("--mano_root", type=str, default="../aitviewer/data/smplx")
     parser.add_argument("--transition_frame", type=int, default=49)
-    parser.add_argument("--contact_threshold", type=float, default=0.03,
+    parser.add_argument("--contact_threshold", type=float, default=0.01,
                         help="Distance threshold for contact (meters)")
     parser.add_argument("--min_other_fingers", type=int, default=2,
                         help="Minimum non-thumb fingers for grasp center")
-    parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--enable_pose_finetune", action="store_true", default=True,
+                        help="Enable MANO pose fine-tuning after iterative optimization")
+    parser.add_argument("--no_pose_finetune", action="store_false", dest="enable_pose_finetune",
+                        help="Disable MANO pose fine-tuning")
+    parser.add_argument("--pose_finetune_lr", type=float, default=0.01,
+                        help="Learning rate for pose fine-tuning")
+    parser.add_argument("--pose_finetune_max_iter", type=int, default=100,
+                        help="Max iterations for pose fine-tuning")
+    parser.add_argument("--pose_finetune_reg", type=float, default=0.1,
+                        help="Regularization weight for pose changes")
+    parser.add_argument("--num_workers", type=int, default=1,
+                        help="Number of parallel workers for batch processing")
+    parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--verbose", action="store_true")
 
     args = parser.parse_args()
@@ -715,6 +1110,10 @@ def main():
             transition_frame=args.transition_frame,
             contact_threshold=args.contact_threshold,
             min_other_fingers=args.min_other_fingers,
+            enable_pose_finetune=args.enable_pose_finetune,
+            pose_finetune_lr=args.pose_finetune_lr,
+            pose_finetune_max_iter=args.pose_finetune_max_iter,
+            pose_finetune_reg=args.pose_finetune_reg,
             verbose=True,
         )
 
@@ -733,45 +1132,69 @@ def main():
         grasp_files = list(grasp_dir.rglob("*.npy"))
         print(f"Found {len(grasp_files)} files")
 
-        stats = {
-            'already_valid': 0,
-            'optimized': 0,
-            'failed': 0,
-            'no_mesh': 0,
-            'error': 0
-        }
+        if args.num_workers > 1:
+            # Parallel processing
+            stats = process_batch_parallel(
+                grasp_files=grasp_files,
+                mesh_dir=mesh_dir,
+                grasp_dir=grasp_dir,
+                output_suffix=args.output_suffix,
+                mano_root=args.mano_root,
+                device=args.device,
+                num_workers=args.num_workers,
+                transition_frame=args.transition_frame,
+                contact_threshold=args.contact_threshold,
+                min_other_fingers=args.min_other_fingers,
+                enable_pose_finetune=args.enable_pose_finetune,
+                pose_finetune_lr=args.pose_finetune_lr,
+                pose_finetune_max_iter=args.pose_finetune_max_iter,
+                pose_finetune_reg=args.pose_finetune_reg,
+            )
+        else:
+            # Sequential processing (original behavior)
+            stats = {
+                'already_valid': 0,
+                'optimized': 0,
+                'failed': 0,
+                'no_mesh': 0,
+                'error': 0
+            }
 
-        for f in tqdm(grasp_files, desc="Processing"):
-            rel_path = f.relative_to(grasp_dir)
-            mesh_file = mesh_dir / rel_path.parent / f"{f.stem}_mesh_world.ply"
+            for f in tqdm(grasp_files, desc="Processing"):
+                rel_path = f.relative_to(grasp_dir)
+                mesh_file = mesh_dir / rel_path.parent / f"{f.stem}_mesh_world.ply"
 
-            if not mesh_file.exists():
-                stats['no_mesh'] += 1
-                continue
+                if not mesh_file.exists():
+                    stats['no_mesh'] += 1
+                    continue
 
-            output_file = f.parent / f"{f.stem}{args.output_suffix}.npy"
+                output_file = f.parent / f"{f.stem}{args.output_suffix}.npy"
 
-            try:
-                info = process_single_file(
-                    f, mesh_file, mano_forward,
-                    output_path=output_file,
-                    transition_frame=args.transition_frame,
-                    contact_threshold=args.contact_threshold,
-                    min_other_fingers=args.min_other_fingers,
-                    verbose=args.verbose,
-                )
+                try:
+                    info = process_single_file(
+                        f, mesh_file, mano_forward,
+                        output_path=output_file,
+                        transition_frame=args.transition_frame,
+                        contact_threshold=args.contact_threshold,
+                        min_other_fingers=args.min_other_fingers,
+                        enable_pose_finetune=args.enable_pose_finetune,
+                        pose_finetune_lr=args.pose_finetune_lr,
+                        pose_finetune_max_iter=args.pose_finetune_max_iter,
+                        pose_finetune_reg=args.pose_finetune_reg,
+                        verbose=args.verbose,
+                    )
 
-                if info['original_valid']:
-                    stats['already_valid'] += 1
-                elif info['success']:
-                    stats['optimized'] += 1
-                else:
-                    stats['failed'] += 1
+                    if info['original_valid']:
+                        stats['already_valid'] += 1
+                    elif info['success']:
+                        stats['optimized'] += 1
+                    else:
+                        stats['failed'] += 1
 
-            except Exception as e:
-                if args.verbose:
-                    print(f"Error: {f.name}: {e}")
-                stats['error'] += 1
+                except Exception as e:
+                    if args.verbose:
+                        print(f"Error: {f.name}: {e}")
+                    stats['error'] += 1
 
         print("\n" + "=" * 50)
         print(f"Already valid: {stats['already_valid']}")
