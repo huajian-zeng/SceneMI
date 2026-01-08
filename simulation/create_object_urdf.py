@@ -75,14 +75,19 @@ def create_object_urdf(
     ply_mesh_path = os.path.join(obj_dir, f"{object_name}.ply")
     mesh.export(ply_mesh_path)
 
-    # Generate URDF
+    # Generate URDF with floating base support for RaiSim
+    # Structure: bottom (virtual tiny mass) -> revolute joint -> top (actual object)
+    # This allows the object to be moved via setBasePos/setBaseOrientation
+    # Following ArtiGrasp/GraspXL URDF structure for physics simulation
+    # Note: Uses mesh collision (like ArtiGrasp) - hand uses simplified collision (box/capsule)
     urdf_content = f'''<?xml version="1.0" ?>
 <robot name="{object_name}">
   <material name="object_color">
     <color rgba="0.8 0.6 0.4 1.0"/>
   </material>
 
-  <link name="base_link">
+  <!-- Main object link with physics properties -->
+  <link name="top">
     <inertial>
       <origin xyz="{center_mass[0]:.6f} {center_mass[1]:.6f} {center_mass[2]:.6f}" rpy="0 0 0"/>
       <mass value="{mass}"/>
@@ -92,17 +97,38 @@ def create_object_urdf(
         izz="{inertia[2,2]:.6f}"/>
     </inertial>
     <visual>
+      <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
         <mesh filename="{object_name}.obj" scale="1 1 1"/>
       </geometry>
       <material name="object_color"/>
     </visual>
     <collision>
+      <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
         <mesh filename="{object_name}.obj" scale="1 1 1"/>
       </geometry>
     </collision>
   </link>
+
+  <!-- Virtual base link with tiny mass for floating base -->
+  <link name="bottom">
+    <inertial>
+      <origin rpy="0 0 0" xyz="0 0 0"/>
+      <mass value="0.001"/>
+      <inertia ixx="1e-8" ixy="0" ixz="0" iyy="1e-8" iyz="0" izz="1e-8"/>
+    </inertial>
+  </link>
+
+  <!-- Joint connecting bottom to top (allows object to be positioned) -->
+  <joint name="base_joint" type="revolute">
+    <origin xyz="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <parent link="bottom"/>
+    <child link="top"/>
+    <dynamics damping="0.0" friction="0.0"/>
+    <limit effort="1000" velocity="200" lower="0" upper="0.001"/>
+  </joint>
 </robot>
 '''
 
@@ -119,7 +145,9 @@ def create_object_urdf(
         f.write(f"Scale: {scale}\n")
         f.write(f"Bounds: {mesh.bounds.tolist()}\n")
         f.write(f"Extents: {mesh.extents.tolist()}\n")
+        f.write(f"Centroid (bbox center): {mesh.centroid.tolist()}\n")
         f.write(f"Center of mass: {center_mass.tolist()}\n")
+        f.write(f"Collision geometry: box\n")
 
     print(f"Created URDF: {urdf_path}")
     return urdf_path
