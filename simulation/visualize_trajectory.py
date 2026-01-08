@@ -232,24 +232,47 @@ def visualize_sample(
     control_dt = 0.01
 
     # Extract hand data from converted motion
-    # Position and rotation are set separately from joint angles
-    right_pos = converted['right_hand_euler'][:, :3]      # (T, 3)
-    right_rot_mat = converted['right_hand_rot_mat']       # (T, 3, 3)
-    right_joints = converted['right_hand_euler'][:, 6:]   # (T, 45)
+    # Full generalized coordinates: [pos(3), euler/axis_angle(3), joints(45)] = 51 dims
+    right_euler_full = converted['right_hand_euler']  # (T, 51)
+    left_euler_full = converted['left_hand_euler']    # (T, 51)
 
-    left_pos = converted['left_hand_euler'][:, :3]        # (T, 3)
-    left_rot_mat = converted['left_hand_rot_mat']         # (T, 3, 3)
-    left_joints = converted['left_hand_euler'][:, 6:]     # (T, 45)
-
-    # Object uses quaternion: [pos(3), quat(4)] = 7 dims
-    obj_quat = converted['obj_quat']  # (T, 4) in wxyz format
+    # Object rotation matrix for kinematic control
+    obj_rot_mat = converted['obj_rot_mat']  # (T, 3, 3)
 
     # Get DOF for joint coordinates (should be 51 for MANO URDF)
-    gc_dim = 51  # [pos(3), euler(3), joints(45)]
+    # MANO URDF structure: [pos_x, pos_y, pos_z, rot_x, rot_y, rot_z, joints(45)]
+    gv_dim = 51  # DOF same as gc_dim for MANO
 
-    print(f"Right hand pos shape: {right_pos.shape}")
-    print(f"Right hand joints shape: {right_joints.shape}")
-    print(f"Object quat shape: {obj_quat.shape}")
+    print(f"Right hand euler full shape: {right_euler_full.shape}")
+    print(f"Left hand euler full shape: {left_euler_full.shape}")
+    print(f"Object pos shape: {converted['obj_pos'].shape}")
+
+    # Setup PD gains for hands in physics mode (matching ArtiGrasp)
+    # P gain: stiffness of the "spring" pulling toward target
+    # D gain: damping to prevent oscillation
+    # Need high P gain to overcome gravity and maintain position
+    if physics_mode:
+        hand_pgain = np.zeros(gv_dim, dtype=np.float64)
+        hand_dgain = np.zeros(gv_dim, dtype=np.float64)
+        # Base position (first 3 DOF): P=1000, D=10.0 (very high to resist gravity)
+        hand_pgain[:3] = 1000.0
+        hand_dgain[:3] = 10.0
+        # Base rotation (DOF 3-6): P=1000, D=10.0
+        hand_pgain[3:6] = 1000.0
+        hand_dgain[3:6] = 10.0
+        # Finger joints (DOF 6-51): P=100, D=1.0 (strong enough to grip)
+        hand_pgain[6:] = 100.0
+        hand_dgain[6:] = 1.0
+
+        if right_hand is not None:
+            right_hand.setPdGains(hand_pgain, hand_dgain)
+            right_hand.setGeneralizedForce(np.zeros(gv_dim, dtype=np.float64))
+            print(f"Right hand PD gains: P_base={hand_pgain[0]:.1f}, D_base={hand_dgain[0]:.2f}, P_finger={hand_pgain[6]:.1f}, D_finger={hand_dgain[6]:.2f}")
+
+        if left_hand is not None:
+            left_hand.setPdGains(hand_pgain, hand_dgain)
+            left_hand.setGeneralizedForce(np.zeros(gv_dim, dtype=np.float64))
+            print(f"Left hand PD gains: P_base={hand_pgain[0]:.1f}, D_base={hand_dgain[0]:.2f}, P_finger={hand_pgain[6]:.1f}, D_finger={hand_dgain[6]:.2f}")
 
     try:
         iteration = 0
@@ -257,20 +280,30 @@ def visualize_sample(
             iteration += 1
             print(f"Playback iteration {iteration}")
 
-            # Helper function to set hand state properly
-            def set_hand_state(hand, pos, rot_mat, joints):
+            # Helper function to set hand PD target (for physics mode)
+            def set_hand_pd_target(hand, gc_target):
+                """Set PD target for hand - hand will generate forces to reach this target."""
                 if hand is None:
                     return
-                # Set base position
-                hand.setBasePos(pos.astype(np.float64))
-                # Set base orientation using rotation matrix
-                hand.setBaseOrientation(rot_mat.astype(np.float64))
-                # Set generalized coordinates with zeros for base (pos/rot already set)
-                gc = np.zeros(gc_dim, dtype=np.float64)
-                gc[6:] = joints  # Only set joint angles
-                hand.setGeneralizedCoordinate(gc)
+                # Target velocity is zero (we want to reach and hold the target)
+                gv_target = np.zeros(gv_dim, dtype=np.float64)
+                # Set PD target - hand will generate forces to reach this target
+                hand.setPdTarget(gc_target.astype(np.float64), gv_target)
+
+            # Helper function to set hand state kinematically (for non-physics mode)
+            def set_hand_state_kinematic(hand, gc_full):
+                """Directly set hand position using generalized coordinates.
+
+                IMPORTANT: Use setGeneralizedCoordinate instead of setBasePos/setBaseOrientation
+                to avoid segfault when transitioning to PD control.
+                ArtiGrasp always uses setGeneralizedCoordinate, never setBasePos during simulation.
+                """
+                if hand is None:
+                    return
+                # Set full generalized coordinates [pos(3), euler(3), joints(45)]
+                hand.setGeneralizedCoordinate(gc_full.astype(np.float64))
                 # Set zero velocity to prevent physics instability
-                hand.setGeneralizedVelocity(np.zeros(hand.getDOF(), dtype=np.float64))
+                hand.setGeneralizedVelocity(np.zeros(gv_dim, dtype=np.float64))
 
             # Helper function to set object state (matching GraspXL approach)
             def set_object_state(obj_system, pos, rot_mat):
@@ -284,35 +317,71 @@ def visualize_sample(
                 obj_system.setBasePos(pos.astype(np.float64))
                 obj_system.setBaseOrientation(rot_mat.astype(np.float64))
 
-            # Reset to initial state
-            set_hand_state(right_hand, right_pos[0], right_rot_mat[0], right_joints[0])
-            set_hand_state(left_hand, left_pos[0], left_rot_mat[0], left_joints[0])
+            # Release frame: frame 50 is start of interaction phase
+            # Frame 0-49: grasp phase (kinematic control for precise positioning)
+            # Frame 50+: interaction phase (PD control for physics interaction)
+            release_frame = 75
+            physics_released = False
 
-            # Set initial object state
-            obj_rot_mat = converted['obj_rot_mat']  # (T, 3, 3)
+            if physics_mode:
+                print(f"Physics will be enabled at frame {release_frame}/{T}")
+                print(f"  Frame 0-{release_frame-1}: Kinematic control (precise grasp positioning)")
+                print(f"  Frame {release_frame}+: PD control (physics interaction)")
+
+            # Set initial state (always kinematic for frame 0)
+            set_hand_state_kinematic(right_hand, right_euler_full[0])
+            set_hand_state_kinematic(left_hand, left_euler_full[0])
             set_object_state(obj, converted['obj_pos'][0], obj_rot_mat[0])
 
             for t in range(T):
-                # Update hand states (hands always follow trajectory)
-                set_hand_state(right_hand, right_pos[t], right_rot_mat[t], right_joints[t])
-                set_hand_state(left_hand, left_pos[t], left_rot_mat[t], left_joints[t])
-
                 if physics_mode:
-                    # Physics mode: only hands move, object is under physics control
-                    # Run physics integration steps
-                    num_steps = int(control_dt / world.getTimeStep())
-                    try:
-                        for _ in range(num_steps):
-                            world.integrate()
-                    except Exception as e:
-                        print(f"Physics integration error at frame {t}: {e}")
-                        # Continue without physics for this frame
-                    # Real-time sync for visualization
-                    time.sleep(control_dt / playback_speed)
+                    if t < release_frame:
+                        # Grasp phase: kinematic control for both hands and object
+                        # Hands precisely follow trajectory to reach grasp position
+                        set_hand_state_kinematic(right_hand, right_euler_full[t])
+                        set_hand_state_kinematic(left_hand, left_euler_full[t])
+                        # Object follows trajectory
+                        set_object_state(obj, converted['obj_pos'][t], obj_rot_mat[t])
+                        if obj is not None:
+                            obj.setGeneralizedVelocity(np.zeros(obj.getDOF(), dtype=np.float64))
+                        # No physics integration in grasp phase
+                        time.sleep(control_dt / playback_speed)
+                    else:
+                        # Interaction phase: PD control for hands, physics for object
+                        if not physics_released:
+                            # Switch to PD control at release frame
+                            physics_released = True
+                            print(f"Frame {t}: Switching to PD control for physics interaction")
+                            # Keep current state - just set velocity to zero
+                            # The hand position was set by kinematic control in previous frame
+                            # Don't call setGeneralizedCoordinate here as it may change position
+                            if right_hand is not None:
+                                right_hand.setGeneralizedVelocity(np.zeros(gv_dim, dtype=np.float64))
+                            if left_hand is not None:
+                                left_hand.setGeneralizedVelocity(np.zeros(gv_dim, dtype=np.float64))
+                            # Set initial PD target to current trajectory position
+                            # This ensures PD control tries to maintain current position
+                            set_hand_pd_target(right_hand, right_euler_full[t])
+                            set_hand_pd_target(left_hand, left_euler_full[t])
+
+                        # Set PD target - hands will generate forces to reach trajectory target
+                        set_hand_pd_target(right_hand, right_euler_full[t])
+                        set_hand_pd_target(left_hand, left_euler_full[t])
+
+                        # Run physics integration steps
+                        num_steps = int(control_dt / world.getTimeStep())
+                        try:
+                            for _ in range(num_steps):
+                                world.integrate()
+                        except Exception as e:
+                            print(f"Physics integration error at frame {t}: {e}")
+                        # Real-time sync for visualization
+                        time.sleep(control_dt / playback_speed)
                 else:
-                    # Kinematic mode: object follows trajectory
+                    # Pure kinematic mode: everything follows trajectory
+                    set_hand_state_kinematic(right_hand, right_euler_full[t])
+                    set_hand_state_kinematic(left_hand, left_euler_full[t])
                     set_object_state(obj, converted['obj_pos'][t], obj_rot_mat[t])
-                    # Real-time sync (no physics integration)
                     time.sleep(control_dt / playback_speed)
 
             print(f"Playback complete ({T} frames)")
