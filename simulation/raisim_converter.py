@@ -21,6 +21,9 @@ from pytorch3d.transforms import (
     matrix_to_quaternion,
 )
 
+# Import GraspXL rotation utilities (tested and verified)
+from simulation.rotations import mat2euler as graspxl_mat2euler
+
 
 def matrix_to_axis_angle(matrix: torch.Tensor) -> torch.Tensor:
     """
@@ -53,6 +56,62 @@ def matrix_to_axis_angle(matrix: torch.Tensor) -> torch.Tensor:
     axis_angle = axis * angle
 
     return axis_angle
+
+
+def matrix_to_euler_xyz(matrix: torch.Tensor) -> torch.Tensor:
+    """
+    Convert rotation matrices to Euler angles (XYZ order, extrinsic).
+
+    This matches the MANO URDF joint order:
+    - right_wrist_rx (rotation around X)
+    - right_wrist_ry (rotation around Y)
+    - right_wrist_rz (rotation around Z)
+
+    Args:
+        matrix: (*, 3, 3) rotation matrices
+
+    Returns:
+        (*, 3) euler angles [rx, ry, rz] in radians
+    """
+    # Extract rotation matrix elements
+    # For XYZ extrinsic (same as ZYX intrinsic):
+    # R = Rz(rz) @ Ry(ry) @ Rx(rx)
+    # But MANO URDF uses sequential joints, so we need XYZ intrinsic order
+    # R = Rx(rx) @ Ry(ry) @ Rz(rz)
+
+    # For XYZ intrinsic (same as ZYX extrinsic):
+    # ry = asin(-R[2,0])
+    # rx = atan2(R[2,1], R[2,2])
+    # rz = atan2(R[1,0], R[0,0])
+
+    # Handle gimbal lock
+    eps = 1e-6
+
+    # R[2,0] = -sin(ry)
+    sy = -matrix[..., 2, 0]
+    sy = torch.clamp(sy, -1.0 + eps, 1.0 - eps)
+    ry = torch.asin(sy)
+
+    # cos(ry)
+    cy = torch.cos(ry)
+
+    # Handle gimbal lock when cos(ry) is close to 0
+    gimbal_lock = cy.abs() < eps
+
+    # Normal case
+    rx = torch.atan2(matrix[..., 2, 1], matrix[..., 2, 2])
+    rz = torch.atan2(matrix[..., 1, 0], matrix[..., 0, 0])
+
+    # Gimbal lock case (ry = +/- pi/2)
+    # Set rz = 0 and compute rx from R[0,1] and R[1,1]
+    rx_gimbal = torch.atan2(-matrix[..., 0, 1], matrix[..., 1, 1])
+    rz_gimbal = torch.zeros_like(rz)
+
+    rx = torch.where(gimbal_lock, rx_gimbal, rx)
+    rz = torch.where(gimbal_lock, rz_gimbal, rz)
+
+    euler = torch.stack([rx, ry, rz], dim=-1)
+    return euler
 
 
 class SceneHOIToRaiSimConverter:
@@ -227,6 +286,25 @@ class SceneHOIToRaiSimConverter:
         aa = matrix_to_axis_angle(mat)
         return aa.numpy()
 
+    def rot6d_to_euler_xyz(self, rot6d: np.ndarray) -> np.ndarray:
+        """
+        Convert 6D rotation to Euler angles (XYZ order).
+
+        Uses GraspXL's mat2euler which is verified to work correctly with
+        RaiSim MANO URDF generalized coordinates.
+
+        Args:
+            rot6d: (..., 6) 6D rotation representation
+
+        Returns:
+            (..., 3) euler angles [rx, ry, rz] in radians
+        """
+        rot6d_t = torch.tensor(rot6d, dtype=torch.float32)
+        mat = rotation_6d_to_matrix(rot6d_t)
+        # Use GraspXL's mat2euler which matches RaiSim MANO URDF convention
+        euler = graspxl_mat2euler(mat.numpy())
+        return euler
+
     def rot6d_to_matrix(self, rot6d: np.ndarray) -> np.ndarray:
         """
         Convert 6D rotation to rotation matrix.
@@ -306,10 +384,10 @@ class SceneHOIToRaiSimConverter:
         quat_right = self.rot6d_to_quaternion(orient_right)  # (T, 4)
         quat_obj = self.rot6d_to_quaternion(obj_rot6d)       # (T, 4)
 
-        # Convert rotations to axis-angle
-        aa_left = self.rot6d_to_axis_angle(orient_left)   # (T, 3)
-        aa_right = self.rot6d_to_axis_angle(orient_right)  # (T, 3)
-        aa_obj = self.rot6d_to_axis_angle(obj_rot6d)       # (T, 3)
+        # Convert rotations to Euler angles (XYZ order for MANO URDF GC)
+        euler_left = self.rot6d_to_euler_xyz(orient_left)   # (T, 3)
+        euler_right = self.rot6d_to_euler_xyz(orient_right)  # (T, 3)
+        euler_obj = self.rot6d_to_euler_xyz(obj_rot6d)       # (T, 3)
 
         # Convert rotations to rotation matrices (for RaiSim setBaseOrientation)
         rot_mat_left = self.rot6d_to_matrix(orient_left)    # (T, 3, 3)
@@ -325,9 +403,10 @@ class SceneHOIToRaiSimConverter:
         left_gc = np.concatenate([pos_left_global, quat_left, joints_left], axis=1)
         right_gc = np.concatenate([pos_right_global, quat_right, joints_right], axis=1)
 
-        # Format for euler/axis-angle: [pos(3), euler(3), joints(45)] = 51 dims
-        left_euler = np.concatenate([pos_left_global, aa_left, joints_left], axis=1)
-        right_euler = np.concatenate([pos_right_global, aa_right, joints_right], axis=1)
+        # Format for euler: [pos(3), euler(3), joints(45)] = 51 dims
+        # Uses proper Euler XYZ angles matching MANO URDF joint order
+        left_euler = np.concatenate([pos_left_global, euler_left, joints_left], axis=1)
+        right_euler = np.concatenate([pos_right_global, euler_right, joints_right], axis=1)
 
         return {
             'left_hand_gc': left_gc.astype(np.float32),      # (T, 52)
@@ -339,7 +418,7 @@ class SceneHOIToRaiSimConverter:
             'obj_pos': obj_pos.astype(np.float32),           # (T, 3)
             'obj_quat': quat_obj.astype(np.float32),         # (T, 4)
             'obj_rot_mat': rot_mat_obj.astype(np.float32),   # (T, 3, 3)
-            'obj_axis_angle': aa_obj.astype(np.float32),     # (T, 3)
+            'obj_euler': euler_obj.astype(np.float32),       # (T, 3)
         }
 
     def convert_batch(self, motions: np.ndarray) -> list:
