@@ -111,6 +111,31 @@ def main():
     # Load grasp model args
     args = generate_args(model_path=args.grasp_model_path)
 
+    # Override dataset config from interaction model for cross-dataset evaluation
+    # (e.g., grasp model trained on EgoDex, evaluate on GRAB)
+    # Note: For grasp model, we need to use grasp-specific mean/std files
+    dataset_attrs = [
+        'dataset', 'data_dir', 'motion_representation', 'split_file',
+        'mean_name', 'std_name', 'proj_matrix_name',
+    ]
+    # Map interaction mean/std to grasp versions (e.g., diffh2o_full -> diffh2o_grasp)
+    mean_std_mapping = {
+        'Mean_diffh2o_full.npy': 'Mean_diffh2o_grasp.npy',
+        'Std_diffh2o_full.npy': 'Std_diffh2o_grasp.npy',
+        'rand_proj_diffh2o.npy': 'rand_proj_diffh2o_grasp.npy',
+        'rand_proj_diffh2o_full.npy': 'rand_proj_diffh2o_grasp.npy',
+    }
+    for attr in dataset_attrs:
+        if hasattr(args_interaction, attr):
+            old_val = getattr(args, attr, None)
+            new_val = getattr(args_interaction, attr)
+            # For mean/std/proj files, map full -> grasp version
+            if attr in ['mean_name', 'std_name', 'proj_matrix_name'] and new_val in mean_std_mapping:
+                new_val = mean_std_mapping[new_val]
+            if old_val != new_val:
+                print(f"Overriding grasp model {attr}: {old_val} -> {new_val}")
+                setattr(args, attr, new_val)
+
     # Ensure flow matching consistency
     if is_flow_matching:
         if not getattr(args, 'use_flow_matching', False):
@@ -137,7 +162,8 @@ def main():
     dist_util.setup_dist(args.device)
 
     # Setup output path
-    out_path = setup_output_path(args_interaction, niter, "2stage")
+    stage_suffix = "2stage_gt_eval" if getattr(args_interaction, 'eval_gt', False) else "2stage"
+    out_path = setup_output_path(args_interaction, niter, stage_suffix)
 
     # Handle text prompts
     handle_text_prompts(args)
@@ -189,20 +215,30 @@ def main():
     glob_orient_r_idcs = REPRESENTATION_IDCS['global_orient_r']
     obj_pose_idcs = REPRESENTATION_IDCS['object_pose']
 
+    # Check if we're in GT evaluation mode (skip model loading)
+    is_eval_gt = getattr(args, 'eval_gt', False)
+
     for rep_i in range(num_reps):
         print(f"REP {rep_i}")
-        print("Creating model and diffusion...")
-        model, diffusion = create_model_and_diffusion(args, data)
-
-        # Load checkpoint
-        print(f"Loading checkpoints from [{args.model_path}]...")
-        load_saved_model(model, args.model_path)
-
-        model.to(dist_util.dev())
-        model.eval()
 
         # Setup evaluator (dataset-aware: GRAB or HOT3D)
         evaluator = create_evaluator(args)
+
+        # Only load model if not in GT evaluation mode
+        if not is_eval_gt:
+            print("Creating model and diffusion...")
+            model, diffusion = create_model_and_diffusion(args, data)
+
+            # Load checkpoint
+            print(f"Loading checkpoints from [{args.model_path}]...")
+            load_saved_model(model, args.model_path)
+
+            model.to(dist_util.dev())
+            model.eval()
+            model_device = next(model.parameters()).device
+        else:
+            print("##### GT Evaluation Mode: Skipping model loading #####")
+            model_device = dist_util.dev()
 
         # Get data
         if is_using_data:
@@ -249,7 +285,73 @@ def main():
             motion_gt.cpu().permute(0, 2, 3, 1)).float().permute(0, 1, 3, 2)
         motion_gt_kf = motion_gt[..., key_frames]
 
-        # Get grasp references
+        # Save args
+        save_args(args, out_path)
+
+        # GT evaluation mode: skip sampling and evaluate GT directly
+        if is_eval_gt:
+            print("##### GT Evaluation Mode: Skipping sampling, evaluating ground truth #####")
+
+            # GT motion is already in pose space: [bs, 1, D, T]
+            # Convert to [bs, 1, T, D] for evaluation
+            gt_motion_np = motion_gt.cpu().numpy().transpose(0, 1, 3, 2)  # [bs, 1, T, D]
+
+            # Apply same post-processing as generated samples
+            positions_left, positions_right, global_orient_l, global_orient_r, obj_pos = recover_from_ric(
+                gt_motion_np, object_rot_relative=False, add_obj_pos=False)
+            gt_motion_np[..., :pos_left_idcs[1]] = positions_left.swapaxes(1, 2)
+            gt_motion_np[..., pos_right_idcs[0]:pos_right_idcs[1]] = positions_right.swapaxes(1, 2)
+            gt_motion_np[..., glob_orient_l_idcs[0]:glob_orient_l_idcs[1]] = global_orient_l[:, np.newaxis]
+            gt_motion_np[..., glob_orient_r_idcs[0]:glob_orient_r_idcs[1]] = global_orient_r[:, np.newaxis]
+
+            motions_full = gt_motion_np
+            cur_lengths = [model_kwargs['y']['lengths']]
+            cur_texts = model_kwargs['y']['text']
+
+            all_motions.extend(motions_full[:, np.newaxis])
+            all_lengths.extend(cur_lengths)
+            all_text.extend(cur_texts)
+            all_data_id.extend(model_kwargs['y']['data_id'])
+
+            # Downsample for diversity
+            for j in range(len(cur_lengths[0])):
+                frames_per_pose_input = np.array(cur_lengths[0])[j] // num_downsampled_frames
+                if frames_per_pose_input > 0:
+                    idcs = np.arange(0, np.array(cur_lengths[0])[j], frames_per_pose_input)
+                    motions_full_ds = motions_full[j, 0, idcs, :6]
+                    motions_full_ds = motions_full_ds[:num_downsampled_frames]
+                    all_motions_downsampled.append(motions_full_ds)
+
+            # Evaluate GT
+            if args.gen_only_interaction:
+                res = evaluate_sequences(
+                    evaluator=evaluator,
+                    motions=motions_full[:, :, :],
+                    seq_names=model_kwargs['y']['data_id'],
+                    seq_lens=cur_lengths,
+                    args=args,
+                    samples_kf=None,
+                    num_reps=num_reps,
+                )
+                extract_metrics_from_results(res, args, metrics)
+            elif args.gen_only_grasp:
+                res = {}
+            else:
+                res = evaluate_sequences(
+                    evaluator=evaluator,
+                    motions=motions_full[:, :, n_frames - 1:],
+                    seq_names=model_kwargs['y']['data_id'],
+                    seq_lens=cur_lengths,
+                    args=args,
+                    samples_kf=motion_gt_kf,
+                    num_reps=num_reps,
+                )
+                extract_metrics_from_results(res, args, metrics)
+
+            all_gt_kf.extend(motion_gt_kf.swapaxes(2, 3))
+            continue  # Skip to next rep
+
+        # Get grasp references (only needed for non-GT evaluation)
         (target, target_mask,
          inpaint_traj_p2p, inpaint_traj_mask_p2p,
          inpaint_traj_points, inpaint_traj_mask_points,
@@ -269,15 +371,10 @@ def main():
         grasp_model_kwargs['y']['grasp_model'] = True
         args.do_inpaint = True
 
-        model_device = next(model.parameters()).device
-
         target = target[..., :motion_gt_grasp.shape[1]].to(model_device)
         target_mask = target_mask[..., :motion_gt_grasp.shape[1]].to(model_device)
         model_kwargs['y']['target'] = target
         model_kwargs['y']['target_mask'] = target_mask
-
-        # Save args
-        save_args(args, out_path)
 
         # Add CFG scale
         if args.guidance_param != 1:
@@ -367,33 +464,33 @@ def main():
         model.to(dist_util.dev())
         model.eval()
 
-        # Setup subsequence inpainting
+        # Setup subsequence inpainting (following original diffh2o approach)
         model_kwargs['y']['inpainting_mask'] = torch.zeros(
             (args.num_samples, data_interaction.dataset.t2m_dataset.mean.shape[0], 1, n_frames_post),
             dtype=torch.bool).to(model_device)
         # Inpaint hand trajectory (0:108) for grasp frames
         model_kwargs['y']['inpainting_mask'][:, :obj_pose_idcs[0], :, :n_frames] = True
-        # Inpaint object pose (108:117) for grasp frames - object is static during grasp
-        model_kwargs['y']['inpainting_mask'][:, obj_pose_idcs[0]:obj_pose_idcs[1], :, :n_frames] = True
         model_kwargs['y']['inpainted_motion'] = torch.zeros(
             (args.num_samples, data_interaction.dataset.t2m_dataset.mean.shape[0], 1, n_frames_post),
             dtype=torch.float32).to(model_device)
         model_kwargs['y']['do_inpainting'] = args_interaction.inpainting
-        # Stage 2: inpainted_motion is in POSE space (from sample_to_hand_motion which applies inv_transform)
-        # The smoothflow code will transform it to normalized space using data_transform_fn
-        model_kwargs['y']['inpainted_in_pose_space'] = True
 
-        # Inpainted motion should be in POSE SPACE (untransformed)
-        # Fill in the known grasp trajectory from Stage 1
+        # Fill in the known grasp trajectory from Stage 1 (hand trajectory only)
+        # Object pose (108-117) is NOT inpainted - the Stage 2 model generates it freely
+        # This matches the original diffh2o approach and avoids discontinuity at frame 49-50
         grasp_traj_tensor = torch.tensor(
             np.array(cur_motions_grasp_pose_space)[-1]).permute(0, 3, 1, 2)[:, :obj_pose_idcs[0], :, -n_frames:].to(model_device)
         model_kwargs['y']['inpainted_motion'][:, :obj_pose_idcs[0], :, :n_frames] = grasp_traj_tensor
-        # Object pose: use GT frame 0 and keep static for all grasp frames
-        # (object doesn't move until interaction phase)
-        obj_pose_initial = motion_gt[:, :, obj_pose_idcs[0]:obj_pose_idcs[1], 0:1]  # [bs, 1, 9, 1]
-        obj_pose_static = obj_pose_initial.expand(-1, -1, -1, n_frames)  # [bs, 1, 9, n_frames]
-        model_kwargs['y']['inpainted_motion'][:, obj_pose_idcs[0]:obj_pose_idcs[1], :, :n_frames] = \
-            obj_pose_static.permute(0, 2, 1, 3).to(model_device)
+        # Also set object pose from inpaint_motion_p2p (linearly interpolated GT keyframes)
+        # Note: Since inpainting_mask is False for object pose, these values serve as initialization
+        # but the model can modify them during generation
+        model_kwargs['y']['inpainted_motion'][:, obj_pose_idcs[0]:, :, :n_frames] = \
+            inpaint_motion_p2p[:, obj_pose_idcs[0]:, :, :n_frames].to(model_device)
+        # Transform the inpainted motion to normalized space (as in original diffh2o)
+        model_kwargs['y']['inpainted_motion'] = data_interaction.dataset.t2m_dataset.transform_th(
+            model_kwargs['y']['inpainted_motion'].permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+        # Mark that inpainted_motion is now in normalized space (not pose space)
+        model_kwargs['y']['inpainted_in_pose_space'] = False
 
         # Grasp trajectory for cross-attention conditioning (if model supports it)
         # Shape: [bs, n_frames, grasp_feature_dim] where grasp_feature_dim = 108 (hand trajectory)
@@ -498,16 +595,9 @@ def main():
 
         cur_motions_pose_space = np.array(cur_motions_pose_space)[0]
 
-        # POSTPROCESS: Force object pose to be static for grasp frames
-        # This fixes the issue where impute_until < 1.0 allows the model to modify
-        # object pose in the final sampling steps, causing unintended object movement
-        if args_interaction.inpainting:
-            # Get initial object pose from GT and replicate for all grasp frames
-            obj_pose_gt_initial = motion_gt[:, :, obj_pose_idcs[0]:obj_pose_idcs[1], 0:1].cpu().numpy()  # [bs, 1, 9, 1]
-            obj_pose_gt_static = np.tile(obj_pose_gt_initial, (1, 1, 1, n_frames))  # [bs, 1, 9, n_frames]
-            # cur_motions_pose_space shape: [bs, 1, T, D], object pose at D=108:117
-            cur_motions_pose_space[:, :, :n_frames, obj_pose_idcs[0]:obj_pose_idcs[1]] = \
-                obj_pose_gt_static.transpose(0, 1, 3, 2)
+        # Note: Removed postprocessing that forced object pose to be static for grasp frames.
+        # The original diffh2o approach uses linearly interpolated object pose from GT keyframes
+        # during inpainting, which provides smoother transitions at the grasp-interaction boundary.
 
         # Postprocess
         positions_left, positions_right, global_orient_l, global_orient_r, obj_pos = recover_from_ric(

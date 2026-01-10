@@ -63,6 +63,8 @@ class DatasetConfig:
     max_scene_points: int = 10000
     scene_feature_dim: int = 771  # 3 (xyz) + 768 (langfeat)
     scene_downsample: int = 10000  # Use pre-downsampled files with this many points. 0 = original files
+    use_precomputed_local_scenes: bool = False  # Use pre-computed local scenes (fastest)
+    local_scenes_path: str = None  # Path to pre-computed local scenes
 
 
 def get_dataset(conf: DatasetConfig):
@@ -100,6 +102,8 @@ def get_dataset(conf: DatasetConfig):
                        max_scene_points=conf.max_scene_points,
                        scene_feature_dim=conf.scene_feature_dim,
                        scene_downsample=conf.scene_downsample,
+                       use_precomputed_local_scenes=getattr(conf, 'use_precomputed_local_scenes', False),
+                       local_scenes_path=getattr(conf, 'local_scenes_path', None),
                        )
     else:
         raise NotImplementedError()

@@ -591,7 +591,7 @@ def main(args: argparse.Namespace):
     # Add scene point cloud visualization (HOT3D only)
     if args.show_scene and dataset_type == "hot3d":
         try:
-            print(f"Loading scene point cloud for sequence: {seq_id}")
+            print(f"Loading full scene point cloud for sequence: {seq_id}")
 
             # Load scene points with coordinate transform and anchor centering
             scene_points, scene_colors, has_anchor = load_scene_points_aligned(
@@ -615,12 +615,70 @@ def main(args: argparse.Namespace):
                 colors=scene_colors_uint8,
                 point_size=args.scene_point_size,
             )
-            print(f"Scene point cloud added with PCA-based coloring")
+            print(f"Full scene point cloud added with PCA-based coloring")
 
         except FileNotFoundError as e:
             print(f"Warning: Could not load scene - {e}")
         except Exception as e:
             print(f"Warning: Error loading scene - {e}")
+
+    # Add partial (trajectory-filtered) scene visualization (HOT3D only)
+    if args.show_partial_scene and dataset_type == "hot3d":
+        try:
+            # Determine partial scene directory
+            if args.partial_scene_dir:
+                partial_scene_dir = Path(args.partial_scene_dir)
+            else:
+                partial_scene_dir = data_root / "local_scenes_5000"
+
+            partial_scene_path = partial_scene_dir / f"{seq_id}.npz"
+            print(f"Loading partial scene from: {partial_scene_path}")
+
+            if not partial_scene_path.exists():
+                raise FileNotFoundError(f"Partial scene not found: {partial_scene_path}")
+
+            # Load pre-computed partial scene (already anchor-centered)
+            scene_data = np.load(str(partial_scene_path))
+            scene_xyz = scene_data['xyz'].astype(np.float32)
+            scene_features = scene_data['features'].astype(np.float32)
+
+            # Filter out padded zeros
+            valid_mask = np.abs(scene_xyz).sum(axis=1) > 1e-6
+            scene_xyz = scene_xyz[valid_mask]
+            scene_features = scene_features[valid_mask]
+
+            print(f"Loaded {len(scene_xyz)} partial scene points")
+
+            # Compute PCA colors from features
+            from sklearn.decomposition import PCA
+            if len(scene_features) > 3:
+                pca = PCA(n_components=3)
+                pca_result = pca.fit_transform(scene_features)
+                # Normalize to [0, 1]
+                pca_min = pca_result.min(axis=0)
+                pca_max = pca_result.max(axis=0)
+                pca_range = pca_max - pca_min
+                pca_range[pca_range < 1e-6] = 1.0
+                scene_colors = (pca_result - pca_min) / pca_range
+            else:
+                scene_colors = np.ones((len(scene_xyz), 3)) * 0.5
+
+            # Convert colors to uint8 for viser
+            scene_colors_uint8 = (scene_colors * 255).astype(np.uint8)
+
+            # Add point cloud to scene
+            server.scene.add_point_cloud(
+                name="partial_scene",
+                points=scene_xyz,
+                colors=scene_colors_uint8,
+                point_size=args.scene_point_size,
+            )
+            print(f"Partial scene point cloud added with PCA-based coloring")
+
+        except FileNotFoundError as e:
+            print(f"Warning: Could not load partial scene - {e}")
+        except Exception as e:
+            print(f"Warning: Error loading partial scene - {e}")
 
     state = {"idx": start_idx}
 
@@ -817,7 +875,19 @@ if __name__ == "__main__":
         "--show_scene",
         action="store_true",
         default=False,
-        help="Show scene point cloud with PCA-colored features (HOT3D only).",
+        help="Show full scene point cloud with PCA-colored features (HOT3D only).",
+    )
+    parser.add_argument(
+        "--show_partial_scene",
+        action="store_true",
+        default=False,
+        help="Show pre-computed partial scene (trajectory-filtered) from local_scenes directory (HOT3D only).",
+    )
+    parser.add_argument(
+        "--partial_scene_dir",
+        type=str,
+        default=None,
+        help="Directory for pre-computed partial scenes (default: data_root/local_scenes_5000).",
     )
     parser.add_argument(
         "--scene_data_root",

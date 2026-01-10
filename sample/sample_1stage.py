@@ -24,13 +24,14 @@ import time
 import numpy as np
 import torch
 
+from data_loaders.humanml.utils.data_utils import REPRESENTATION_IDCS
 from model.cfg_sampler import ClassifierFreeSampleModel
 from sample.condition_hands import get_grasp_references
 from utils import dist_util
 from utils.fixseed import fixseed
 from utils.generation_template import get_template
 from utils.model_util import create_model_and_diffusion, load_saved_model
-from utils.output_util import sample_to_hand_motion
+from utils.output_util import sample_to_hand_motion, recover_from_ric
 from utils.parser_util import generate_args
 
 from sample.sampling_utils import (
@@ -95,7 +96,8 @@ def main():
     args.batch_size = args.num_samples
 
     # Setup output path
-    out_path = setup_output_path(args, niter, "1stage")
+    stage_suffix = "1stage_gt_eval" if getattr(args, 'eval_gt', False) else "1stage"
+    out_path = setup_output_path(args, niter, stage_suffix)
 
     print('Loading dataset...')
     data = load_dataset(args, max_frames, n_frames)
@@ -107,8 +109,8 @@ def main():
         num_reps = args.num_repetitions
     print(f"NUM REPS: {num_reps}")
 
-    # Get conditioning thresholds based on diffusion type
-    cond_until, impute_until, _ = get_conditioning_thresholds(is_flow_matching)
+    # Get conditioning thresholds based on diffusion type and dataset
+    cond_until, impute_until, _ = get_conditioning_thresholds(is_flow_matching, args.dataset)
 
     # Initialize result containers
     all_motions = []
@@ -131,24 +133,34 @@ def main():
     # Inference time tracking (excludes model loading time)
     inference_times = []
 
+    # Check if we're in GT evaluation mode (skip model loading)
+    is_eval_gt = getattr(args, 'eval_gt', False)
+
     for rep_i in range(num_reps):
         print(f"REP {rep_i}")
-        print("Creating model and diffusion...")
-        model, diffusion = create_model_and_diffusion(args, data)
-        print(f"Diffusion type: {type(diffusion).__name__}")
-
-        # Load checkpoint
-        print(f"Loading checkpoints from [{args.model_path}]...")
-        load_saved_model(model, args.model_path)
-
-        # Classifier-free guidance wrapper
-        if args.guidance_param != 1:
-            model = ClassifierFreeSampleModel(model)
-        model.to(dist_util.dev())
-        model.eval()
 
         # Setup evaluator (dataset-aware: GRAB or HOT3D)
         evaluator = create_evaluator(args)
+
+        # Only load model if not in GT evaluation mode
+        if not is_eval_gt:
+            print("Creating model and diffusion...")
+            model, diffusion = create_model_and_diffusion(args, data)
+            print(f"Diffusion type: {type(diffusion).__name__}")
+
+            # Load checkpoint
+            print(f"Loading checkpoints from [{args.model_path}]...")
+            load_saved_model(model, args.model_path)
+
+            # Classifier-free guidance wrapper
+            if args.guidance_param != 1:
+                model = ClassifierFreeSampleModel(model)
+            model.to(dist_util.dev())
+            model.eval()
+            model_device = next(model.parameters()).device
+        else:
+            print("##### GT Evaluation Mode: Skipping model loading #####")
+            model_device = dist_util.dev()
 
         # Get data iterators
         iterator_pre = iter(data)
@@ -167,8 +179,8 @@ def main():
             motion_gt, model_kwargs = next(iterator)
             texts = model_kwargs['y']['text']
 
-        # Fix ambiguous object names
-        texts_pre, texts = fix_ambiguous_object_names(texts_pre, texts)
+        # Fix ambiguous object names (GRAB dataset only)
+        texts_pre, texts = fix_ambiguous_object_names(texts_pre, texts, args.dataset)
         model_kwargs_grasp['y']['text'] = texts_pre
         model_kwargs['y']['text'] = texts
 
@@ -179,23 +191,78 @@ def main():
             motion_gt.cpu().permute(0, 2, 3, 1)).float().permute(0, 1, 3, 2)
         motion_gt_kf = motion_gt[..., key_frames]
 
-        # Get grasp references
-        (target, target_mask, _, _, _, _, _, _, _, _, _) = get_grasp_references(
-            motion_gt_kf, key_frames, data.dataset, data.dataset,
-            max_len=n_frames, feat_dim_traj=motion_gt_grasp.shape[1], feat_dim_motion=117)
+        # Get grasp references (only needed for non-GT evaluation)
+        if not is_eval_gt:
+            (target, target_mask, _, _, _, _, _, _, _, _, _) = get_grasp_references(
+                motion_gt_kf, key_frames, data.dataset, data.dataset,
+                max_len=n_frames, feat_dim_traj=motion_gt_grasp.shape[1], feat_dim_motion=117)
 
-        model_kwargs_grasp['y']['grasp_model'] = args.traj_only
-        model_kwargs['y']['grasp_model'] = args.traj_only
+            model_kwargs_grasp['y']['grasp_model'] = args.traj_only
+            model_kwargs['y']['grasp_model'] = args.traj_only
 
-        model_device = next(model.parameters()).device
-
-        target = target[..., :motion_gt_grasp.shape[1]].to(model_device)
-        target_mask = target_mask[..., :motion_gt_grasp.shape[1]].to(model_device)
-        model_kwargs['y']['target'] = target
-        model_kwargs['y']['target_mask'] = target_mask
+            target = target[..., :motion_gt_grasp.shape[1]].to(model_device)
+            target_mask = target_mask[..., :motion_gt_grasp.shape[1]].to(model_device)
+            model_kwargs['y']['target'] = target
+            model_kwargs['y']['target_mask'] = target_mask
 
         # Save args
         save_args(args, out_path)
+
+        # Get representation indices for post-processing
+        pos_left_idcs = REPRESENTATION_IDCS['pos_left']
+        pos_right_idcs = REPRESENTATION_IDCS['pos_right']
+        glob_orient_l_idcs = REPRESENTATION_IDCS['global_orient_l']
+        glob_orient_r_idcs = REPRESENTATION_IDCS['global_orient_r']
+
+        # GT evaluation mode: skip sampling and evaluate GT directly
+        if getattr(args, 'eval_gt', False):
+            print("##### GT Evaluation Mode: Skipping sampling, evaluating ground truth #####")
+
+            # GT motion is already in pose space: [bs, 1, D, T]
+            # Convert to [bs, 1, T, D] for evaluation
+            gt_motion_np = motion_gt.cpu().numpy().transpose(0, 1, 3, 2)  # [bs, 1, T, D]
+
+            # Apply same post-processing as generated samples
+            positions_left, positions_right, global_orient_l, global_orient_r, obj_pos = recover_from_ric(
+                gt_motion_np, object_rot_relative=False, add_obj_pos=False)
+            gt_motion_np[..., :pos_left_idcs[1]] = positions_left.swapaxes(1, 2)
+            gt_motion_np[..., pos_right_idcs[0]:pos_right_idcs[1]] = positions_right.swapaxes(1, 2)
+            gt_motion_np[..., glob_orient_l_idcs[0]:glob_orient_l_idcs[1]] = global_orient_l[:, np.newaxis]
+            gt_motion_np[..., glob_orient_r_idcs[0]:glob_orient_r_idcs[1]] = global_orient_r[:, np.newaxis]
+
+            motions_full = gt_motion_np
+            cur_lengths = [model_kwargs['y']['lengths']]
+            cur_texts = model_kwargs['y']['text']
+
+            all_motions.extend(motions_full[:, np.newaxis])
+            all_lengths.extend(cur_lengths)
+            all_text.extend(cur_texts)
+            all_data_id.extend(model_kwargs['y']['data_id'])
+
+            # Downsample for diversity
+            for j in range(len(cur_lengths[0])):
+                frames_per_pose_input = np.array(cur_lengths[0])[j] // max_downsampled_frames
+                if frames_per_pose_input > 0:
+                    idcs = np.arange(0, np.array(cur_lengths[0])[j], frames_per_pose_input)
+                    motions_full_ds = motions_full[j, 0, idcs, :6]
+                    motions_full_ds = motions_full_ds[:max_downsampled_frames]
+                    all_motions_downsampled.append(motions_full_ds)
+
+            # Evaluate GT
+            eval_start_frame = 0 if args.pre_grasp else 49
+            res = evaluate_sequences(
+                evaluator=evaluator,
+                motions=motions_full[:, :, eval_start_frame:],
+                seq_names=model_kwargs['y']['data_id'],
+                seq_lens=cur_lengths,
+                args=args,
+                samples_kf=motion_gt_kf,
+                num_reps=num_reps,
+            )
+            extract_metrics_from_results(res, args, metrics)
+
+            all_gt_kf.extend(motion_gt_kf.swapaxes(2, 3))
+            continue  # Skip to next rep
 
         # Add CFG scale
         if args.guidance_param != 1:

@@ -74,7 +74,9 @@ class Text2MotionDatasetV2(data.Dataset):
                  scene_data_root='/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed',
                  max_scene_points=10000,
                  scene_feature_dim=771,
-                 scene_downsample=10000):
+                 scene_downsample=10000,
+                 use_precomputed_local_scenes=False,
+                 local_scenes_path=None):
         self.opt = opt
         self.dataset_name = dataset_name
         self.w_vectorizer = w_vectorizer
@@ -85,10 +87,19 @@ class Text2MotionDatasetV2(data.Dataset):
         self.max_scene_points = max_scene_points
         self.scene_feature_dim = scene_feature_dim
         self.scene_downsample = scene_downsample  # 0 = use original files, >0 = use pre-downsampled files
-        self._scene_cache = {}  # Cache scene points per sequence
+        self._scene_cache = {}  # Cache raw scene points per seq_name (before anchor centering)
+        self._anchor_cache = {}  # Cache anchors per data_id
+
+        # Pre-computed local scenes (fastest option)
+        self.use_precomputed_local_scenes = use_precomputed_local_scenes and use_scene_points
+        if local_scenes_path is None:
+            local_scenes_path = os.path.join(opt.data_root, f'local_scenes_{scene_downsample}')
+        self.local_scenes_path = Path(local_scenes_path) if local_scenes_path else None
 
         if self.use_scene_points:
-            if not HAS_PLYFILE:
+            if self.use_precomputed_local_scenes and self.local_scenes_path and self.local_scenes_path.exists():
+                print(f"Using pre-computed local scenes from: {self.local_scenes_path}")
+            elif not HAS_PLYFILE:
                 print("Warning: plyfile not installed. Install with 'pip install plyfile' to enable scene point loading.")
                 self.use_scene_points = False
             else:
@@ -315,47 +326,29 @@ class Text2MotionDatasetV2(data.Dataset):
             return np.load(str(anchor_path)).astype(np.float32)
         return None
 
-    def _load_scene_points(self, data_id):
-        """Load scene points and features for a sequence, aligned with motion data.
+    def _load_raw_scene(self, seq_name):
+        """Load raw scene points (with COORD_TRANSFORM but no anchor centering).
 
-        The scene points are transformed and centered to match the motion coordinate system:
-        1. Apply COORD_TRANSFORM (90-degree Z rotation) to match motion coordinates
-        2. Subtract anchor position to center at object position
-
+        Cached at seq_name level to avoid loading the same scene multiple times.
         Returns:
-            scene_points: torch.Tensor [N, D] where D = 3 + feature_dim (771 for HOT3D)
-            Returns None if loading fails.
+            Tuple of (xyz, features) both as np.ndarray, or (None, None) if loading fails.
         """
-        # Cache key includes data_id since anchor differs per interaction
-        if data_id in self._scene_cache:
-            return self._scene_cache[data_id]
-
-        seq_name = self._get_sequence_name_from_data_id(data_id)
-        if seq_name is None:
-            self._scene_cache[data_id] = None
-            return None
+        if seq_name in self._scene_cache:
+            return self._scene_cache[seq_name]
 
         seq_path = Path(self.scene_data_root) / seq_name
 
         # Determine file paths based on whether to use pre-downsampled files
         if self.scene_downsample > 0:
-            # Use pre-downsampled files (much faster loading)
             ply_path = seq_path / 'gaussian_generation' / 'point_cloud' / 'iteration_30000' / f'point_cloud_{self.scene_downsample}.ply'
             feat_path = seq_path / 'scene_features' / 'point_cloud' / f'pred_langfeat_{self.scene_downsample}.npy'
         else:
-            # Use original files
             ply_path = seq_path / 'gaussian_generation' / 'point_cloud' / 'iteration_30000' / 'point_cloud.ply'
             feat_path = seq_path / 'scene_features' / 'point_cloud' / 'pred_langfeat.npy'
 
         if not ply_path.exists() or not feat_path.exists():
-            self._scene_cache[data_id] = None
-            return None
-
-        # Load anchor for this interaction
-        anchor = self._load_anchor(data_id)
-        if anchor is None:
-            print(f"Warning: Anchor not found for {data_id}, scene points will not be centered")
-            anchor = np.zeros(3, dtype=np.float32)
+            self._scene_cache[seq_name] = (None, None)
+            return None, None
 
         try:
             # Load point cloud
@@ -366,7 +359,7 @@ class Text2MotionDatasetV2(data.Dataset):
                 np.asarray(plydata['vertex']['z'])
             ], axis=-1).astype(np.float32)  # [N, 3]
 
-            # Load features (downsampled files are saved as float16 for space efficiency)
+            # Load features
             features = np.load(str(feat_path)).astype(np.float32)  # [N, 768]
 
             # Verify shapes match
@@ -376,43 +369,92 @@ class Text2MotionDatasetV2(data.Dataset):
                 xyz = xyz[:min_n]
                 features = features[:min_n]
 
-            # Subsample if needed (skip if using pre-downsampled files)
+            # Subsample if needed
             n_points = xyz.shape[0]
             if self.scene_downsample == 0 and n_points > self.max_scene_points:
                 indices = np.random.choice(n_points, self.max_scene_points, replace=False)
                 xyz = xyz[indices]
                 features = features[indices]
 
-            # Align scene points with motion data:
-            # 1. Apply COORD_TRANSFORM to match motion coordinate system
-            xyz_before = xyz.mean(axis=0).copy()
+            # Apply COORD_TRANSFORM (but NOT anchor centering - that's per interaction)
             xyz = xyz @ COORD_TRANSFORM.T  # [N, 3]
-            # 2. Center at anchor position (object position at transition frame)
-            xyz = xyz - anchor  # [N, 3]
-            xyz_after = xyz.mean(axis=0)
-
-            # Log alignment info (only for first few samples)
-            if len(self._scene_cache) < 3:
-                print(f"[Scene Alignment] {data_id}")
-                print(f"  Anchor: {anchor}")
-                print(f"  Scene center before: {xyz_before} -> after: {xyz_after}")
-
-            # Combine xyz and features
-            scene_points = np.concatenate([xyz, features], axis=-1)  # [N, 771]
 
             # Pad to max_scene_points if needed
-            if scene_points.shape[0] < self.max_scene_points:
-                padding = np.zeros((self.max_scene_points - scene_points.shape[0], scene_points.shape[1]), dtype=np.float32)
-                scene_points = np.concatenate([scene_points, padding], axis=0)
+            if xyz.shape[0] < self.max_scene_points:
+                pad_n = self.max_scene_points - xyz.shape[0]
+                xyz = np.concatenate([xyz, np.zeros((pad_n, 3), dtype=np.float32)], axis=0)
+                features = np.concatenate([features, np.zeros((pad_n, features.shape[1]), dtype=np.float32)], axis=0)
 
-            scene_points = torch.from_numpy(scene_points)
-            self._scene_cache[data_id] = scene_points
-            return scene_points
+            self._scene_cache[seq_name] = (xyz, features)
+            if len(self._scene_cache) <= 5:
+                print(f"[Scene Cache] Loaded {seq_name}: {xyz.shape[0]} points, cache size: {len(self._scene_cache)}")
+            return xyz, features
 
         except Exception as e:
-            print(f"Error loading scene points for {data_id}: {e}")
-            self._scene_cache[data_id] = None
+            print(f"Error loading scene for {seq_name}: {e}")
+            self._scene_cache[seq_name] = (None, None)
+            return None, None
+
+    def _load_precomputed_local_scene(self, data_id):
+        """Load pre-computed local scene (fastest path)."""
+        if self.local_scenes_path is None:
             return None
+        npz_path = self.local_scenes_path / f'{data_id}.npz'
+        if not npz_path.exists():
+            return None
+        try:
+            data = np.load(str(npz_path))
+            xyz = data['xyz'].astype(np.float32)
+            features = data['features'].astype(np.float32)
+            scene_points = np.concatenate([xyz, features], axis=-1)
+            return torch.from_numpy(scene_points)
+        except Exception as e:
+            print(f"Error loading precomputed scene for {data_id}: {e}")
+            return None
+
+    def _load_scene_points(self, data_id):
+        """Load scene points and features for a sequence, aligned with motion data.
+
+        Loading priority:
+        1. Pre-computed local scenes (fastest - single npz file per interaction)
+        2. Two-level caching (raw scene cached at seq_name level, anchor applied on-the-fly)
+
+        Returns:
+            scene_points: torch.Tensor [N, D] where D = 3 + feature_dim (771 for HOT3D)
+            Returns None if loading fails.
+        """
+        # Try pre-computed local scenes first (fastest)
+        if self.use_precomputed_local_scenes:
+            scene_points = self._load_precomputed_local_scene(data_id)
+            if scene_points is not None:
+                return scene_points
+
+        # Fall back to two-level caching
+        seq_name = self._get_sequence_name_from_data_id(data_id)
+        if seq_name is None:
+            return None
+
+        # Load raw scene from cache (or disk if not cached)
+        xyz, features = self._load_raw_scene(seq_name)
+        if xyz is None:
+            return None
+
+        # Load anchor (cached separately)
+        if data_id not in self._anchor_cache:
+            anchor = self._load_anchor(data_id)
+            if anchor is None:
+                print(f"Warning: Anchor not found for {data_id}, using zero")
+                anchor = np.zeros(3, dtype=np.float32)
+            self._anchor_cache[data_id] = anchor
+        anchor = self._anchor_cache[data_id]
+
+        # Apply anchor centering (cheap operation, done on-the-fly)
+        xyz_centered = xyz.copy()
+        xyz_centered[:, :3] = xyz_centered[:, :3] - anchor
+
+        # Combine xyz and features
+        scene_points = np.concatenate([xyz_centered, features], axis=-1)  # [N, 771]
+        return torch.from_numpy(scene_points)
 
     def inv_transform_th(self, data, traject_only=None, use_rand_proj=None):
         use_rand_proj = self.use_rand_proj if use_rand_proj is None else use_rand_proj
@@ -661,6 +703,8 @@ class HumanML3D(data.Dataset):
                  max_scene_points=10000,
                  scene_feature_dim=771,
                  scene_downsample=10000,
+                 use_precomputed_local_scenes=False,
+                 local_scenes_path=None,
                  **kwargs):
         self.mode = mode
         # dataset_name will be set from opt after get_opt() call
@@ -751,7 +795,9 @@ class HumanML3D(data.Dataset):
             scene_data_root=scene_data_root,
             max_scene_points=max_scene_points,
             scene_feature_dim=scene_feature_dim,
-            scene_downsample=scene_downsample)
+            scene_downsample=scene_downsample,
+            use_precomputed_local_scenes=use_precomputed_local_scenes,
+            local_scenes_path=local_scenes_path)
         # End test
         self.num_actions = 1  # dummy placeholder
 

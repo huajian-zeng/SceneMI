@@ -138,6 +138,12 @@ class ModelOptions:
     scene_downsample: int = field(
         default=10000,
         metadata={"help": "Use pre-downsampled scene data with this many points. 0 = use original files."})
+    use_precomputed_local_scenes: bool = field(
+        default=False,
+        metadata={"help": "Use pre-computed local scenes (run prepare/precompute_local_scenes.py first)."})
+    local_scenes_path: str = field(
+        default=None,
+        metadata={"help": "Path to pre-computed local scenes (default: data_root/local_scenes_<downsample>)."})
 
     # Grasp conditioning (cross-attention) - for 2-stage generation
     use_grasp_condition: bool = field(
@@ -406,7 +412,7 @@ class SamplingOptions:
             "Path to results dir (auto created by the script). If empty, will create dir in parallel to checkpoint."
         })
     num_samples: int = field(
-        default=64,
+        default=6,
         metadata={
             "help":
             "Maximal number of prompts to sample, if loading dataset from file, this field will be ignored."
@@ -520,7 +526,8 @@ class GenerateOptions:
     random_order: bool = field(default=False, metadata={"help": "whether or not to use shuffling of data."})
     guidance: bool = field(default=False,metadata={"help": "whether or not to use guidance."})
     inpainting: bool = field(default=False, metadata={"help": "whether or not to use inpainting during sampling. If False, inpainted_motion is only passed as condition."})
-    physics_metrics: bool = field(default=False,metadata={"help": "whether or not to evaluate physics metrics."}) 
+    physics_metrics: bool = field(default=False,metadata={"help": "whether or not to evaluate physics metrics."})
+    eval_gt: bool = field(default=False, metadata={"help": "If True, evaluate ground truth motion instead of generated samples."})
     text_detailed: bool = field(
         default=False, metadata={"help": "If True, use the new annotations of GRAB."})
     motion_enc: bool = field(

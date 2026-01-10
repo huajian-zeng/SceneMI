@@ -544,12 +544,14 @@ class SmoothFlow:
 
         Uses Heun's method for all steps except the last one (Euler).
         This matches the JiT blog's experimental setup (ACMDM-JiT myheun2).
+        Supports inpainting via model_kwargs['y']['inpainted_motion'] and
+        model_kwargs['y']['inpainting_mask'].
 
         Args:
             model: Network that predicts x1
             shape: Output shape (B, C, J, T)
             noise: Optional initial noise
-            model_kwargs: Conditioning dict
+            model_kwargs: Conditioning dict (may contain inpainting params)
             device: Target device
             progress: Show progress bar
             use_guidance: Use classifier-free guidance
@@ -570,6 +572,110 @@ class SmoothFlow:
         B = z.shape[0]
         N = self.num_sampling_steps
         dt = 1.0 / N
+
+        # Check for inpainting parameters
+        y = model_kwargs.get('y', {})
+        inpainted_motion = y.get('inpainted_motion', None)
+        inpainting_mask = y.get('inpainting_mask', None)
+        impute_until = y.get('impute_until', 0.0)
+
+        # Second stage inpainting (for 2-stage sampling)
+        inpainted_motion_s2 = y.get('inpainted_motion_second_stage', None)
+        inpainting_mask_s2 = y.get('inpainting_mask_second_stage', None)
+        impute_until_s2 = y.get('impute_until_second_stage', 0.0)
+
+        # Check if inpainting is enabled via flag (default: False)
+        # If do_inpainting flag is False, inpainted_motion is only passed as condition to model
+        inpainting_enabled = y.get('do_inpainting', False)
+        do_inpainting = inpainting_enabled and inpainted_motion is not None and inpainting_mask is not None
+
+        # Check if inpainted_motion is in pose space (needs transformation) or normalized space (use directly)
+        # - Stage 1: inpaint_traj_p2p is already in normalized space -> inpainted_in_pose_space = False
+        # - Stage 2: cur_motions_grasp_pose_space is in pose space -> inpainted_in_pose_space = True
+        inpainted_in_pose_space = y.get('inpainted_in_pose_space', False)
+
+        # DEBUG: Print inpainting setup
+        print(f"[DEBUG SmoothFlow] do_inpainting: {do_inpainting}, inpainting_enabled: {inpainting_enabled}")
+        print(f"[DEBUG SmoothFlow] inpainted_in_pose_space: {inpainted_in_pose_space}")
+        print(f"[DEBUG SmoothFlow] impute_until: {impute_until}")
+        print(f"[DEBUG SmoothFlow] has transform_fn: {hasattr(self, 'data_transform_fn') and self.data_transform_fn is not None}")
+        if inpainted_motion is not None:
+            print(f"[DEBUG SmoothFlow] inpainted_motion shape: {inpainted_motion.shape}, mask shape: {inpainting_mask.shape}")
+            print(f"[DEBUG SmoothFlow] mask True count: {inpainting_mask.sum().item()}, total: {inpainting_mask.numel()}")
+
+        # Pre-sample fixed noise for consistent inpainting trajectory
+        if do_inpainting:
+            inpaint_noise = torch.randn_like(inpainted_motion)
+            if inpainted_motion_s2 is not None:
+                inpaint_noise_s2 = torch.randn_like(inpainted_motion_s2)
+            else:
+                inpaint_noise_s2 = None
+
+        # Helper to get inpaint params
+        # Time convention: t in [0, 1], t=0 is noise, t=1 is data
+        # DDPM applies inpainting EARLY (when t >= 100 out of 1000, i.e., first 90%) and stops near clean data
+        # For Flow Matching: apply when t <= 0.9 (first 90%), stop when t > 0.9 (last 10%)
+        def get_inpaint_params(t_val):
+            if not do_inpainting:
+                return None, None, None
+            # Check second stage (applies in middle phase, between first stage and no-inpainting)
+            if inpainted_motion_s2 is not None and impute_until < t_val <= impute_until_s2:
+                mask = inpainting_mask_s2 if inpainting_mask_s2 is not None else inpainting_mask
+                noise = inpaint_noise_s2 if inpaint_noise_s2 is not None else inpaint_noise
+                return inpainted_motion_s2, mask, noise
+            # First stage: apply inpainting early in sampling (t <= threshold)
+            elif t_val <= impute_until:
+                return inpainted_motion, inpainting_mask, inpaint_noise
+            return None, None, None
+
+        def apply_inpainting(z_curr, next_t_val, step_idx):
+            """Apply inpainting to z_curr at next_t_val.
+
+            Following DDPM approach: do inpainting in normalized space.
+            - If inpainted_motion is in pose space, transform to normalized first
+            - Then inpaint directly in normalized space
+            """
+            target, mask, fixed_noise = get_inpaint_params(next_t_val)
+
+            # DEBUG: Print on first and last steps
+            if step_idx == 0 or step_idx == N - 1:
+                print(f"[DEBUG SmoothFlow] Step {step_idx}, next_t_val: {next_t_val:.3f}, target is None: {target is None}")
+
+            if target is None:
+                return z_curr
+
+            # Check if inpainted_motion is in pose space and needs transformation
+            # inpainted_in_pose_space=True means target is in pose space (Stage 2)
+            # inpainted_in_pose_space=False means target is already in normalized space (Stage 1)
+            inpainted_in_pose_space = y.get('inpainted_in_pose_space', False)
+
+            if inpainted_in_pose_space and hasattr(self, 'data_transform_fn') and self.data_transform_fn is not None:
+                # Transform target from pose space to normalized space
+                target_normalized = self.data_transform_fn(
+                    target.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+                # NOTE: Do NOT transform noise! Noise should remain standard Gaussian.
+                # The OT path z_t = t * x1 + (1-t) * noise expects x1 in normalized space
+                # and noise as standard Gaussian.
+            else:
+                # Target is already in normalized space
+                target_normalized = target
+
+            # Use the original fixed_noise (standard Gaussian) - do NOT transform it
+            noise_for_inpaint = fixed_noise
+
+            next_t_expanded = torch.ones(B, 1, 1, 1, device=device) * next_t_val
+            # Compute noised target in normalized space: z_t = t * x1 + (1-t) * noise
+            inpainted_z_next = self.get_z_t(target_normalized, noise_for_inpaint, next_t_expanded)
+
+            # Inpaint directly in normalized space (like DDPM)
+            z_curr = z_curr * (~mask) + inpainted_z_next * mask
+
+            # DEBUG: Verify inpainting worked at this step
+            if step_idx == N - 2:
+                diff_at_step = (z_curr[mask] - inpainted_z_next[mask]).abs()
+                print(f"[DEBUG SmoothFlow] Step {step_idx} inpaint check - max diff: {diff_at_step.max().item():.6f}")
+
+            return z_curr
 
         iterator = range(N)
         if progress:
@@ -607,6 +713,38 @@ class SmoothFlow:
                 v = v1
 
             z = z + v * dt
+
+            # Apply inpainting AFTER step (like DDPM/FlowMatching)
+            if do_inpainting:
+                next_t_val = (i + 1) / N
+                z = apply_inpainting(z, next_t_val, i)
+
+        # DEBUG: Verify inpainting consistency at the end of sampling
+        if do_inpainting and inpainted_motion is not None:
+            # Check if inpainted_motion is in pose space
+            inpainted_in_pose_space = y.get('inpainted_in_pose_space', False)
+
+            if inpainted_in_pose_space and hasattr(self, 'data_transform_fn') and self.data_transform_fn is not None:
+                # Transform target from pose to normalized space for comparison
+                target_normalized = self.data_transform_fn(
+                    inpainted_motion.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+            else:
+                # Target is already in normalized space
+                target_normalized = inpainted_motion
+
+            # Compare in normalized space
+            z_masked = z[inpainting_mask]
+            target_masked = target_normalized[inpainting_mask]
+
+            diff = (z_masked - target_masked).abs()
+            max_diff = diff.max().item()
+            mean_diff = diff.mean().item()
+
+            print(f"[DEBUG SmoothFlow Inpainting] Max diff: {max_diff:.6f}, Mean diff: {mean_diff:.6f}")
+            if max_diff > 0.01:
+                print(f"[WARNING SmoothFlow] Inpainting mismatch! Max diff {max_diff:.6f} > 0.01")
+                print(f"  z_masked sample: {z_masked[:5].tolist()}")
+                print(f"  target_masked sample: {target_masked[:5].tolist()}")
 
         return z
 

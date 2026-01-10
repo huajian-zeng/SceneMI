@@ -976,11 +976,17 @@ def process_batch_parallel(
     pose_finetune_lr: float,
     pose_finetune_max_iter: int,
     pose_finetune_reg: float,
+    skip_existing: bool = True,
 ) -> Dict:
-    """Process batch of files in parallel using multiprocessing."""
+    """Process batch of files in parallel using multiprocessing.
+
+    Args:
+        skip_existing: If True, skip files that already have output files.
+    """
     # Prepare task arguments
     tasks = []
     skipped_no_mesh = 0
+    skipped_existing = 0
 
     for f in grasp_files:
         rel_path = f.relative_to(grasp_dir)
@@ -991,6 +997,11 @@ def process_batch_parallel(
             continue
 
         output_file = f.parent / f"{f.stem}{output_suffix}.npy"
+
+        # Skip if output already exists
+        if skip_existing and output_file.exists():
+            skipped_existing += 1
+            continue
 
         tasks.append((
             str(f),
@@ -1007,14 +1018,21 @@ def process_batch_parallel(
 
     print(f"Processing {len(tasks)} files with {num_workers} workers...")
     print(f"Skipped {skipped_no_mesh} files (no mesh)")
+    print(f"Skipped {skipped_existing} files (already exist)")
 
     stats = {
         'already_valid': 0,
         'optimized': 0,
         'failed': 0,
         'no_mesh': skipped_no_mesh,
+        'skipped_existing': skipped_existing,
         'error': 0
     }
+
+    # Return early if no tasks to process
+    if len(tasks) == 0:
+        print("No files to process.")
+        return stats
 
     # Use multiprocessing pool
     # Use spawn for CUDA compatibility
@@ -1074,6 +1092,10 @@ def main():
                         help="Regularization weight for pose changes")
     parser.add_argument("--num_workers", type=int, default=1,
                         help="Number of parallel workers for batch processing")
+    parser.add_argument("--skip_existing", action="store_true", default=True,
+                        help="Skip files that already have output (default: True)")
+    parser.add_argument("--no_skip_existing", action="store_false", dest="skip_existing",
+                        help="Reprocess all files even if output exists")
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--verbose", action="store_true")
 
@@ -1149,6 +1171,7 @@ def main():
                 pose_finetune_lr=args.pose_finetune_lr,
                 pose_finetune_max_iter=args.pose_finetune_max_iter,
                 pose_finetune_reg=args.pose_finetune_reg,
+                skip_existing=args.skip_existing,
             )
         else:
             # Sequential processing (original behavior)
@@ -1157,6 +1180,7 @@ def main():
                 'optimized': 0,
                 'failed': 0,
                 'no_mesh': 0,
+                'skipped_existing': 0,
                 'error': 0
             }
 
@@ -1169,6 +1193,11 @@ def main():
                     continue
 
                 output_file = f.parent / f"{f.stem}{args.output_suffix}.npy"
+
+                # Skip if output already exists
+                if args.skip_existing and output_file.exists():
+                    stats['skipped_existing'] += 1
+                    continue
 
                 try:
                     info = process_single_file(
@@ -1197,6 +1226,7 @@ def main():
                     stats['error'] += 1
 
         print("\n" + "=" * 50)
+        print(f"Skipped (existing): {stats.get('skipped_existing', 0)}")
         print(f"Already valid: {stats['already_valid']}")
         print(f"Optimized: {stats['optimized']}")
         print(f"Failed: {stats['failed']}")

@@ -200,3 +200,39 @@ class traj_dit_prenorm(_traj_dit):
     ff_size: int = 512
     layers: int = 8
     heads: int = 4
+
+
+# ============================================================================
+# DiT with Grasp Conditioning (for 2-stage generation)
+# ============================================================================
+
+@dataclass
+class motion_dit_prenorm_grasp(_motion_dit):
+    """DiT with pre-norm and grasp cross-attention conditioning.
+
+    Uses grasp trajectory from Stage 1 as cross-attention condition.
+    This enables semantic understanding of grasp intent for Stage 2 interaction.
+    """
+    arch: str = 'dit_prenorm'
+    latent_dim: int = 512
+    ff_size: int = 1024
+    layers: int = 8
+    heads: int = 8
+    # Enable grasp conditioning
+    use_grasp_condition: bool = True
+    grasp_feature_dim: int = 108  # hand trajectory (excluding object pose)
+    grasp_temporal_layers: int = 2
+
+
+@dataclass
+class motion_dit_prenorm_xl_grasp(_motion_dit):
+    """Large DiT with pre-norm and grasp cross-attention conditioning."""
+    arch: str = 'dit_prenorm'
+    layers: int = 12
+    latent_dim: int = 512
+    ff_size: int = 1024
+    heads: int = 8
+    # Enable grasp conditioning
+    use_grasp_condition: bool = True
+    grasp_feature_dim: int = 108
+    grasp_temporal_layers: int = 2

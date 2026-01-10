@@ -810,6 +810,21 @@ class GaussianDiffusion:
         ) and 'inpainted_motion' in model_kwargs['y'].keys():
             inpainting_mask, inpainted_motion = model_kwargs['y'][
                 'inpainting_mask'], model_kwargs['y']['inpainted_motion']
+
+            # Check if inpainted_motion is in pose space (needs transformation) or normalized space (use directly)
+            inpainted_in_pose_space = model_kwargs['y'].get('inpainted_in_pose_space', False)
+
+            # DEBUG: Print inpainting setup (only at first timestep)
+            if int(t[0]) == self.num_timesteps - 1:
+                do_inpainting = model_kwargs['y'].get('do_inpainting', True)
+                print(f"[DEBUG DDPM] do_inpainting: {do_inpainting}")
+                print(f"[DEBUG DDPM] inpainted_in_pose_space: {inpainted_in_pose_space}")
+                print(f"[DEBUG DDPM] model_mean_type: {self.model_mean_type}")
+                print(f"[DEBUG DDPM] use_random_proj: {getattr(self.conf, 'use_random_proj', False) if hasattr(self, 'conf') else 'N/A'}")
+                print(f"[DEBUG DDPM] has transform_fn: {self.data_transform_fn is not None}")
+                print(f"[DEBUG DDPM] inpainted_motion shape: {inpainted_motion.shape}, mask shape: {inpainting_mask.shape}")
+                print(f"[DEBUG DDPM] mask True count: {inpainting_mask.sum().item()}, total: {inpainting_mask.numel()}")
+
             # We have the option of stop imputing near the end of the denoising process (t -> 0)
             if 'impute_until' in model_kwargs['y'].keys():
                 impute_until = model_kwargs['y']['impute_until']
@@ -971,6 +986,19 @@ class GaussianDiffusion:
                         sample = combined_mean + nonzero_mask * th.exp(
                             0.5 * out["log_variance"]) * noise
 
+                        # DEBUG: Verify inpainting at final timestep (use_random_proj=True, impute_at=x0)
+                        if int(t[0]) == 0:
+                            # Check in pose space
+                            sample_pose = self.data_inv_transform_fn(sample.permute(0, 2, 3, 1))
+                            target_pose = inpainted_motion.permute(0, 2, 3, 1)
+                            mask_pose = inpainting_mask.permute(0, 2, 3, 1)
+                            sample_masked = sample_pose[mask_pose]
+                            target_masked = target_pose[mask_pose]
+                            diff = (sample_masked - target_masked).abs()
+                            max_diff = diff.max().item()
+                            mean_diff = diff.mean().item()
+                            print(f"[DEBUG DDPM Inpainting use_random_proj=True] Max diff: {max_diff:.6f}, Mean diff: {mean_diff:.6f}")
+
                     elif impute_at == 'mu':
                         # NOTE: no good, imputing on x0 is better
                         noise = th.randn_like(sample)
@@ -1103,6 +1131,16 @@ class GaussianDiffusion:
                                 0.5 * out["log_variance"]) * noise
                             if int(t[0]) == 0:
                                 out["pred_xstart"] = sample
+                                # DEBUG: Verify inpainting at final timestep (use_random_proj=False, IMPUTE_AT_X0=True)
+                                sample_pose = self.data_inv_transform_fn(sample.permute(0, 2, 3, 1))
+                                target_pose = inpainted_motion.permute(0, 2, 3, 1)
+                                mask_pose = inpainting_mask.permute(0, 2, 3, 1)
+                                sample_masked = sample_pose[mask_pose]
+                                target_masked = target_pose[mask_pose]
+                                diff = (sample_masked - target_masked).abs()
+                                max_diff = diff.max().item()
+                                mean_diff = diff.mean().item()
+                                print(f"[DEBUG DDPM Inpainting use_random_proj=False, IMPUTE_AT_X0=True] Max diff: {max_diff:.6f}, Mean diff: {mean_diff:.6f}")
                         else:
                             raise NotImplementedError()
                     else:
@@ -1119,6 +1157,15 @@ class GaussianDiffusion:
                         out["pred_xstart"] = (
                             out["pred_xstart"] * ~inpainting_mask) + (
                                 projected_inpainted_motion * inpainting_mask)
+
+                        # DEBUG: Verify inpainting at final timestep (IMPUTE_AT_X0=False, old MDM method)
+                        if int(t[0]) == 0:
+                            sample_masked = sample[inpainting_mask]
+                            target_masked = projected_inpainted_motion[inpainting_mask]
+                            diff = (sample_masked - target_masked).abs()
+                            max_diff = diff.max().item()
+                            mean_diff = diff.mean().item()
+                            print(f"[DEBUG DDPM Inpainting IMPUTE_AT_X0=False] Max diff: {max_diff:.6f}, Mean diff: {mean_diff:.6f}")
 
         if self.log_trajectory_fn is not None:
             # NOTE: Here we visualize the predicted trajectory *BEFORE* inpainting and gradient

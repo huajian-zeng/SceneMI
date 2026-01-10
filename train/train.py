@@ -186,6 +186,8 @@ def main():
         max_scene_points=getattr(args, 'scene_data_max_points', 10000),
         scene_feature_dim=getattr(args, 'scene_feature_dim', 771),
         scene_downsample=getattr(args, 'scene_downsample', 10000),
+        use_precomputed_local_scenes=getattr(args, 'use_precomputed_local_scenes', False),
+        local_scenes_path=getattr(args, 'local_scenes_path', None),
     )
     data = get_dataset_loader(data_conf)
 

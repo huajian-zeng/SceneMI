@@ -276,8 +276,9 @@ def setup_output_path(args, niter: str, stage_name: str = "1stage") -> str:
             folder_name = f'{args.comment}_{folder_name}'
         out_path = os.path.join(os.path.dirname(args.model_path), folder_name)
 
-    if not os.path.exists(out_path):
-        os.makedirs(out_path)
+    # Create directory (exist_ok=True to handle race conditions)
+    os.makedirs(out_path, exist_ok=True)
+    print(f"Output directory: {out_path}")
 
     return out_path
 
@@ -292,7 +293,7 @@ def save_args(args, out_path: str):
 def handle_text_prompts(args) -> bool:
     """Handle text prompt arguments. Returns True if using custom prompts."""
     if args.text_prompt != '':
-        args.num_samples = 3
+        args.num_samples = 6
         args.num_repetitions = 1
         return True
     elif args.input_text != '':
@@ -315,12 +316,31 @@ def handle_text_prompts(args) -> bool:
     return False
 
 
-def fix_ambiguous_object_names(texts_pre: List[str], texts: List[str]) -> Tuple[List[str], List[str]]:
-    """Fix ambiguous object names between pre-grasp and post-grasp texts."""
+def fix_ambiguous_object_names(texts_pre: List[str], texts: List[str], dataset: str = "grab") -> Tuple[List[str], List[str]]:
+    """Fix ambiguous object names between pre-grasp and post-grasp texts.
+
+    This function is only applicable to GRAB dataset which has ambiguous object names
+    like 'phone' vs 'smartphone'. For other datasets (HOT3D, egodex), skip the fix.
+
+    Args:
+        texts_pre: Pre-grasp text prompts
+        texts: Post-grasp text prompts
+        dataset: Dataset name ("grab", "hot3d", "egodex")
+
+    Returns:
+        Fixed texts_pre and texts
+    """
+    # Only apply fix for GRAB dataset
+    if dataset.lower() != "grab":
+        return texts_pre, texts
+
     for i in range(len(texts)):
         obj_name = [s for s in OBJECT_LIST_NEW if s in texts_pre[i]]
         obj_name_post = [s for s in OBJECT_LIST_NEW if s in texts[i]]
-        assert len(obj_name) >= 1
+
+        # Skip if no object found in text (may happen with custom prompts)
+        if len(obj_name) < 1:
+            continue
 
         if len(obj_name) > 1:
             if 'phone' in obj_name:
@@ -335,24 +355,37 @@ def fix_ambiguous_object_names(texts_pre: List[str], texts: List[str]) -> Tuple[
     return texts_pre, texts
 
 
-def get_conditioning_thresholds(is_flow_matching: bool) -> Tuple[float, float, float]:
-    """Get conditioning thresholds based on diffusion type.
+def get_conditioning_thresholds(is_flow_matching: bool, dataset: str = "grab") -> Tuple[float, float, float]:
+    """Get conditioning thresholds based on diffusion type and dataset.
 
     For Flow Matching: t in [0, 1], t=0 is noise, t=1 is data
         - Stop conditioning when t > threshold (near data)
     For DDPM: t in [1000, 0], t=1000 is noise, t=0 is data
         - Stop conditioning when t < threshold (near data)
 
+    Args:
+        is_flow_matching: Whether using flow matching (True) or DDPM (False)
+        dataset: Dataset name ("grab" or "hot3d")
+
     Returns:
         cond_until: threshold for guidance
         impute_until_grasp: threshold for grasp stage inpainting
         impute_until_interaction: threshold for interaction stage inpainting
     """
+    dataset_lower = dataset.lower()
+
     if is_flow_matching:
         # Flow Matching: higher values = closer to data
-        cond_until = 0.98             # Stop guidance when t > 0.98
-        impute_until_grasp = 0.9 # Grasp: high constraint to follow keyframe trajectory
-        impute_until_interaction = 0.5 # Interaction: constraint for grasp frames inpainting
+        if "hot3d" in dataset_lower:
+            # HOT3D: longer sequences, more complex scenes
+            cond_until = 0.95
+            impute_until_grasp = 0.85
+            impute_until_interaction = 0.4
+        else:
+            # GRAB: default values
+            cond_until = 0.98
+            impute_until_grasp = 0.9
+            impute_until_interaction = 0.5
     else:
         # DDPM: lower values = closer to data
         cond_until = 20                # Stop guidance when t < 20
