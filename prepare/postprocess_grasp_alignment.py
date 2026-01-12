@@ -48,6 +48,34 @@ def suppress_stdout():
 MANO_FINGERTIP_VERTICES = [333, 444, 555, 672, 745]
 FINGERTIP_NAMES = ['Index', 'Middle', 'Pinky', 'Ring', 'Thumb']
 
+# MANO finger pad vertex indices (palmar side of each finger segment)
+# Generated via BFS from fingertips, keeping only palmar-facing vertices (normal.y < 0)
+# Format: {finger_idx: [list of pad vertex indices]}
+MANO_FINGER_PAD_VERTICES = {
+    # Index finger (30 vertices) - BFS from vertex 333
+    0: [333, 353, 352, 324, 354, 355, 327, 351, 323, 326, 348, 349, 350, 332, 329,
+        346, 322, 325, 328, 347, 343, 345, 330, 331, 342, 344, 300, 298, 340, 341],
+    # Middle finger (30 vertices) - BFS from vertex 444
+    1: [444, 465, 434, 433, 463, 466, 467, 437, 436, 432, 435, 461, 462, 442, 438,
+        439, 458, 431, 441, 440, 459, 455, 454, 457, 412, 409, 452, 410, 453, 456],
+    # Pinky finger (30 vertices) - BFS from vertex 555
+    2: [555, 576, 545, 575, 577, 578, 548, 553, 574, 560, 571, 572, 573, 547, 550,
+        559, 569, 570, 566, 546, 549, 568, 567, 565, 552, 551, 523, 524, 564, 521],
+    # Ring finger (30 vertices) - BFS from vertex 672
+    3: [672, 692, 693, 677, 691, 694, 695, 665, 676, 688, 689, 690, 670, 664, 642,
+        686, 687, 683, 666, 667, 663, 685, 639, 684, 682, 668, 669, 618, 640, 621],
+    # Thumb (30 vertices) - BFS from vertex 745
+    4: [745, 730, 766, 735, 728, 717, 720, 764, 768, 738, 734, 718, 767, 743, 763,
+        737, 733, 721, 762, 740, 739, 756, 760, 736, 732, 709, 741, 742, 755, 710],
+}
+
+def get_finger_pad_vertices(finger_indices: np.ndarray) -> np.ndarray:
+    """Get all finger pad vertex indices for selected fingers."""
+    vertices = []
+    for idx in finger_indices:
+        vertices.extend(MANO_FINGER_PAD_VERTICES[idx])
+    return np.array(vertices, dtype=np.int64)
+
 
 def get_egodex_to_grab_transform() -> np.ndarray:
     """Get coordinate transformation from EgoDex to GRAB frame."""
@@ -177,10 +205,13 @@ class MANOForward:
 def compute_signed_distance(points: np.ndarray, obj_mesh: trimesh.Trimesh) -> np.ndarray:
     """Compute signed distance from points to object surface.
 
-    Positive = outside, Negative = inside.
+    Positive = outside, Negative = inside (penetrating).
+
+    Note: trimesh's signed_distance returns positive for inside, negative for outside,
+    so we negate it to match the standard SDF convention.
     """
     pq = trimesh.proximity.ProximityQuery(obj_mesh)
-    return pq.signed_distance(points)
+    return -pq.signed_distance(points)
 
 
 def compute_unsigned_distance(points: np.ndarray, obj_mesh: trimesh.Trimesh) -> np.ndarray:
@@ -284,6 +315,7 @@ def validate_grasp(
 def compute_object_offset_iterative(
     fingertips: np.ndarray,
     obj_mesh: trimesh.Trimesh,
+    hand_vertices: np.ndarray = None,
     min_other_fingers: int = 2,
     thumb_weight: float = 2.0,
     other_weight: float = 1.0,
@@ -296,11 +328,13 @@ def compute_object_offset_iterative(
     Compute object offset using iterative optimization.
 
     Iteratively finds offset that minimizes weighted distance of selected fingers
-    to object surface. Thumb has higher weight. Penalizes penetration.
+    to object surface. Thumb has higher weight. Penalizes penetration using
+    finger pad vertices for more comprehensive detection.
 
     Args:
         fingertips: (5, 3) fingertip positions [Index, Middle, Pinky, Ring, Thumb]
         obj_mesh: Object mesh (centered at origin)
+        hand_vertices: (778, 3) MANO hand vertices for finger pad penetration detection
         min_other_fingers: Number of non-thumb fingers to include
         thumb_weight: Weight for thumb (higher = more priority)
         other_weight: Weight for other fingers
@@ -323,8 +357,26 @@ def compute_object_offset_iterative(
     sorted_idx = np.argsort(other_sdf)
     selected_other_idx = other_indices[sorted_idx[:min_other_fingers]]
 
+    # Selected finger indices: [thumb, other1, other2, ...]
+    selected_indices = np.array([4] + selected_other_idx.tolist())
+
     # Selected finger positions: thumb first, then others
-    selected_pos = np.vstack([thumb_pos, fingertips[selected_other_idx]])  # (3, 3)
+    selected_pos = np.vstack([thumb_pos, fingertips[selected_other_idx]])  # (K+1, 3)
+    num_selected = len(selected_indices)
+
+    # Get finger pad vertices for selected fingers (for penetration detection)
+    if hand_vertices is not None:
+        finger_pad_indices = get_finger_pad_vertices(selected_indices)
+        finger_pad_pos = hand_vertices[finger_pad_indices]  # (N_pad, 3)
+        # Create mapping from pad vertex to finger index
+        pad_to_finger = []
+        for i, finger_idx in enumerate(selected_indices):
+            num_pad = len(MANO_FINGER_PAD_VERTICES[finger_idx])
+            pad_to_finger.extend([i] * num_pad)
+        pad_to_finger = np.array(pad_to_finger)
+    else:
+        finger_pad_pos = None
+        pad_to_finger = None
 
     # Base weights: thumb has higher weight
     base_weights = np.array([thumb_weight] + [other_weight] * min_other_fingers)
@@ -333,6 +385,8 @@ def compute_object_offset_iterative(
         selected_names = ['Thumb'] + [FINGERTIP_NAMES[i] for i in selected_other_idx]
         print(f"    Selected fingers: {selected_names}")
         print(f"    Base weights: {base_weights}")
+        if finger_pad_pos is not None:
+            print(f"    Using {len(finger_pad_indices)} finger pad vertices for penetration detection")
 
     # Iterative optimization
     offset = np.zeros(3, dtype=np.float32)
@@ -341,19 +395,46 @@ def compute_object_offset_iterative(
         # Compute finger positions relative to current offset
         relative_pos = selected_pos - offset
 
-        # Find closest surface points and signed distances
+        # Find closest surface points and signed distances for fingertips
         closest_points, _ = find_closest_surface_points(relative_pos, obj_mesh)
         signed_dists = compute_signed_distance(relative_pos, obj_mesh)
 
         # Compute offset needed for each finger: finger_pos - closest_point
         # Direction: from closest_point to finger_pos
-        finger_offsets = selected_pos - closest_points  # (3, 3)
+        finger_offsets = selected_pos - closest_points  # (K+1, 3)
 
-        # For penetrating fingers (signed_dist < 0), we need to push object away
-        # The offset direction is correct (away from finger), but we increase weight
-        penetrating = signed_dists < 0
+        # Determine penetration status using finger pad vertices
+        if finger_pad_pos is not None:
+            # Check penetration for all finger pad vertices
+            pad_relative_pos = finger_pad_pos - offset
+            pad_signed_dists = compute_signed_distance(pad_relative_pos, obj_mesh)
+            pad_penetrating = pad_signed_dists < 0
+
+            # Aggregate penetration by finger: a finger is penetrating if any of its pad vertices penetrate
+            finger_penetrating = np.zeros(num_selected, dtype=bool)
+            finger_max_penetration = np.zeros(num_selected)
+            for i in range(num_selected):
+                finger_mask = pad_to_finger == i
+                if np.any(pad_penetrating[finger_mask]):
+                    finger_penetrating[i] = True
+                    # Track max penetration depth for this finger
+                    finger_max_penetration[i] = np.max(-pad_signed_dists[finger_mask])
+
+            penetrating = finger_penetrating
+        else:
+            # Fallback to fingertip-only detection
+            penetrating = signed_dists < 0
+            finger_max_penetration = np.maximum(-signed_dists, 0)
+
+        # Adjust weights based on penetration
         weights = base_weights.copy()
-        weights[penetrating] *= penetration_weight
+        # Scale weight by penetration depth (deeper = higher weight)
+        for i in range(num_selected):
+            if penetrating[i]:
+                # Weight multiplier scales with penetration depth
+                depth_factor = 1.0 + finger_max_penetration[i] * 100  # Scale by depth in cm
+                weights[i] *= penetration_weight * min(depth_factor, 5.0)  # Cap at 5x
+
         weights = weights / weights.sum()  # Normalize
 
         # Weighted average of offsets
@@ -365,7 +446,12 @@ def compute_object_offset_iterative(
         if verbose and (iter_idx < 3 or iter_idx % 10 == 0 or delta < tol):
             dist_str = ", ".join([f"{d*100:.2f}" for d in signed_dists])
             pen_str = ", ".join(["P" if p else "." for p in penetrating])
-            print(f"    Iter {iter_idx}: signed_dist (cm)=[{dist_str}], pen=[{pen_str}], delta={delta*100:.4f} cm")
+            if finger_pad_pos is not None:
+                pad_pen_count = int(pad_penetrating.sum())
+                print(f"    Iter {iter_idx}: tip_dist (cm)=[{dist_str}], finger_pen=[{pen_str}], "
+                      f"pad_pen={pad_pen_count}, delta={delta*100:.4f} cm")
+            else:
+                print(f"    Iter {iter_idx}: signed_dist (cm)=[{dist_str}], pen=[{pen_str}], delta={delta*100:.4f} cm")
 
         # Check convergence
         if delta < tol:
@@ -380,11 +466,14 @@ def compute_object_offset_iterative(
         final_pos = selected_pos - offset
         final_signed = compute_signed_distance(final_pos, obj_mesh)
         dist_str = ", ".join([f"{d*100:.2f}" for d in final_signed])
-        pen_count = np.sum(final_signed < 0)
-        print(f"    Final signed distances (cm): [{dist_str}], penetrations: {pen_count}")
-
-    # Return selected finger indices: [thumb, other1, other2, ...]
-    selected_indices = np.array([4] + selected_other_idx.tolist())
+        tip_pen_count = int(np.sum(final_signed < 0))
+        if finger_pad_pos is not None:
+            final_pad_pos = finger_pad_pos - offset
+            final_pad_signed = compute_signed_distance(final_pad_pos, obj_mesh)
+            pad_pen_count = int(np.sum(final_pad_signed < 0))
+            print(f"    Final: tip_dist (cm)=[{dist_str}], tip_pen={tip_pen_count}, pad_pen={pad_pen_count}")
+        else:
+            print(f"    Final signed distances (cm): [{dist_str}], penetrations: {tip_pen_count}")
 
     return offset, selected_indices
 
@@ -472,8 +561,13 @@ def finetune_mano_pose(
         np.asarray(obj_mesh.vertices), dtype=torch.float32, device=device
     )
 
+    # Get finger pad vertices for selected fingers (for penetration detection)
+    finger_pad_vertex_indices = get_finger_pad_vertices(selected_finger_indices)
+    finger_pad_indices_t = torch.tensor(finger_pad_vertex_indices, device=device, dtype=torch.long)
+
     if verbose:
         print(f"    MANO pose fine-tuning: selected fingers = {selected_finger_indices}")
+        print(f"    Using {len(finger_pad_vertex_indices)} finger pad vertices for penetration detection")
 
     prev_loss = float('inf')
     final_iter = 0
@@ -503,19 +597,37 @@ def finetune_mano_pose(
         dists_sq = torch.cdist(fingertips_in_obj.unsqueeze(0), vertices_mesh.unsqueeze(0))[0]  # (K, V)
         min_dist_sq, _ = dists_sq.min(dim=1)  # (K,)
 
-        # Weighted distance loss
+        # Weighted distance loss (for fingertips to contact surface)
         dist_loss = (weights * min_dist_sq).sum()
 
-        # Penetration penalty: check signed distance
-        with torch.no_grad():
-            pts_np = fingertips_in_obj.detach().cpu().numpy()
-            signed_dist = compute_signed_distance(pts_np, obj_mesh)
-            penetrating = signed_dist < 0
+        # Penetration penalty: use finger pad vertices for more comprehensive detection
+        finger_pad_points = vertices[finger_pad_indices_t]  # (N_pad, 3)
+        finger_pad_in_obj = finger_pad_points - obj_offset_t  # (N_pad, 3)
 
-        if np.any(penetrating):
-            # Add penalty for penetrating fingers
-            pen_mask = torch.tensor(penetrating, dtype=torch.float32, device=device)
-            pen_loss = penetration_penalty * (pen_mask * min_dist_sq).sum()
+        with torch.no_grad():
+            # Check penetration for all finger pad vertices
+            pad_pts_np = finger_pad_in_obj.detach().cpu().numpy()
+            pad_signed_dist = compute_signed_distance(pad_pts_np, obj_mesh)
+            pad_penetrating = pad_signed_dist < 0
+            pad_penetration_depth = np.maximum(-pad_signed_dist, 0)  # Depth is positive for penetration
+
+        # Penetration loss: penalize based on penetration depth
+        if np.any(pad_penetrating):
+            # Use penetration depth as penalty (deeper = higher penalty)
+            pen_depth_t = torch.tensor(pad_penetration_depth, dtype=torch.float32, device=device)
+
+            # Compute differentiable distance to surface for penetrating points
+            pad_dists_sq = torch.cdist(finger_pad_in_obj.unsqueeze(0), vertices_mesh.unsqueeze(0))[0]
+            pad_min_dist_sq, _ = pad_dists_sq.min(dim=1)
+
+            # Penetration loss: depth-weighted distance penalty
+            pen_mask = torch.tensor(pad_penetrating, dtype=torch.float32, device=device)
+            # Use depth as weight: deeper penetration = higher penalty
+            depth_weight = pen_depth_t / (pen_depth_t.sum() + 1e-8)
+            pen_loss = penetration_penalty * (pen_mask * depth_weight * pad_min_dist_sq).sum()
+
+            # Also add direct penetration depth loss (non-differentiable but provides gradient direction)
+            pen_loss = pen_loss + penetration_penalty * pen_depth_t.sum()
         else:
             pen_loss = torch.tensor(0.0, device=device)
 
@@ -604,8 +716,8 @@ def align_object_to_grasp(
         pose = data[frame_idx, 6:30].copy()
         rot6d = data[frame_idx, 30:36].copy()
 
-    # Get hand joint positions
-    joints, ft, _ = mano_forward.get_hand_data(transl, pose, rot6d, is_right)
+    # Get hand joint positions and vertices
+    joints, ft, hand_vertices = mano_forward.get_hand_data(transl, pose, rot6d, is_right)
     all_points = np.concatenate([joints, ft], axis=0)  # (21, 3)
 
     # Compute initial signed distance
@@ -630,9 +742,9 @@ def align_object_to_grasp(
         result.message = "Already valid"
         return np.zeros(3), np.zeros(24), result
 
-    # Compute object offset using iterative optimization
+    # Compute object offset using iterative optimization (with finger pad penetration detection)
     obj_offset, selected_indices = compute_object_offset_iterative(
-        ft, obj_mesh, min_other_fingers=min_other_fingers, verbose=verbose
+        ft, obj_mesh, hand_vertices=hand_vertices, min_other_fingers=min_other_fingers, verbose=verbose
     )
 
     if verbose:

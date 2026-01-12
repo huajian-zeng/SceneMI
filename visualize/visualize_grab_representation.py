@@ -305,6 +305,9 @@ def main(args: argparse.Namespace):
 
     seq_id = seq_path.stem
 
+    # Strip _corrected suffix for mesh lookup (corrected files use original mesh)
+    mesh_seq_id = seq_id.removesuffix("_corrected")
+
     # Detect hierarchical structure for EgoDex: data_repr/category/index.npy
     egodex_category = None
     if dataset_type == "egodex":
@@ -379,7 +382,8 @@ def main(args: argparse.Namespace):
 
         if egodex_category:
             # Hierarchical: meshes_pointmap/category/index_mesh_world.ply
-            mesh_candidates.append(data_root / "meshes_pointmap" / egodex_category / f"{seq_id}_mesh_world.ply")
+            # Use mesh_seq_id (without _corrected suffix) for mesh lookup
+            mesh_candidates.append(data_root / "meshes_pointmap" / egodex_category / f"{mesh_seq_id}_mesh_world.ply")
 
         # Legacy flat structures
         mesh_candidates.extend([

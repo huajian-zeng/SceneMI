@@ -394,3 +394,18 @@ class egodex_grasp_dit_smoothflow(
     time_mu: float = -0.8
     time_sigma: float = 0.8
     guidance_scale: float = 2.5
+
+# ----------------------------------------------------------------------------
+# Full Model (Grasp + Interaction)
+# ----------------------------------------------------------------------------
+
+# Full model with DiT + Flow Matching
+@dataclass
+class egodex_full_dit_flow(
+        data.egodex_full,
+        model.motion_dit_prenorm,
+):
+    save_dir: str = 'save/egodex_full_dit_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    num_steps: int = 500_000

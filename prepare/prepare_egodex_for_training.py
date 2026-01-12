@@ -352,8 +352,9 @@ def main():
     out_root = Path(args.out_root)
     task = args.task
 
-    # Source directories (EgoDex only has grasp representation)
+    # Source directories
     grasp_repr_src = egodex_root / 'diffh2o_representation_grasp' / task
+    full_repr_src = egodex_root / 'diffh2o_representation_full' / task
     sep_idx_dir = egodex_root / 'separating_idcs' / task
     mesh_dir = egodex_root / 'meshes_pointmap' / task
 
@@ -362,20 +363,42 @@ def main():
         raise ValueError(f"Grasp representation not found: {grasp_repr_src}")
     if not sep_idx_dir.exists():
         raise ValueError(f"Separating indices not found: {sep_idx_dir}")
+    if not full_repr_src.exists():
+        print(f"Warning: Full representation not found: {full_repr_src}")
+        print("  Run create_full_representation_egodex.py first to generate *_corrected.npy files")
 
     # Output directories
     out_root.mkdir(parents=True, exist_ok=True)
     grasp_out = out_root / 'diffh2o_representation_grasp'
     grasp_out.mkdir(exist_ok=True)
+    full_out = out_root / 'diffh2o_representation_full'
+    full_out.mkdir(exist_ok=True)
 
-    # Link representation files
+    # Link representation files (*_corrected.npy -> *.npy for both grasp and full)
     if not args.skip_link:
         print("Linking representation files...")
+
+        # Link grasp representation files (*_corrected.npy -> *.npy)
         if grasp_repr_src.exists():
-            for src_file in tqdm(list(grasp_repr_src.glob('*.npy')), desc='Linking grasp'):
-                dst_file = grasp_out / src_file.name
+            grasp_corrected_files = list(grasp_repr_src.glob('*_corrected.npy'))
+            for src_file in tqdm(grasp_corrected_files, desc='Linking grasp'):
+                # Remove _corrected suffix for destination name
+                seq_id = src_file.stem.replace('_corrected', '')
+                dst_file = grasp_out / f'{seq_id}.npy'
                 if not dst_file.exists():
                     os.symlink(src_file.absolute(), dst_file)
+            print(f"  Linked {len(grasp_corrected_files)} grasp representation files")
+
+        # Link full representation files (*_corrected.npy -> *.npy)
+        if full_repr_src.exists():
+            full_corrected_files = list(full_repr_src.glob('*_corrected.npy'))
+            for src_file in tqdm(full_corrected_files, desc='Linking full'):
+                # Remove _corrected suffix for destination name
+                seq_id = src_file.stem.replace('_corrected', '')
+                dst_file = full_out / f'{seq_id}.npy'
+                if not dst_file.exists():
+                    os.symlink(src_file.absolute(), dst_file)
+            print(f"  Linked {len(full_corrected_files)} full representation files")
         print()
 
     # Get object to sequences mapping
@@ -412,7 +435,7 @@ def main():
     print(f"  Written: {test_file} (empty)")
     print()
 
-    # Compute statistics for grasp representation (EgoDex only has grasp)
+    # Compute statistics for grasp representation
     print("Computing statistics for grasp...")
     mean, std = compute_statistics(grasp_out, all_seqs)
 
@@ -424,6 +447,25 @@ def main():
 
     print(f"  Saved: {mean_file}")
     print(f"  Saved: {std_file}")
+    print()
+
+    # Compute statistics for full representation
+    # Get sequences that have full representation files
+    full_seqs = [seq for seq in all_seqs if (full_out / f'{seq}.npy').exists()]
+    if full_seqs:
+        print(f"Computing statistics for full ({len(full_seqs)} sequences)...")
+        mean_full, std_full = compute_statistics(full_out, full_seqs)
+
+        mean_full_file = out_root / 'Mean_egodex_full.npy'
+        std_full_file = out_root / 'Std_egodex_full.npy'
+
+        np.save(mean_full_file, mean_full)
+        np.save(std_full_file, std_full)
+
+        print(f"  Saved: {mean_full_file}")
+        print(f"  Saved: {std_full_file}")
+    else:
+        print("Skipping full statistics (no full representation files found)")
     print()
 
     # Create text files

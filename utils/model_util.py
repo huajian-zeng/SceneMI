@@ -20,15 +20,41 @@ FullModelOptions = Union[DataOptions, ModelOptions, DiffusionOptions, TrainingOp
 Datasets = Union[Text2MotionDatasetV2, HumanML3D]
 
 
-def load_model_wo_clip(model: nn.Module, state_dict):
-    """Load model state dict without text encoder weights (CLIP or SigLIP)."""
+def load_model_wo_clip(model: nn.Module, state_dict, allow_new_modules: bool = True):
+    """Load model state dict without text encoder weights (CLIP or SigLIP).
+
+    Args:
+        model: Target model to load weights into
+        state_dict: Source state dict from checkpoint
+        allow_new_modules: If True, allow missing keys for new conditioning modules
+                          (scene_token_encoder, grasp_encoder, embed_initial_pos).
+                          This enables fine-tuning a prior model with new conditioning.
+    """
     missing_keys, unexpected_keys = model.load_state_dict(state_dict,
                                                           strict=False)
     print('missing', missing_keys)
     assert len(unexpected_keys) == 0, f'unexpected keys: {unexpected_keys}'
-    # Allow missing keys for both clip_model and text_model (unified text encoder)
-    assert all([k.startswith('clip_model.') or k.startswith('text_model.') for k in missing_keys]), \
-        f'unexpected missing keys: {[k for k in missing_keys if not k.startswith("clip_model.") and not k.startswith("text_model.")]}'
+
+    # Allowed missing key prefixes:
+    # - clip_model.*, text_model.*: Text encoders (loaded separately or frozen)
+    # - scene_token_encoder.*: Scene conditioning (for fine-tuning with scene)
+    # - grasp_encoder.*: Grasp conditioning (for fine-tuning with grasp condition)
+    # - embed_initial_pos.*: Initial position embedding (for fine-tuning)
+    allowed_missing_prefixes = ['clip_model.', 'text_model.']
+    if allow_new_modules:
+        allowed_missing_prefixes.extend([
+            'scene_token_encoder.',
+            'grasp_encoder.',
+            'embed_initial_pos.',
+        ])
+
+    unexpected_missing = [
+        k for k in missing_keys
+        if not any(k.startswith(p) for p in allowed_missing_prefixes)
+    ]
+
+    if unexpected_missing:
+        raise AssertionError(f'unexpected missing keys: {unexpected_missing}')
 
 
 def create_model_and_diffusion(args: FullModelOptions, data: DataLoader):

@@ -29,10 +29,31 @@ def cleanexit():
     except SystemExit:
         os._exit(0)
 
-def load_model_wo_clip(model, state_dict):
+def load_model_wo_clip(model, state_dict, allow_new_modules: bool = True):
+    """Load model state dict without text encoder weights.
+
+    Args:
+        model: Target model to load weights into
+        state_dict: Source state dict from checkpoint
+        allow_new_modules: If True, allow missing keys for new conditioning modules
+    """
     missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False)
     assert len(unexpected_keys) == 0
-    assert all([k.startswith('clip_model.') for k in missing_keys])
+
+    # Allowed missing key prefixes
+    allowed_missing_prefixes = ['clip_model.', 'text_model.']
+    if allow_new_modules:
+        allowed_missing_prefixes.extend([
+            'scene_token_encoder.',
+            'grasp_encoder.',
+            'embed_initial_pos.',
+        ])
+
+    unexpected_missing = [
+        k for k in missing_keys
+        if not any(k.startswith(p) for p in allowed_missing_prefixes)
+    ]
+    assert len(unexpected_missing) == 0, f'unexpected missing keys: {unexpected_missing}'
 
 def freeze_joints(x, joints_to_freeze):
     # Freezes selected joint *rotations* as they appear in the first frame

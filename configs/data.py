@@ -178,7 +178,7 @@ class egodex_motion_rel_pca(BaseOptions, DataOptions):
     abs_3d: bool = False
     use_pca: bool = True
 
-## EgoDex GRASPING (EgoDex only has grasp data)
+## EgoDex GRASPING
 @dataclass
 class egodex_grasp(egodex_motion_rel_pca):
     traj_only: bool = True
@@ -194,3 +194,18 @@ class egodex_grasp(egodex_motion_rel_pca):
     mean_name: str = 'Mean_egodex_grasp.npy'
     std_name: str = 'Std_egodex_grasp.npy'
     proj_matrix_name: str = 'rand_proj_egodex_grasp.npy'
+
+## EgoDex Full (GRASPING + INTERACTION)
+@dataclass
+class egodex_full(egodex_motion_rel_pca):
+    traj_only: bool = False
+    hands_only: bool = False
+    use_random_proj: bool = True
+    random_proj_scale: float = 10
+    obj_enc: bool = True
+    motion_enc_frames: int = 0
+    text_detailed: bool = True
+    data_repr: str = 'diffh2o_representation_full'
+    mean_name: str = 'Mean_egodex_full.npy'
+    std_name: str = 'Std_egodex_full.npy'
+    proj_matrix_name: str = 'rand_proj_egodex_full.npy'
