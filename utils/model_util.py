@@ -178,6 +178,10 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
         'scene_feature_dim': getattr(args, 'scene_feature_dim', 771),  # 3 (xyz) + 768 (langfeat)
         'cross_attn_layers': getattr(args, 'cross_attn_layers', 'all'),
         'max_scene_points': getattr(args, 'max_scene_points', 10000),
+        # Grasp conditioning (cross-attention for 2-stage generation)
+        'use_grasp_condition': getattr(args, 'use_grasp_condition', False),
+        'grasp_feature_dim': getattr(args, 'grasp_feature_dim', 108),
+        'grasp_temporal_layers': getattr(args, 'grasp_temporal_layers', 2),
     }
 
 

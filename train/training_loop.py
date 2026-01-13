@@ -215,6 +215,18 @@ class TrainLoop:
                     # for the rest
                     state_dict = state_dict['opt']
 
+            # Check if optimizer state matches current model parameters
+            # When fine-tuning with new modules, skip optimizer state loading
+            current_num_params = sum(len(g['params']) for g in self.opt.param_groups)
+            saved_num_params = sum(len(g['params']) for g in state_dict['param_groups'])
+
+            if current_num_params != saved_num_params:
+                print(f"Optimizer state mismatch: current model has {current_num_params} params, "
+                      f"checkpoint has {saved_num_params} params.")
+                print("Skipping optimizer state loading (fine-tuning with new modules).")
+                print("New modules will start with fresh optimizer state.")
+                return
+
             tgt_wd = self.opt.param_groups[0]['weight_decay']
             print('target weight decay:', tgt_wd)
             self.opt.load_state_dict(state_dict)
