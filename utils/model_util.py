@@ -30,7 +30,18 @@ def load_model_wo_clip(model: nn.Module, state_dict, allow_new_modules: bool = T
                           (scene_token_encoder, grasp_encoder, embed_initial_pos).
                           This enables fine-tuning a prior model with new conditioning.
     """
-    missing_keys, unexpected_keys = model.load_state_dict(state_dict,
+    # Filter out text encoder keys from checkpoint before loading
+    # This allows loading checkpoints with full CLIP into models using precomputed features
+    text_encoder_prefixes = ('clip_model.', 'text_model.')
+    filtered_state_dict = {
+        k: v for k, v in state_dict.items()
+        if not any(k.startswith(p) for p in text_encoder_prefixes)
+    }
+    n_filtered = len(state_dict) - len(filtered_state_dict)
+    if n_filtered > 0:
+        print(f'Filtered out {n_filtered} text encoder keys from checkpoint')
+
+    missing_keys, unexpected_keys = model.load_state_dict(filtered_state_dict,
                                                           strict=False)
     print('missing', missing_keys)
     assert len(unexpected_keys) == 0, f'unexpected keys: {unexpected_keys}'

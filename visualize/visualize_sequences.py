@@ -554,7 +554,7 @@ if __name__ == "__main__":
     parser.add_argument("--save_video", action="store_true", default=False, help="If a video should be saved instead of rendering in interactive mode")
     parser.add_argument("--num_reps", default=1, type=int, help="If multiple samples were generated for the same text prompt.")
     parser.add_argument("--range_min", default=0, type=int, help="The index of the first sequence to be visualized")
-    parser.add_argument("--range_max", default=20, type=int, help="The index of the last sequence to be visualized")
+    parser.add_argument("--range_max", default=1000, type=int, help="The index of the last sequence to be visualized")
     parser.add_argument("--resolution", default="high", type=str, help="The resolution of the visualization. Either 'high', 'medium', or 'low'")
     parser.add_argument("--dataset", default="grab", type=str, choices=["grab", "hot3d", "egodex"], help="Dataset type: 'grab', 'hot3d', or 'egodex'")
 

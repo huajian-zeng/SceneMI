@@ -64,6 +64,10 @@ class TrainLoop:
 
         self.sync_cuda = torch.cuda.is_available()
 
+        # Set save_dir before _load_and_sync_parameters (needed for fine-tune detection)
+        self.save_dir = args.save_dir
+        self.overwrite = args.overwrite
+
         self._load_and_sync_parameters()
 
         if self.use_fp16:
@@ -87,10 +91,8 @@ class TrainLoop:
             betas=(0.9, args.adam_beta2),
         )
 
-        self.save_dir = args.save_dir
-        self.overwrite = args.overwrite
-
-        if self.resume_step:
+        # Only load optimizer state for resume (not fine-tune)
+        if self.resume_step and not self.is_finetune:
             self._load_optimizer_state()
             # Model was resumed, either due to a restart or a checkpoint
             # being specified at the command line.
@@ -167,12 +169,26 @@ class TrainLoop:
 
     def _load_and_sync_parameters(self):
         resume_checkpoint = find_resume_checkpoint() or self.resume_checkpoint
+        self.is_finetune = False  # Default: not fine-tuning
 
         if resume_checkpoint:
-            self.resume_step = parse_resume_step_from_filename(
-                resume_checkpoint)
-            logger.log(
-                f"loading model from checkpoint: {resume_checkpoint}...")
+            # Detect if this is resume (same dir) or fine-tune (different dir)
+            checkpoint_dir = os.path.dirname(os.path.abspath(resume_checkpoint))
+            current_save_dir = os.path.abspath(self.save_dir)
+            self.is_finetune = (checkpoint_dir != current_save_dir)
+
+            if self.is_finetune:
+                # Fine-tuning: start from step 0, don't load optimizer
+                self.resume_step = 0
+                logger.log(f"Fine-tuning from checkpoint: {resume_checkpoint}")
+                logger.log(f"  Checkpoint dir: {checkpoint_dir}")
+                logger.log(f"  Current save dir: {current_save_dir}")
+                logger.log("  Starting from step 0, optimizer state will NOT be loaded.")
+            else:
+                # Resume: continue from checkpoint step
+                self.resume_step = parse_resume_step_from_filename(resume_checkpoint)
+                logger.log(f"Resuming training from checkpoint: {resume_checkpoint}...")
+                logger.log(f"  Continuing from step {self.resume_step}")
 
             state_dict = dist_util.load_state_dict(
                 resume_checkpoint, map_location=dist_util.dev())
