@@ -90,6 +90,17 @@ def collate(batch):
         initial_pos = initial_pos.reshape(initial_pos.shape[0], -1)  # [B, njoints * nfeats]
         cond['y'].update({'initial_pos': initial_pos})
 
+        # Extract grasp pose (last frame of grasp phase) for grasp conditioning
+        # grasp_pose: [B, 108] - hand trajectory at grasp moment (end of grasp phase)
+        # Used in Stage 2 training with GT, and in inference from Stage 1 output
+        if 'motion_enc_frames' in notnone_batches[0] and notnone_batches[0]['motion_enc_frames'] > 0:
+            grasp_frame_idx = notnone_batches[0]['motion_enc_frames'] - 1  # Last frame of grasp phase
+            # motion_full_tensor shape: [B, njoints, nfeats, T]
+            # Extract grasp frame and take only hand trajectory (first 108 dims)
+            grasp_pose = motion_full_tensor[:, :108, :, grasp_frame_idx]  # [B, 108, nfeats]
+            grasp_pose = grasp_pose.reshape(grasp_pose.shape[0], -1)  # [B, 108 * nfeats]
+            cond['y'].update({'grasp_pose': grasp_pose})
+
     # Collate scene points if available
     if 'scene_points' in notnone_batches[0] and notnone_batches[0]['scene_points'] is not None:
         scene_points_list = [b['scene_points'] for b in notnone_batches]
@@ -102,6 +113,13 @@ def collate(batch):
                 'scene_points': scene_points,
                 'scene_mask': scene_mask,
             })
+
+    # Collate occupancy maps if available (SceneMI-style global scene)
+    if 'occ_map' in notnone_batches[0] and notnone_batches[0]['occ_map'] is not None:
+        occ_map_list = [b['occ_map'] for b in notnone_batches]
+        if all(om is not None for om in occ_map_list):
+            occ_map = torch.stack(occ_map_list, dim=0)  # [B, Z, Y, X] = [B, 24, 48, 48]
+            cond['y'].update({'occ_map': occ_map})
 
     return motion, cond
 
@@ -119,6 +137,7 @@ def t2m_collate(batch):
         'data_id': b[10],
         'clip_emb': b[11] if len(b) > 11 else None,
         'scene_points': b[12] if len(b) > 12 else None,
+        'occ_map': b[13] if len(b) > 13 else None,
     } for b in batch]
 
     return collate(adapted_batch)

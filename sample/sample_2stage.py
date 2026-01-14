@@ -492,13 +492,13 @@ def main():
         # Mark that inpainted_motion is now in normalized space (not pose space)
         model_kwargs['y']['inpainted_in_pose_space'] = False
 
-        # Grasp trajectory for cross-attention conditioning (if model supports it)
-        # Shape: [bs, n_frames, grasp_feature_dim] where grasp_feature_dim = 108 (hand trajectory)
+        # Grasp pose for AdaLN conditioning (if model supports it)
+        # Uses last frame of grasp trajectory as the grasp target pose
         if getattr(args_interaction, 'use_grasp_condition', False):
-            # grasp_traj_tensor shape: [bs, 108, 1, n_frames] -> [bs, n_frames, 108]
-            grasp_trajectory = grasp_traj_tensor.squeeze(2).permute(0, 2, 1)
-            model_kwargs['y']['grasp_trajectory'] = grasp_trajectory
-            print(f"[Grasp Conditioning] Using grasp trajectory shape: {grasp_trajectory.shape}")
+            # grasp_traj_tensor shape: [bs, 108, 1, n_frames] -> extract last frame -> [bs, 108]
+            grasp_pose = grasp_traj_tensor[:, :, 0, -1]  # [bs, 108]
+            model_kwargs['y']['grasp_pose'] = grasp_pose
+            print(f"[Grasp Conditioning] Using grasp pose (last frame) shape: {grasp_pose.shape}")
 
         if args_interaction.pre_grasp:
             model_kwargs['y']['inpainted_motion'] = inpaint_traj_p2p.to(model_device)

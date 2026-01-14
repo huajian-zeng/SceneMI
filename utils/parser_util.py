@@ -119,7 +119,7 @@ class ModelOptions:
         default=117,
         metadata={"help": "Dimension of initial position (117 for full representation)."})
     pos_embed_dim: int = field(
-        default=128,
+        default=512,
         metadata={"help": "Embedding dimension for initial position encoder."})
 
     # Scene local cross-attention condition
@@ -135,6 +135,21 @@ class ModelOptions:
     max_scene_points: int = field(
         default=10000,
         metadata={"help": "Maximum number of scene points to use."})
+
+    # Scene Perceiver bottleneck (compress N points to K tokens)
+    use_scene_perceiver: bool = field(
+        default=True,
+        metadata={"help": "Use Perceiver to compress N scene points to K tokens (preserves semantics, 12x faster)."})
+    perceiver_num_latents: int = field(
+        default=64,
+        metadata={"help": "Number of latent tokens K for scene compression (default: 64)."})
+    perceiver_num_layers: int = field(
+        default=2,
+        metadata={"help": "Number of Perceiver layers (cross-attn + self-attn + FFN)."})
+    perceiver_num_heads: int = field(
+        default=8,
+        metadata={"help": "Number of attention heads in Perceiver."})
+
     scene_downsample: int = field(
         default=10000,
         metadata={"help": "Use pre-downsampled scene data with this many points. 0 = use original files."})
@@ -145,16 +160,39 @@ class ModelOptions:
         default=None,
         metadata={"help": "Path to pre-computed local scenes (default: data_root/local_scenes_<downsample>)."})
 
-    # Grasp conditioning (cross-attention) - for 2-stage generation
+    # Grasp conditioning (AdaLN with last frame) - for 2-stage generation
     use_grasp_condition: bool = field(
         default=False,
-        metadata={"help": "Use grasp trajectory as cross-attention condition for Stage 2 (interaction model)."})
+        metadata={"help": "Use grasp pose (last frame) as AdaLN condition for Stage 2 (interaction model)."})
     grasp_feature_dim: int = field(
         default=108,
-        metadata={"help": "Feature dimension of grasp trajectory (108 = hand trajectory excluding object)."})
-    grasp_temporal_layers: int = field(
-        default=2,
-        metadata={"help": "Number of temporal transformer layers in grasp encoder."})
+        metadata={"help": "Feature dimension of grasp pose (108 = hand trajectory excluding object)."})
+
+    # Global scene conditioning (ViT on occupancy map, SceneMI style)
+    use_scene_global: bool = field(
+        default=False,
+        metadata={"help": "Use ViT-based global scene encoding on occupancy map (SceneMI style, AdaLN injection)."})
+    scene_size: int = field(
+        default=48,
+        metadata={"help": "Occupancy map spatial resolution (default: 48x48)."})
+    scene_channels: int = field(
+        default=24,
+        metadata={"help": "Occupancy map height channels (default: 24 Z layers)."})
+    vit_dim: int = field(
+        default=1024,
+        metadata={"help": "ViT internal embedding dimension."})
+    vit_depth: int = field(
+        default=6,
+        metadata={"help": "ViT number of transformer layers."})
+    vit_heads: int = field(
+        default=16,
+        metadata={"help": "ViT number of attention heads."})
+    vit_mlp_dim: int = field(
+        default=2048,
+        metadata={"help": "ViT MLP hidden dimension."})
+    occ_maps_path: str = field(
+        default=None,
+        metadata={"help": "Path to pre-computed occupancy maps (default: data_root/occ_maps_<res>)."})
 
 
 @dataclass

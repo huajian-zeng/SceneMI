@@ -254,6 +254,13 @@ def render_sequence(
                     0
                 ]
 
+            # Truncate to actual sequence length (if available)
+            sample_idx = rep * (range_max - range_min) // num_reps + i
+            if sample_idx < len(lengths):
+                actual_len = int(lengths[sample_idx])
+                if actual_len > 0 and actual_len < feature_vec.shape[0]:
+                    feature_vec = feature_vec[:actual_len]
+
             # Truncate to pre-grasp portion (first half of sequence)
             if pre_grasp:
                 pre_grasp_len = feature_vec.shape[0] // 2
@@ -317,16 +324,24 @@ def render_sequence(
                 pos_right[..., 0] += count * 2.0
 
             # Shift by the MANO zero offset for visualization
+            # For EgoDex: positions are stored as transl values directly (no offset needed)
+            # For GRAB/HOT3D: positions are wrist positions, need to subtract base joint offset
 
-            trans_l = (
-                pos_left
-                - smpl_layer_lhand.bm(hand_pose=torch.zeros((1, num_pca)).to(device)).joints[0, 0]
-            ).detach().cpu().numpy()
-            trans_r = (
-                pos_right
-                - smpl_layer_rhand.bm(hand_pose=torch.zeros((1, num_pca)).to(device))
-                .joints[0, 0]
-            ).detach().cpu().numpy()
+            if dataset == 'egodex':
+                # EgoDex stores transl values directly
+                trans_l = pos_left.detach().cpu().numpy()
+                trans_r = pos_right.detach().cpu().numpy()
+            else:
+                # GRAB/HOT3D store wrist positions, need to compute transl
+                trans_l = (
+                    pos_left
+                    - smpl_layer_lhand.bm(hand_pose=torch.zeros((1, num_pca)).to(device)).joints[0, 0]
+                ).detach().cpu().numpy()
+                trans_r = (
+                    pos_right
+                    - smpl_layer_rhand.bm(hand_pose=torch.zeros((1, num_pca)).to(device))
+                    .joints[0, 0]
+                ).detach().cpu().numpy()
 
             # Create MANO sequences
             seq_l = SMPLSequence(
@@ -421,22 +436,28 @@ def render_sequence(
                     joint_rotations_l_kf = feature_vec_kf[:, 6:30]
                     joint_rotations_r_kf = feature_vec_kf[:, 36:60]
 
-                trans_l_kf = (
-                    pos_left_kf[:, 0]
-                    - smpl_layer_lhand.bm(hand_pose=torch.zeros((1, num_pca)).to(device))
-                    .joints[0, 0]
-                    .detach()
-                    .cpu()
-                    .numpy()
-                )
-                trans_r_kf = (
-                    pos_right_kf[:, 0]
-                    - smpl_layer_rhand.bm(hand_pose=torch.zeros((1, num_pca)).to(device))
-                    .joints[0, 0]
-                    .detach()
-                    .cpu()
-                    .numpy()
-                )
+                if dataset == 'egodex':
+                    # EgoDex stores transl values directly
+                    trans_l_kf = pos_left_kf[:, 0]
+                    trans_r_kf = pos_right_kf[:, 0]
+                else:
+                    # GRAB/HOT3D store wrist positions, need to compute transl
+                    trans_l_kf = (
+                        pos_left_kf[:, 0]
+                        - smpl_layer_lhand.bm(hand_pose=torch.zeros((1, num_pca)).to(device))
+                        .joints[0, 0]
+                        .detach()
+                        .cpu()
+                        .numpy()
+                    )
+                    trans_r_kf = (
+                        pos_right_kf[:, 0]
+                        - smpl_layer_rhand.bm(hand_pose=torch.zeros((1, num_pca)).to(device))
+                        .joints[0, 0]
+                        .detach()
+                        .cpu()
+                        .numpy()
+                    )
 
 
                 seq_l_kf = SMPLSequence(

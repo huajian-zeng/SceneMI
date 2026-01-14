@@ -5,6 +5,7 @@ This script creates pre-processed scene data with trajectory-aware filtering:
 2. Filter scene points within a radius of any trajectory point
 3. Randomly sample from filtered points
 4. Apply anchor centering per interaction
+5. (Optional) Generate occupancy grid for ViT-based global scene encoding (SceneMI style)
 
 Usage:
     python -m prepare.precompute_local_scenes \
@@ -13,9 +14,11 @@ Usage:
         --data_root dataset/HOT3D_HANDS \
         --num_points 5000 \
         --filter_radius 0.5 \
-        --use_fp16
+        --use_fp16 \
+        --generate_occ_map
 
 After preprocessing, add --use_precomputed_local_scenes to training command.
+For occupancy maps, add --use_scene_global to training command.
 """
 
 import argparse
@@ -230,6 +233,79 @@ def filter_points_by_trajectory(
     return filtered_xyz, filtered_features, mask
 
 
+def voxelize_point_cloud(
+    xyz: np.ndarray,
+    grid_res_xy: int = 48,
+    grid_res_z: int = 24,
+    grid_range_xy: float = 2.0,
+    grid_range_z_min: float = -0.5,
+    grid_range_z_max: float = 1.5,
+    min_points_per_voxel: int = 1,
+) -> np.ndarray:
+    """Convert point cloud to occupancy grid (SceneMI style).
+
+    Creates a 3D occupancy grid where each voxel is marked as occupied
+    if there are at least min_points_per_voxel points within it.
+
+    Args:
+        xyz: [N, 3] point cloud coordinates (anchor-centered)
+        grid_res_xy: Resolution in X and Y dimensions (default: 48)
+        grid_res_z: Resolution in Z (height) dimension (default: 24)
+        grid_range_xy: Range in X/Y: [-grid_range_xy, grid_range_xy] (default: 2.0m)
+        grid_range_z_min: Min Z range (default: -0.5m, below table)
+        grid_range_z_max: Max Z range (default: 1.5m, above table)
+        min_points_per_voxel: Minimum points required to mark voxel as occupied (default: 1)
+                              Higher values filter out noise from egocentric video point clouds.
+                              Recommended: 3-5 for noisy point clouds.
+
+    Returns:
+        occ_map: [grid_res_z, grid_res_xy, grid_res_xy] occupancy grid
+                 Shape follows SceneMI convention: [Z, Y, X] -> [C, H, W] for ViT
+
+    Note:
+        - SceneMI uses [48, 24, 48] (X, Y, Z) then permutes to [24, 48, 48] (Z, X, Y)
+        - We use Z as channels (height layers), XY as spatial dimensions
+        - This allows using 2D ViT with Z-slices as input channels
+    """
+    # Filter out padding points (zeros)
+    valid_mask = np.abs(xyz).sum(axis=-1) > 1e-6
+    xyz_valid = xyz[valid_mask]
+
+    if xyz_valid.shape[0] == 0:
+        # Return empty occupancy grid
+        return np.zeros((grid_res_z, grid_res_xy, grid_res_xy), dtype=np.float32)
+
+    # Normalize coordinates to [0, 1]
+    x_norm = (xyz_valid[:, 0] + grid_range_xy) / (2 * grid_range_xy)
+    y_norm = (xyz_valid[:, 1] + grid_range_xy) / (2 * grid_range_xy)
+    z_norm = (xyz_valid[:, 2] - grid_range_z_min) / (grid_range_z_max - grid_range_z_min)
+
+    # Convert to grid indices
+    ix = (x_norm * grid_res_xy).astype(np.int32)
+    iy = (y_norm * grid_res_xy).astype(np.int32)
+    iz = (z_norm * grid_res_z).astype(np.int32)
+
+    # Clamp to valid range
+    ix = np.clip(ix, 0, grid_res_xy - 1)
+    iy = np.clip(iy, 0, grid_res_xy - 1)
+    iz = np.clip(iz, 0, grid_res_z - 1)
+
+    # Create occupancy grid [Z, Y, X] - Z as channels for ViT
+    occ_map = np.zeros((grid_res_z, grid_res_xy, grid_res_xy), dtype=np.float32)
+
+    if min_points_per_voxel <= 1:
+        # Simple case: mark occupied if any point falls in voxel
+        occ_map[iz, iy, ix] = 1.0
+    else:
+        # Density-based filtering: count points per voxel
+        # Use np.add.at for counting (handles duplicate indices)
+        np.add.at(occ_map, (iz, iy, ix), 1.0)
+        # Threshold: only mark as occupied if >= min_points
+        occ_map = (occ_map >= min_points_per_voxel).astype(np.float32)
+
+    return occ_map
+
+
 def process_scene(
     seq_name: str,
     data_ids: List[str],
@@ -244,6 +320,14 @@ def process_scene(
     scene_downsample: int,
     object_library,
     mano_hand_model,
+    generate_occ_map: bool = False,
+    occ_output_dir: Optional[Path] = None,
+    grid_res_xy: int = 48,
+    grid_res_z: int = 24,
+    grid_range_xy: float = 2.0,
+    grid_range_z_min: float = -0.5,
+    grid_range_z_max: float = 1.5,
+    min_points_per_voxel: int = 1,
 ) -> Dict[str, str]:
     """Process all interactions in a scene.
 
@@ -251,6 +335,7 @@ def process_scene(
     1. Load its trajectory from HOT3D
     2. Filter scene points within radius of that trajectory
     3. Sample and apply anchor centering
+    4. (Optional) Generate occupancy grid for ViT-based scene encoding
     """
     results = {}
 
@@ -300,7 +385,14 @@ def process_scene(
     # Process each interaction separately
     for data_id in data_ids:
         output_path = output_dir / f'{data_id}.npz'
-        if output_path.exists():
+        occ_output_path = occ_output_dir / f'{data_id}.npy' if (generate_occ_map and occ_output_dir) else None
+
+        # Check what needs to be generated
+        need_local_scene = not output_path.exists()
+        need_occ_map = occ_output_path is not None and not occ_output_path.exists()
+
+        # Skip if both already exist
+        if not need_local_scene and not need_occ_map:
             results[data_id] = "Skipped: exists"
             continue
 
@@ -368,19 +460,38 @@ def process_scene(
         # Apply anchor centering (final step)
         xyz_centered = sampled_xyz - anchor
 
-        # Save
-        if use_fp16:
-            np.savez_compressed(
-                output_path,
-                xyz=xyz_centered.astype(np.float32),
-                features=sampled_features.astype(np.float16)
+        # Save point cloud (only if needed)
+        if need_local_scene:
+            if use_fp16:
+                np.savez_compressed(
+                    output_path,
+                    xyz=xyz_centered.astype(np.float32),
+                    features=sampled_features.astype(np.float16)
+                )
+            else:
+                np.savez_compressed(
+                    output_path,
+                    xyz=xyz_centered.astype(np.float32),
+                    features=sampled_features.astype(np.float32)
+                )
+
+        # Generate and save occupancy map (SceneMI style, only if needed)
+        if need_occ_map:
+            # Use the full filtered points for better occupancy coverage
+            # (not the downsampled version)
+            filtered_xyz_centered = filtered_xyz - anchor
+            occ_map = voxelize_point_cloud(
+                filtered_xyz_centered,
+                grid_res_xy=grid_res_xy,
+                grid_res_z=grid_res_z,
+                grid_range_xy=grid_range_xy,
+                grid_range_z_min=grid_range_z_min,
+                grid_range_z_max=grid_range_z_max,
+                min_points_per_voxel=min_points_per_voxel,
             )
-        else:
-            np.savez_compressed(
-                output_path,
-                xyz=xyz_centered.astype(np.float32),
-                features=sampled_features.astype(np.float32)
-            )
+            # Normalize to [-1, 1] like SceneMI
+            occ_map_normalized = occ_map * 2.0 - 1.0
+            np.save(occ_output_path, occ_map_normalized.astype(np.float32))
 
         results[data_id] = "Processed"
 
@@ -413,6 +524,24 @@ def main():
                         help='Save features as float16 to reduce file size')
     parser.add_argument('--max_sequences', type=int, default=0,
                         help='Maximum number of sequences to process (0 = all)')
+    # Occupancy map generation options (SceneMI style)
+    parser.add_argument('--generate_occ_map', action='store_true',
+                        help='Generate occupancy maps for ViT-based global scene encoding')
+    parser.add_argument('--occ_output_dir', type=str, default=None,
+                        help='Output directory for occupancy maps (default: data_root/occ_maps_<res>)')
+    parser.add_argument('--grid_res_xy', type=int, default=48,
+                        help='Occupancy grid resolution in X/Y (default: 48)')
+    parser.add_argument('--grid_res_z', type=int, default=24,
+                        help='Occupancy grid resolution in Z/height (default: 24)')
+    parser.add_argument('--grid_range_xy', type=float, default=2.0,
+                        help='Occupancy grid range in X/Y: [-range, range] meters (default: 2.0)')
+    parser.add_argument('--grid_range_z_min', type=float, default=-0.5,
+                        help='Occupancy grid min Z range in meters (default: -0.5)')
+    parser.add_argument('--grid_range_z_max', type=float, default=1.5,
+                        help='Occupancy grid max Z range in meters (default: 1.5)')
+    parser.add_argument('--min_points_per_voxel', type=int, default=3,
+                        help='Minimum points per voxel to mark as occupied (default: 3). '
+                             'Higher values filter out noise from egocentric video point clouds.')
     args = parser.parse_args()
 
     raw_root = Path(args.raw_root)
@@ -426,6 +555,15 @@ def main():
     else:
         output_dir = data_root / f'local_scenes_{args.num_points}'
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Occupancy map output directory
+    occ_output_dir = None
+    if args.generate_occ_map:
+        if args.occ_output_dir:
+            occ_output_dir = Path(args.occ_output_dir)
+        else:
+            occ_output_dir = data_root / f'occ_maps_{args.grid_res_xy}x{args.grid_res_z}'
+        occ_output_dir.mkdir(parents=True, exist_ok=True)
 
     # Load MANO model and object library
     print("Loading MANO model...")
@@ -460,6 +598,12 @@ def main():
     print(f"Filter radius: {args.filter_radius}m")
     print(f"Target points per interaction: {args.num_points}")
     print(f"Using {'fp16' if args.use_fp16 else 'fp32'} for features")
+    if args.generate_occ_map:
+        print(f"Generating occupancy maps: {occ_output_dir}")
+        print(f"  Grid resolution: {args.grid_res_xy}x{args.grid_res_xy}x{args.grid_res_z} (XY x Z)")
+        print(f"  Grid range XY: [-{args.grid_range_xy}m, {args.grid_range_xy}m]")
+        print(f"  Grid range Z: [{args.grid_range_z_min}m, {args.grid_range_z_max}m]")
+        print(f"  Min points per voxel: {args.min_points_per_voxel} (noise filtering)")
     print()
 
     # Process each scene
@@ -484,6 +628,15 @@ def main():
             scene_downsample=args.scene_downsample,
             object_library=object_library,
             mano_hand_model=mano_hand_model,
+            # Occupancy map generation
+            generate_occ_map=args.generate_occ_map,
+            occ_output_dir=occ_output_dir,
+            grid_res_xy=args.grid_res_xy,
+            grid_res_z=args.grid_res_z,
+            grid_range_xy=args.grid_range_xy,
+            grid_range_z_min=args.grid_range_z_min,
+            grid_range_z_max=args.grid_range_z_max,
+            min_points_per_voxel=args.min_points_per_voxel,
         )
         all_results.update(results)
 

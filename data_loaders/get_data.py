@@ -65,6 +65,9 @@ class DatasetConfig:
     scene_downsample: int = 10000  # Use pre-downsampled files with this many points. 0 = original files
     use_precomputed_local_scenes: bool = False  # Use pre-computed local scenes (fastest)
     local_scenes_path: str = None  # Path to pre-computed local scenes
+    # Occupancy map options (SceneMI-style global scene, auto-loaded when use_scene_global is True)
+    use_scene_global: bool = False
+    occ_maps_path: str = None  # Path to pre-computed occupancy maps
 
 
 def get_dataset(conf: DatasetConfig):
@@ -104,6 +107,9 @@ def get_dataset(conf: DatasetConfig):
                        scene_downsample=conf.scene_downsample,
                        use_precomputed_local_scenes=getattr(conf, 'use_precomputed_local_scenes', False),
                        local_scenes_path=getattr(conf, 'local_scenes_path', None),
+                       # Occupancy map options (auto-load when scene_global is enabled)
+                       use_occ_maps=getattr(conf, 'use_scene_global', False),
+                       occ_maps_path=getattr(conf, 'occ_maps_path', None),
                        )
     else:
         raise NotImplementedError()

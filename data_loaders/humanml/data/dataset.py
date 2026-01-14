@@ -76,7 +76,10 @@ class Text2MotionDatasetV2(data.Dataset):
                  scene_feature_dim=771,
                  scene_downsample=10000,
                  use_precomputed_local_scenes=False,
-                 local_scenes_path=None):
+                 local_scenes_path=None,
+                 # Occupancy map options (SceneMI-style global scene)
+                 use_occ_maps=False,
+                 occ_maps_path=None):
         self.opt = opt
         self.dataset_name = dataset_name
         self.w_vectorizer = w_vectorizer
@@ -105,6 +108,15 @@ class Text2MotionDatasetV2(data.Dataset):
             else:
                 downsample_info = f", downsample={scene_downsample}" if scene_downsample > 0 else ""
                 print(f"Scene points enabled: root={scene_data_root}, max_points={max_scene_points}{downsample_info}")
+
+        # Occupancy map options (SceneMI-style global scene)
+        self.use_occ_maps = use_occ_maps
+        self.occ_maps_path = Path(occ_maps_path) if occ_maps_path else None
+        if self.use_occ_maps and self.occ_maps_path and self.occ_maps_path.exists():
+            print(f"Occupancy maps enabled: {self.occ_maps_path}")
+        elif self.use_occ_maps:
+            print(f"Warning: Occupancy maps path not found: {occ_maps_path}")
+            self.use_occ_maps = False
 
         # Precomputed CLIP features
         self.use_precomputed_clip = use_precomputed_clip
@@ -456,6 +468,27 @@ class Text2MotionDatasetV2(data.Dataset):
         scene_points = np.concatenate([xyz_centered, features], axis=-1)  # [N, 771]
         return torch.from_numpy(scene_points)
 
+    def _load_occ_map(self, data_id):
+        """Load occupancy map for a sequence (SceneMI-style global scene).
+
+        Returns:
+            occ_map: torch.Tensor [Z, Y, X] = [24, 48, 48]
+            Returns None if loading fails.
+        """
+        if not self.use_occ_maps or self.occ_maps_path is None:
+            return None
+
+        occ_path = self.occ_maps_path / f'{data_id}.npy'
+        if not occ_path.exists():
+            return None
+
+        try:
+            occ_map = np.load(str(occ_path)).astype(np.float32)  # [Z, Y, X]
+            return torch.from_numpy(occ_map)
+        except Exception as e:
+            print(f"Error loading occ_map for {data_id}: {e}")
+            return None
+
     def inv_transform_th(self, data, traject_only=None, use_rand_proj=None):
         use_rand_proj = self.use_rand_proj if use_rand_proj is None else use_rand_proj
         if use_rand_proj:
@@ -599,8 +632,13 @@ class Text2MotionDatasetV2(data.Dataset):
         if self.use_scene_points:
             scene_points = self._load_scene_points(data_id)
 
+        # Load occupancy map if enabled (SceneMI-style global scene)
+        occ_map = None
+        if self.use_occ_maps:
+            occ_map = self._load_occ_map(data_id)
+
         return word_embeddings, pos_one_hots, caption, sent_len, motion, m_length, '_'.join(
-            tokens), obj_bps, self.motion_enc_frames, motion_full, data_id, clip_emb, scene_points
+            tokens), obj_bps, self.motion_enc_frames, motion_full, data_id, clip_emb, scene_points, occ_map
 
     def init_random_projection(self, save_at, scale: float, proj_matrix_name=''):
 
@@ -705,12 +743,17 @@ class HumanML3D(data.Dataset):
                  scene_downsample=10000,
                  use_precomputed_local_scenes=False,
                  local_scenes_path=None,
+                 # Occupancy map options (SceneMI-style global scene)
+                 use_occ_maps=False,
+                 occ_maps_path=None,
                  **kwargs):
         self.mode = mode
         # dataset_name will be set from opt after get_opt() call
         self.dataname = 't2m'
         self.use_precomputed_clip = use_precomputed_clip
         self.clip_features_path = clip_features_path
+        self.use_occ_maps = use_occ_maps
+        self.occ_maps_path = occ_maps_path
 
         abs_base_path = '.'
         dataset_opt_path = pjoin(abs_base_path, datapath)
@@ -797,7 +840,10 @@ class HumanML3D(data.Dataset):
             scene_feature_dim=scene_feature_dim,
             scene_downsample=scene_downsample,
             use_precomputed_local_scenes=use_precomputed_local_scenes,
-            local_scenes_path=local_scenes_path)
+            local_scenes_path=local_scenes_path,
+            # Occupancy map options
+            use_occ_maps=self.use_occ_maps,
+            occ_maps_path=self.occ_maps_path)
         # End test
         self.num_actions = 1  # dummy placeholder
 

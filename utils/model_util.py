@@ -57,6 +57,7 @@ def load_model_wo_clip(model: nn.Module, state_dict, allow_new_modules: bool = T
             'scene_token_encoder.',
             'grasp_encoder.',
             'embed_initial_pos.',
+            'embed_scene_global.',
         ])
 
     unexpected_missing = [
@@ -183,16 +184,23 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
         # Initial position condition (DiT only)
         'use_initial_pos': getattr(args, 'use_initial_pos', False),
         'initial_pos_dim': getattr(args, 'initial_pos_dim', 117),
-        'pos_embed_dim': getattr(args, 'pos_embed_dim', 128),
+        'pos_embed_dim': getattr(args, 'pos_embed_dim', 512),
         # Scene cross-attention condition (DiT only)
         'use_scene_local': getattr(args, 'use_scene_local', False),
         'scene_feature_dim': getattr(args, 'scene_feature_dim', 771),  # 3 (xyz) + 768 (langfeat)
         'cross_attn_layers': getattr(args, 'cross_attn_layers', 'all'),
         'max_scene_points': getattr(args, 'max_scene_points', 10000),
-        # Grasp conditioning (cross-attention for 2-stage generation)
+        # Grasp conditioning (AdaLN with last frame for 2-stage generation)
         'use_grasp_condition': getattr(args, 'use_grasp_condition', False),
         'grasp_feature_dim': getattr(args, 'grasp_feature_dim', 108),
-        'grasp_temporal_layers': getattr(args, 'grasp_temporal_layers', 2),
+        # Global scene encoding (ViT on occupancy map, SceneMI style)
+        'use_scene_global': getattr(args, 'use_scene_global', False),
+        'scene_size': getattr(args, 'scene_size', 48),
+        'scene_channels': getattr(args, 'scene_channels', 24),
+        'vit_dim': getattr(args, 'vit_dim', 1024),
+        'vit_depth': getattr(args, 'vit_depth', 6),
+        'vit_heads': getattr(args, 'vit_heads', 16),
+        'vit_mlp_dim': getattr(args, 'vit_mlp_dim', 2048),
     }
 
 

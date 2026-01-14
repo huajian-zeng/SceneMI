@@ -8,6 +8,11 @@ Supports three dataset types:
 - EgoDex: Uses sequence name directly, generic MANO, mesh from meshes_pointmap
 - HOT3D: Uses sequence name (P0001_xxx_object_000), generic MANO, mesh from assets
 
+Scene Visualization Options (HOT3D only):
+- --show_scene: Full scene point cloud with language features (PCA-colored)
+- --show_partial_scene: Pre-computed local scene (trajectory-filtered)
+- --show_occ_map: Occupancy grid visualization (voxels colored by height)
+
 Controls (Viser web UI - use buttons/slider in browser):
 - Prev (B) / Next (N) buttons: previous / next frame
 - Reset (M) button: reset to the first frame
@@ -684,6 +689,77 @@ def main(args: argparse.Namespace):
         except Exception as e:
             print(f"Warning: Error loading partial scene - {e}")
 
+    # Add occupancy map visualization (HOT3D only)
+    if args.show_occ_map and dataset_type == "hot3d":
+        try:
+            # Determine occupancy map directory
+            if args.occ_map_dir:
+                occ_map_dir = Path(args.occ_map_dir)
+            else:
+                occ_map_dir = data_root / "occ_maps_48x24"
+
+            occ_map_path = occ_map_dir / f"{seq_id}.npy"
+            print(f"Loading occupancy map from: {occ_map_path}")
+
+            if not occ_map_path.exists():
+                raise FileNotFoundError(f"Occupancy map not found: {occ_map_path}")
+
+            # Load occupancy map: [Z=24, Y=48, X=48]
+            occ_map = np.load(str(occ_map_path)).astype(np.float32)
+            print(f"Loaded occupancy map with shape: {occ_map.shape}")
+
+            # Grid parameters (from precompute_occ_maps.py)
+            # XY range: [-2, 2], Z range: [-0.5, 1.5]
+            xy_min, xy_max = -2.0, 2.0
+            z_min, z_max = -0.5, 1.5
+            res_xy = occ_map.shape[2]  # 48
+            res_z = occ_map.shape[0]   # 24
+
+            cell_xy = (xy_max - xy_min) / res_xy
+            cell_z = (z_max - z_min) / res_z
+
+            # Find occupied voxels
+            occupied_indices = np.argwhere(occ_map > 0.5)  # [N, 3] with (z_idx, y_idx, x_idx)
+            print(f"Found {len(occupied_indices)} occupied voxels")
+
+            if len(occupied_indices) > 0:
+                # Convert voxel indices to 3D positions (center of each voxel)
+                # occ_map shape: [Z, Y, X]
+                z_idx = occupied_indices[:, 0]
+                y_idx = occupied_indices[:, 1]
+                x_idx = occupied_indices[:, 2]
+
+                # Convert indices to world coordinates (anchor-centered)
+                x_pos = xy_min + (x_idx + 0.5) * cell_xy
+                y_pos = xy_min + (y_idx + 0.5) * cell_xy
+                z_pos = z_min + (z_idx + 0.5) * cell_z
+
+                voxel_positions = np.stack([x_pos, y_pos, z_pos], axis=1).astype(np.float32)
+
+                # Color occupied voxels - green for clear "occupied" indication
+                # Height gradient: darker green at bottom, brighter at top
+                z_normalized = (z_pos - z_min) / (z_max - z_min)
+                voxel_colors = np.zeros((len(voxel_positions), 3), dtype=np.uint8)
+                voxel_colors[:, 0] = 50   # R: low (greenish)
+                voxel_colors[:, 1] = (100 + z_normalized * 155).astype(np.uint8)  # G: 100-255 by height
+                voxel_colors[:, 2] = 50   # B: low (greenish)
+
+                # Add point cloud to scene (each point represents an occupied voxel)
+                server.scene.add_point_cloud(
+                    name="occ_map",
+                    points=voxel_positions,
+                    colors=voxel_colors,
+                    point_size=cell_xy * 0.1,  # Slightly smaller than cell size
+                )
+                print(f"Occupancy map visualization added ({len(voxel_positions)} voxels)")
+
+        except FileNotFoundError as e:
+            print(f"Warning: Could not load occupancy map - {e}")
+        except Exception as e:
+            print(f"Warning: Error loading occupancy map - {e}")
+            import traceback
+            traceback.print_exc()
+
     state = {"idx": start_idx}
 
     frame_slider = server.gui.add_slider(
@@ -910,6 +986,19 @@ if __name__ == "__main__":
         type=float,
         default=0.003,
         help="Point size for scene visualization.",
+    )
+    # Occupancy map visualization (HOT3D only)
+    parser.add_argument(
+        "--show_occ_map",
+        action="store_true",
+        default=False,
+        help="Show occupancy grid visualization (HOT3D only). Displays occupied voxels as point cloud.",
+    )
+    parser.add_argument(
+        "--occ_map_dir",
+        type=str,
+        default=None,
+        help="Directory for pre-computed occupancy maps (default: data_root/occ_maps_48x24).",
     )
 
     args = parser.parse_args()

@@ -205,6 +205,18 @@ def main():
             model_kwargs['y']['target'] = target
             model_kwargs['y']['target_mask'] = target_mask
 
+            # Set grasp_trajectory for models trained with use_grasp_condition=True
+            # Extract grasp trajectory from GT motion (first 50 frames, hand features only)
+            if getattr(args, 'use_grasp_condition', False):
+                n_grasp_frames = 50
+                grasp_feature_dim = getattr(args, 'grasp_feature_dim', 108)
+                # motion_gt shape: [bs, 1, D, T] -> extract [bs, grasp_feature_dim, n_grasp_frames]
+                grasp_traj = motion_gt[:, 0, :grasp_feature_dim, :n_grasp_frames]
+                # Permute to [bs, n_grasp_frames, grasp_feature_dim] for model input
+                grasp_traj = grasp_traj.permute(0, 2, 1).to(model_device)
+                model_kwargs['y']['grasp_trajectory'] = grasp_traj
+                print(f"[Grasp Conditioning] Using GT grasp trajectory shape: {grasp_traj.shape}")
+
         # Save args
         save_args(args, out_path)
 
