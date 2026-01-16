@@ -285,6 +285,25 @@ def main():
             motion_gt.cpu().permute(0, 2, 3, 1)).float().permute(0, 1, 3, 2)
         motion_gt_kf = motion_gt[..., key_frames]
 
+        #####################################################
+        # DEBUG: Check GT object pose across grasp frames
+        # Object should be STATIC during grasp phase (0-49)
+        #####################################################
+        print("\n" + "="*70)
+        print("[DEBUG] GT Object Pose Across Grasp Frames (Should Be STATIC)")
+        print("="*70)
+        print(f"motion_gt shape: {motion_gt.shape}")  # [bs, 1, D, T]
+        # Object pose is at dims 108-117: [3 position + 6 rotation]
+        obj_start, obj_end = 108, 117
+        gt_obj_frame0 = motion_gt[0, 0, obj_start:obj_end, 0].cpu().numpy()
+        print(f"Frame 0 object pose:  {gt_obj_frame0}")
+        for frame_idx in [10, 20, 30, 40, 49, 50, 100]:
+            if frame_idx < motion_gt.shape[3]:
+                gt_obj = motion_gt[0, 0, obj_start:obj_end, frame_idx].cpu().numpy()
+                diff_from_f0 = np.abs(gt_obj - gt_obj_frame0).max()
+                print(f"Frame {frame_idx:3d} object pose: {gt_obj}, diff from f0: {diff_from_f0:.6f}")
+        print("="*70 + "\n")
+
         # Save args
         save_args(args, out_path)
 
@@ -371,6 +390,19 @@ def main():
         grasp_model_kwargs['y']['grasp_model'] = True
         args.do_inpaint = True
 
+        # Set initial_pos conditioning for grasp model (frame 0 of GT in POSE space)
+        # Training code (dataset.py:554): motion_full = motion.copy() BEFORE normalization
+        # Training code (tensors.py:89-91): initial_pos = motion_full[:,:,:,0]
+        # So initial_pos is in POSE SPACE (unnormalized)
+        if getattr(args, 'use_initial_pos', False):
+            # motion_gt_kf is already in pose space (from inv_transform_th at line 284-285)
+            # Shape: [bs, 1, D, 2] where last dim is keyframe index
+            # Extract frame 0 (first keyframe) and flatten to [bs, D]
+            initial_pos = motion_gt_kf[:, 0, :, 0]  # [bs, D] - pose space (matches training)
+            grasp_model_kwargs['y']['initial_pos'] = initial_pos.to(model_device)
+            print(f"[Initial Pos Conditioning] Set initial_pos shape: {initial_pos.shape}, "
+                  f"range: [{initial_pos.min().item():.4f}, {initial_pos.max().item():.4f}]")
+
         target = target[..., :motion_gt_grasp.shape[1]].to(model_device)
         target_mask = target_mask[..., :motion_gt_grasp.shape[1]].to(model_device)
         model_kwargs['y']['target'] = target
@@ -449,9 +481,106 @@ def main():
         for j in range(len(grasp_sample)):
             grasp_sample[j] = grasp_sample[j][:, :, :, :gen_eff_len]
 
+        # IMPORTANT: Use inv_transform with use_rand_proj=False because
+        # the inpainting targets in get_grasp_references were created with
+        # transform_th(..., use_rand_proj=False). Using the default inv_transform
+        # which has use_rand_proj=True would apply inverse random projection
+        # to data that was never random-projected, causing completely wrong values.
+        grasp_inv_transform = lambda x: data.dataset.t2m_dataset.inv_transform_th(
+            x, use_rand_proj=False)
         cur_motions_grasp_pose_space, _, _, _ = sample_to_hand_motion(
             grasp_sample, args, model_kwargs, model, gen_eff_len,
-            data.dataset.t2m_dataset.inv_transform)
+            grasp_inv_transform)
+
+        #####################################################
+        # DEBUG: Compare grasp output with GT at key frames
+        #####################################################
+        print("\n" + "="*70)
+        print("[DEBUG] Stage 1 (Grasp) Output vs GT Comparison")
+        print("="*70)
+
+        # Check grasp model dimensions
+        print(f"\n[Grasp Model Info]:")
+        print(f"  grasp_model.njoints: {grasp_model.njoints}")
+        print(f"  grasp_model.nfeats: {grasp_model.nfeats}")
+        print(f"  grasp_sample[0] shape (normalized): {grasp_sample[0].shape}")
+
+        # Get the grasp output in pose space: shape [num_samples, bs, 1, T, D] or similar
+        grasp_output = np.array(cur_motions_grasp_pose_space)[-1]  # Last sample, shape [bs, 1, T, D]
+        grasp_output_tensor = torch.tensor(grasp_output).to(motion_gt_kf.device)
+        print(f"  grasp_output (pose space) shape: {grasp_output_tensor.shape}")
+
+        # GT keyframes: motion_gt_kf shape [bs, 1, D, 2] where 2 = [frame0, frame49]
+        # Grasp output: shape [bs, 1, T, D] where T=50
+        gt_frame0 = motion_gt_kf[:, 0, :, 0]  # [bs, D] - GT frame 0
+        gt_frame49 = motion_gt_kf[:, 0, :, 1]  # [bs, D] - GT frame 49
+
+        # Grasp output frames (need to handle dimension order)
+        # grasp_output shape: [bs, 1, T, D]
+        pred_frame0 = grasp_output_tensor[:, 0, 0, :]  # [bs, D] - Predicted frame 0
+        pred_frame49 = grasp_output_tensor[:, 0, -1, :]  # [bs, D] - Predicted frame 49 (last frame)
+
+        # Determine dimensions
+        hand_dim = min(108, pred_frame0.shape[-1])
+        obj_dim_start = 108
+        obj_dim_end = min(117, pred_frame0.shape[-1])
+
+        # Frame 0 comparison - Hand
+        diff_frame0_hand = (pred_frame0[:, :hand_dim] - gt_frame0[:, :hand_dim]).abs()
+        print(f"\n[Frame 0] Hand Trajectory (0:{hand_dim}):")
+        print(f"  GT frame 0 (first 10 dims): {gt_frame0[0, :10].cpu().numpy()}")
+        print(f"  Pred frame 0 (first 10 dims): {pred_frame0[0, :10].cpu().numpy()}")
+        print(f"  Max diff: {diff_frame0_hand.max().item():.6f}")
+        print(f"  Mean diff: {diff_frame0_hand.mean().item():.6f}")
+
+        # Frame 49 comparison - Hand
+        diff_frame49_hand = (pred_frame49[:, :hand_dim] - gt_frame49[:, :hand_dim]).abs()
+        print(f"\n[Frame 49] Hand Trajectory (0:{hand_dim}):")
+        print(f"  GT frame 49 (first 10 dims): {gt_frame49[0, :10].cpu().numpy()}")
+        print(f"  Pred frame 49 (first 10 dims): {pred_frame49[0, :10].cpu().numpy()}")
+        print(f"  Max diff: {diff_frame49_hand.max().item():.6f}")
+        print(f"  Mean diff: {diff_frame49_hand.mean().item():.6f}")
+
+        # Object position comparison (if grasp model outputs object dims)
+        if pred_frame0.shape[-1] > obj_dim_start:
+            print(f"\n[Frame 0] Object Pose ({obj_dim_start}:{obj_dim_end}):")
+            print(f"  GT frame 0 obj: {gt_frame0[0, obj_dim_start:obj_dim_end].cpu().numpy()}")
+            print(f"  Pred frame 0 obj: {pred_frame0[0, obj_dim_start:obj_dim_end].cpu().numpy()}")
+            diff_frame0_obj = (pred_frame0[:, obj_dim_start:obj_dim_end] - gt_frame0[:, obj_dim_start:obj_dim_end]).abs()
+            print(f"  Max diff: {diff_frame0_obj.max().item():.6f}")
+
+            print(f"\n[Frame 49] Object Pose ({obj_dim_start}:{obj_dim_end}):")
+            print(f"  GT frame 49 obj: {gt_frame49[0, obj_dim_start:obj_dim_end].cpu().numpy()}")
+            print(f"  Pred frame 49 obj: {pred_frame49[0, obj_dim_start:obj_dim_end].cpu().numpy()}")
+            diff_frame49_obj = (pred_frame49[:, obj_dim_start:obj_dim_end] - gt_frame49[:, obj_dim_start:obj_dim_end]).abs()
+            print(f"  Max diff: {diff_frame49_obj.max().item():.6f}")
+
+            # Check all frames for object position drift
+            print(f"\n[Object Position Drift Across All Frames in Stage 1]:")
+            print(f"  GT obj frame 0: {gt_frame0[0, obj_dim_start:obj_dim_end].cpu().numpy()}")
+            print(f"  GT obj frame 49: {gt_frame49[0, obj_dim_start:obj_dim_end].cpu().numpy()}")
+            for frame_idx in [0, 10, 25, 40, 49]:
+                if frame_idx < grasp_output_tensor.shape[2]:
+                    pred_obj = grasp_output_tensor[:, 0, frame_idx, obj_dim_start:obj_dim_end]
+                    print(f"  Pred obj frame {frame_idx}: {pred_obj[0].cpu().numpy()}")
+        else:
+            print(f"\n[Note] Grasp model only outputs {pred_frame0.shape[-1]} dims (no object pose)")
+
+        # Check the inpainting target
+        print(f"\n[Inpainting Target Check]:")
+        print(f"  inpaint_traj_p2p shape: {inpaint_traj_p2p.shape}")
+        print(f"  inpaint_traj_p2p frame 0 (first 10 dims, normalized): {inpaint_traj_p2p[0, :10, 0, 0].cpu().numpy()}")
+        print(f"  inpaint_traj_p2p frame 49 (first 10 dims, normalized): {inpaint_traj_p2p[0, :10, 0, 49].cpu().numpy()}")
+
+        # Check grasp sample before inv_transform (normalized space)
+        print(f"\n[Grasp Sample in Normalized Space (before inv_transform)]:")
+        print(f"  grasp_sample[0] frame 0 (first 10 dims): {grasp_sample[0][0, :10, 0, 0].cpu().numpy()}")
+        print(f"  grasp_sample[0] frame 49 (first 10 dims): {grasp_sample[0][0, :10, 0, 49].cpu().numpy()}")
+        if grasp_sample[0].shape[1] > obj_dim_start:
+            print(f"  grasp_sample[0] frame 0 obj ({obj_dim_start}:{obj_dim_end}): {grasp_sample[0][0, obj_dim_start:obj_dim_end, 0, 0].cpu().numpy()}")
+            print(f"  grasp_sample[0] frame 49 obj ({obj_dim_start}:{obj_dim_end}): {grasp_sample[0][0, obj_dim_start:obj_dim_end, 0, 49].cpu().numpy()}")
+
+        print("="*70 + "\n")
 
         #####################################################
         # Stage 2: Generate full interaction
@@ -470,22 +599,49 @@ def main():
             dtype=torch.bool).to(model_device)
         # Inpaint hand trajectory (0:108) for grasp frames
         model_kwargs['y']['inpainting_mask'][:, :obj_pose_idcs[0], :, :n_frames] = True
+        # Inpaint object pose (108:117) for grasp frames - object should be STATIC during grasp
+        model_kwargs['y']['inpainting_mask'][:, obj_pose_idcs[0]:obj_pose_idcs[1], :, :n_frames] = True
         model_kwargs['y']['inpainted_motion'] = torch.zeros(
             (args.num_samples, data_interaction.dataset.t2m_dataset.mean.shape[0], 1, n_frames_post),
             dtype=torch.float32).to(model_device)
         model_kwargs['y']['do_inpainting'] = args_interaction.inpainting
 
         # Fill in the known grasp trajectory from Stage 1 (hand trajectory only)
-        # Object pose (108-117) is NOT inpainted - the Stage 2 model generates it freely
-        # This matches the original diffh2o approach and avoids discontinuity at frame 49-50
         grasp_traj_tensor = torch.tensor(
             np.array(cur_motions_grasp_pose_space)[-1]).permute(0, 3, 1, 2)[:, :obj_pose_idcs[0], :, -n_frames:].to(model_device)
         model_kwargs['y']['inpainted_motion'][:, :obj_pose_idcs[0], :, :n_frames] = grasp_traj_tensor
-        # Also set object pose from inpaint_motion_p2p (linearly interpolated GT keyframes)
-        # Note: Since inpainting_mask is False for object pose, these values serve as initialization
-        # but the model can modify them during generation
-        model_kwargs['y']['inpainted_motion'][:, obj_pose_idcs[0]:, :, :n_frames] = \
-            inpaint_motion_p2p[:, obj_pose_idcs[0]:, :, :n_frames].to(model_device)
+        # Fill object pose from GT (object should be STATIC during grasp phase)
+        # Use GT frame 0 object pose for all grasp frames
+        gt_obj_pose_frame0 = motion_gt[:, 0, obj_pose_idcs[0]:obj_pose_idcs[1], 0:1]  # [bs, 9, 1]
+        gt_obj_pose_repeated = gt_obj_pose_frame0.expand(-1, -1, n_frames)  # [bs, 9, n_frames]
+        model_kwargs['y']['inpainted_motion'][:, obj_pose_idcs[0]:obj_pose_idcs[1], 0, :n_frames] = gt_obj_pose_repeated
+
+        #####################################################
+        # DEBUG: Stage 2 Inpainting Setup - Object Position
+        #####################################################
+        print("\n" + "="*70)
+        print("[DEBUG] Stage 2 Inpainting Setup")
+        print("="*70)
+        print(f"obj_pose_idcs: {obj_pose_idcs}")  # Should be (108, 117) or similar
+        print(f"inpainting_mask shape: {model_kwargs['y']['inpainting_mask'].shape}")
+        print(f"inpainting_mask[:, :108, :, :] sum (hand): {model_kwargs['y']['inpainting_mask'][:, :obj_pose_idcs[0], :, :].sum().item()}")
+        print(f"inpainting_mask[:, 108:, :, :] sum (object): {model_kwargs['y']['inpainting_mask'][:, obj_pose_idcs[0]:, :, :].sum().item()}")
+
+        # Object pose in GT (pose space)
+        gt_obj_frame0 = motion_gt[:, 0, obj_pose_idcs[0]:obj_pose_idcs[1], 0]  # [bs, 9]
+        gt_obj_frame49 = motion_gt[:, 0, obj_pose_idcs[0]:obj_pose_idcs[1], 49]  # [bs, 9]
+        print(f"\n[GT Object Pose]:")
+        print(f"  Frame 0 (dims 108-117): {gt_obj_frame0[0].cpu().numpy()}")
+        print(f"  Frame 49 (dims 108-117): {gt_obj_frame49[0].cpu().numpy()}")
+
+        # Inpainted object pose (before transform to normalized space)
+        inpaint_obj_frame0 = model_kwargs['y']['inpainted_motion'][:, obj_pose_idcs[0]:, 0, 0]  # [bs, 9]
+        inpaint_obj_frame49 = model_kwargs['y']['inpainted_motion'][:, obj_pose_idcs[0]:, 0, 49]  # [bs, 9]
+        print(f"\n[Inpainted Object Pose (pose space, before normalization)]:")
+        print(f"  Frame 0 (dims 108-117): {inpaint_obj_frame0[0].cpu().numpy()}")
+        print(f"  Frame 49 (dims 108-117): {inpaint_obj_frame49[0].cpu().numpy()}")
+        print("="*70 + "\n")
+
         # Transform the inpainted motion to normalized space (as in original diffh2o)
         model_kwargs['y']['inpainted_motion'] = data_interaction.dataset.t2m_dataset.transform_th(
             model_kwargs['y']['inpainted_motion'].permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
@@ -528,9 +684,28 @@ def main():
             model_kwargs['y']['inpainting_mask'] = torch.zeros(
                 (args.num_samples, data_interaction.dataset.t2m_dataset.mean.shape[0], 1, n_frames_post),
                 dtype=torch.bool).to(model_device)
+            # Inpaint hand trajectory (0:108) for grasp frames
             model_kwargs['y']['inpainting_mask'][:, :obj_pose_idcs[0], :, :n_frames] = True
+            # Inpaint object pose (108:117) for grasp frames - object should be STATIC during grasp
+            model_kwargs['y']['inpainting_mask'][:, obj_pose_idcs[0]:obj_pose_idcs[1], :, :n_frames] = True
             target_s2[:, :n_frames, :, :obj_pose_idcs[0]] = torch.tensor(
                 np.array(cur_motions_grasp_pose_space)[-1]).permute(0, 2, 1, 3)[:, -n_frames:, :, :obj_pose_idcs[0]].to(model_device)
+            # Create fresh inpainted_motion in POSE SPACE for guidance mode
+            # (the previous inpainted_motion was already transformed to normalized space, so we need to start fresh)
+            inpainted_motion_guidance = torch.zeros(
+                (args.num_samples, data_interaction.dataset.t2m_dataset.mean.shape[0], 1, n_frames_post),
+                dtype=torch.float32).to(model_device)
+            # Fill hand trajectory from Stage 1 (pose space)
+            grasp_traj_tensor_guidance = torch.tensor(
+                np.array(cur_motions_grasp_pose_space)[-1]).permute(0, 3, 1, 2)[:, :obj_pose_idcs[0], :, -n_frames:].to(model_device)
+            inpainted_motion_guidance[:, :obj_pose_idcs[0], :, :n_frames] = grasp_traj_tensor_guidance
+            # Fill object pose from GT frame 0 (static during grasp)
+            gt_obj_pose_f0_guidance = motion_gt[:, 0, obj_pose_idcs[0]:obj_pose_idcs[1], 0:1]
+            gt_obj_pose_repeated_guidance = gt_obj_pose_f0_guidance.expand(-1, -1, n_frames)
+            inpainted_motion_guidance[:, obj_pose_idcs[0]:obj_pose_idcs[1], 0, :n_frames] = gt_obj_pose_repeated_guidance
+            # Transform to normalized space
+            model_kwargs['y']['inpainted_motion'] = data_interaction.dataset.t2m_dataset.transform_th(
+                inpainted_motion_guidance.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
 
             target_mask_s2 = model_kwargs['y']['inpainting_mask'].permute(0, 3, 2, 1)
 
@@ -587,13 +762,96 @@ def main():
         for j in range(len(sample)):
             sample[j] = sample[j][:, :, :, :gen_eff_len]
 
+        #####################################################
+        # DEBUG: 2-Stage Sample Output Analysis (Normalized Space)
+        #####################################################
+        print("\n" + "="*70)
+        print("[DEBUG 2-STAGE] Sample Output Analysis (Normalized Space)")
+        print("="*70)
+        print(f"sample[0] shape: {sample[0].shape}")  # [bs, D, 1, T]
+        print(f"sample[0] range: [{sample[0].min().item():.4f}, {sample[0].max().item():.4f}]")
+
+        # Print model_kwargs for comparison
+        print(f"\n[Model kwargs]:")
+        print(f"  do_inpainting: {model_kwargs['y'].get('do_inpainting', 'NOT SET')}")
+        print(f"  inpainted_motion: {'present' if 'inpainted_motion' in model_kwargs['y'] else 'NOT present'}")
+        print(f"  inpainting_mask: {'present' if 'inpainting_mask' in model_kwargs['y'] else 'NOT present'}")
+        print(f"  impute_until: {model_kwargs['y'].get('impute_until', 'NOT SET')}")
+        print(f"  cond_until: {model_kwargs['y'].get('cond_until', 'NOT SET')}")
+
+        # Sample in normalized space at key frames
+        print(f"\n[Normalized Space - Sample at Key Frames]:")
+        for frame_idx in [0, 49, 50, 100, 150, 199]:
+            if frame_idx < sample[0].shape[3]:
+                vals = sample[0][0, :10, 0, frame_idx].cpu().numpy()
+                print(f"  Frame {frame_idx:3d} (dims 0-9): {vals}")
+
+        # Object dims in normalized space
+        obj_dim_start_debug, obj_dim_end_debug = 108, 117
+        print(f"\n[Normalized Space - Object Pose at Key Frames]:")
+        for frame_idx in [0, 49, 50, 100, 150, 199]:
+            if frame_idx < sample[0].shape[3] and sample[0].shape[1] > obj_dim_start_debug:
+                vals = sample[0][0, obj_dim_start_debug:obj_dim_end_debug, 0, frame_idx].cpu().numpy()
+                print(f"  Frame {frame_idx:3d} obj: {vals}")
+        print("="*70 + "\n")
+
         args_interaction.num_dump_step = 1
 
+        # IMPORTANT: Use inv_transform_th (torch version) with explicit use_rand_proj=True
+        # because Stage 2 inpainting targets were transformed with use_rand_proj=True.
+        # The numpy version inv_transform doesn't properly handle torch tensors.
+        interaction_inv_transform = lambda x: data_interaction.dataset.t2m_dataset.inv_transform_th(
+            x, use_rand_proj=True)
         cur_motions_pose_space, _, cur_lengths, cur_texts = sample_to_hand_motion(
             sample, args_interaction, model_kwargs, model, gen_eff_len,
-            data_interaction.dataset.t2m_dataset.inv_transform)
+            interaction_inv_transform)
 
         cur_motions_pose_space = np.array(cur_motions_pose_space)[0]
+
+        #####################################################
+        # DEBUG: 2-Stage Pose Space Output Analysis
+        #####################################################
+        print("\n" + "="*70)
+        print("[DEBUG 2-STAGE] Pose Space Output Analysis")
+        print("="*70)
+        print(f"cur_motions_pose_space shape: {cur_motions_pose_space.shape}")  # [bs, 1, T, D]
+
+        # Compare with GT at key frames (same format as 1-stage)
+        print(f"\n[Pose Space vs GT - Hand Trajectory]:")
+        for frame_idx in [0, 49, 50, 100, 150, 199]:
+            if frame_idx < cur_motions_pose_space.shape[2] and frame_idx < motion_gt.shape[3]:
+                gt_hand = motion_gt[0, 0, :10, frame_idx].cpu().numpy()
+                pred_hand = cur_motions_pose_space[0, 0, frame_idx, :10]
+                diff = np.abs(pred_hand - gt_hand).max()
+                print(f"  Frame {frame_idx:3d}:")
+                print(f"    GT   (dims 0-9): {gt_hand}")
+                print(f"    Pred (dims 0-9): {pred_hand}")
+                print(f"    Max diff: {diff:.6f}")
+
+        # Object pose comparison (same format as 1-stage)
+        s2_obj_start = 108
+        s2_obj_end = 117
+        print(f"\n[Pose Space vs GT - Object Pose]:")
+        for frame_idx in [0, 49, 50, 100, 150, 199]:
+            if frame_idx < cur_motions_pose_space.shape[2] and frame_idx < motion_gt.shape[3]:
+                gt_obj = motion_gt[0, 0, s2_obj_start:s2_obj_end, frame_idx].cpu().numpy()
+                pred_obj = cur_motions_pose_space[0, 0, frame_idx, s2_obj_start:s2_obj_end]
+                diff = np.abs(pred_obj - gt_obj).max()
+                print(f"  Frame {frame_idx:3d}:")
+                print(f"    GT obj:   {gt_obj}")
+                print(f"    Pred obj: {pred_obj}")
+                print(f"    Max diff: {diff:.6f}")
+
+        # Check inpainting mask for Stage 2
+        print(f"\n[Stage 2 Inpainting Mask Analysis]:")
+        inpaint_mask = model_kwargs['y']['inpainting_mask']
+        print(f"  Total mask shape: {inpaint_mask.shape}")
+        print(f"  Hand mask (0:108) frames 0-49 sum: {inpaint_mask[:, :s2_obj_start, :, :n_frames].sum().item()}")
+        print(f"  Object mask (108:117) frames 0-49 sum: {inpaint_mask[:, s2_obj_start:, :, :n_frames].sum().item()}")
+        print(f"  Hand mask (0:108) frames 50-199 sum: {inpaint_mask[:, :s2_obj_start, :, n_frames:].sum().item()}")
+        print(f"  Object mask (108:117) frames 50-199 sum: {inpaint_mask[:, s2_obj_start:, :, n_frames:].sum().item()}")
+
+        print("="*70 + "\n")
 
         # Note: Removed postprocessing that forced object pose to be static for grasp frames.
         # The original diffh2o approach uses linearly interpolated object pose from GT keyframes

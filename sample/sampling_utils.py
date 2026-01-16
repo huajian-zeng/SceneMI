@@ -540,6 +540,23 @@ def save_results(
         'od': overall_diversity,
     }
 
+    # Add sampling configuration parameters
+    is_flow_matching = getattr(args, 'use_flow_matching', False)
+    cond_until, impute_until_grasp, impute_until_interaction = get_conditioning_thresholds(
+        is_flow_matching, getattr(args, 'dataset', 'grab'))
+    results['config'] = {
+        'guidance': getattr(args, 'guidance', False),
+        'inpainting': getattr(args, 'inpainting', False),
+        'classifier_scale': getattr(args, 'classifier_scale', 10.0),
+        'use_flow_matching': is_flow_matching,
+        'cond_until': cond_until,
+        'impute_until_grasp': impute_until_grasp,
+        'impute_until_interaction': impute_until_interaction,
+        'num_sampling_steps': getattr(args, 'num_sampling_steps', 50),
+        'use_initial_pos': getattr(args, 'use_initial_pos', False),
+        'use_grasp_condition': getattr(args, 'use_grasp_condition', False),
+    }
+
     # Add inference time metrics
     if inference_times:
         results['inference_times'] = inference_times
@@ -575,7 +592,19 @@ def save_results(
 
     # Save scores (with metadata)
     with open(npy_path.replace('.npy', '_scores.txt'), 'w') as fw:
-        fw.write("# Metrics Summary\n")
+        # Write sampling config first
+        fw.write("# Sampling Configuration\n")
+        fw.write(f"guidance: {results['config']['guidance']}\n")
+        fw.write(f"inpainting: {results['config']['inpainting']}\n")
+        fw.write(f"classifier_scale: {results['config']['classifier_scale']}\n")
+        fw.write(f"use_flow_matching: {results['config']['use_flow_matching']}\n")
+        fw.write(f"cond_until: {results['config']['cond_until']}\n")
+        fw.write(f"impute_until_grasp: {results['config']['impute_until_grasp']}\n")
+        fw.write(f"impute_until_interaction: {results['config']['impute_until_interaction']}\n")
+        fw.write(f"num_sampling_steps: {results['config']['num_sampling_steps']}\n")
+        fw.write(f"use_initial_pos: {results['config']['use_initial_pos']}\n")
+        fw.write(f"use_grasp_condition: {results['config']['use_grasp_condition']}\n")
+        fw.write("\n# Metrics Summary\n")
         fw.write("# Arrow: v = lower is better, ^ = higher is better\n\n")
         for key, value in mean_values.items():
             if key in METRICS_INFO:
@@ -587,6 +616,19 @@ def save_results(
                 fw.write(f'{key}: {value}\n')
 
     # Print metrics summary
+    print("\n" + "=" * 60)
+    print("SAMPLING CONFIGURATION")
+    print("=" * 60)
+    print(f"guidance: {results['config']['guidance']}")
+    print(f"inpainting: {results['config']['inpainting']}")
+    print(f"classifier_scale: {results['config']['classifier_scale']}")
+    print(f"use_flow_matching: {results['config']['use_flow_matching']}")
+    print(f"cond_until: {results['config']['cond_until']}")
+    print(f"impute_until_grasp: {results['config']['impute_until_grasp']}")
+    print(f"impute_until_interaction: {results['config']['impute_until_interaction']}")
+    print(f"num_sampling_steps: {results['config']['num_sampling_steps']}")
+    print(f"use_initial_pos: {results['config']['use_initial_pos']}")
+    print(f"use_grasp_condition: {results['config']['use_grasp_condition']}")
     print("\n" + "=" * 60)
     print("METRICS SUMMARY")
     print("Arrow: v = lower is better, ^ = higher is better")

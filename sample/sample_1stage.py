@@ -205,17 +205,15 @@ def main():
             model_kwargs['y']['target'] = target
             model_kwargs['y']['target_mask'] = target_mask
 
-            # Set grasp_trajectory for models trained with use_grasp_condition=True
-            # Extract grasp trajectory from GT motion (first 50 frames, hand features only)
+            # Set grasp_pose for models trained with use_grasp_condition=True
+            # Model expects grasp_pose = last frame of grasp phase (frame 49)
+            # This matches 2-stage behavior where grasp_pose = Stage 1 last frame
             if getattr(args, 'use_grasp_condition', False):
-                n_grasp_frames = 50
                 grasp_feature_dim = getattr(args, 'grasp_feature_dim', 108)
-                # motion_gt shape: [bs, 1, D, T] -> extract [bs, grasp_feature_dim, n_grasp_frames]
-                grasp_traj = motion_gt[:, 0, :grasp_feature_dim, :n_grasp_frames]
-                # Permute to [bs, n_grasp_frames, grasp_feature_dim] for model input
-                grasp_traj = grasp_traj.permute(0, 2, 1).to(model_device)
-                model_kwargs['y']['grasp_trajectory'] = grasp_traj
-                print(f"[Grasp Conditioning] Using GT grasp trajectory shape: {grasp_traj.shape}")
+                # motion_gt shape: [bs, 1, D, T] -> extract frame 49 [bs, grasp_feature_dim]
+                grasp_pose = motion_gt[:, 0, :grasp_feature_dim, 49].to(model_device)  # GT frame 49
+                model_kwargs['y']['grasp_pose'] = grasp_pose
+                print(f"[Grasp Conditioning] Using GT grasp_pose (frame 49) shape: {grasp_pose.shape}")
 
         # Save args
         save_args(args, out_path)
@@ -327,6 +325,39 @@ def main():
             for j in range(len(sample)):
                 sample[j] = sample[j][:, :, :, :gen_eff_len]
 
+            #####################################################
+            # DEBUG: 1-Stage Sample Output Analysis
+            #####################################################
+            print("\n" + "="*70)
+            print("[DEBUG 1-STAGE] Sample Output Analysis")
+            print("="*70)
+            print(f"sample[0] shape: {sample[0].shape}")  # [bs, D, 1, T]
+            print(f"sample[0] range: [{sample[0].min().item():.4f}, {sample[0].max().item():.4f}]")
+
+            # Print model_kwargs for comparison
+            print(f"\n[Model kwargs]:")
+            print(f"  do_inpainting: {model_kwargs['y'].get('do_inpainting', 'NOT SET')}")
+            print(f"  inpainted_motion: {'present' if 'inpainted_motion' in model_kwargs['y'] else 'NOT present'}")
+            print(f"  inpainting_mask: {'present' if 'inpainting_mask' in model_kwargs['y'] else 'NOT present'}")
+            print(f"  impute_until: {model_kwargs['y'].get('impute_until', 'NOT SET')}")
+            print(f"  cond_until: {model_kwargs['y'].get('cond_until', 'NOT SET')}")
+
+            # Sample in normalized space at key frames
+            print(f"\n[Normalized Space - Sample at Key Frames]:")
+            for frame_idx in [0, 49, 50, 100, 150, 199]:
+                if frame_idx < sample[0].shape[3]:
+                    vals = sample[0][0, :10, 0, frame_idx].cpu().numpy()
+                    print(f"  Frame {frame_idx:3d} (dims 0-9): {vals}")
+
+            # Object dims in normalized space
+            obj_start, obj_end = 108, 117
+            print(f"\n[Normalized Space - Object Pose at Key Frames]:")
+            for frame_idx in [0, 49, 50, 100, 150, 199]:
+                if frame_idx < sample[0].shape[3] and sample[0].shape[1] > obj_start:
+                    vals = sample[0][0, obj_start:obj_end, 0, frame_idx].cpu().numpy()
+                    print(f"  Frame {frame_idx:3d} obj: {vals}")
+            print("="*70 + "\n")
+
             num_dump_step = 1
             args.num_dump_step = num_dump_step
 
@@ -336,6 +367,40 @@ def main():
                 data.dataset.t2m_dataset.inv_transform)
 
             cur_motions_pose_space = np.array(cur_motions_pose_space)[0]
+
+            #####################################################
+            # DEBUG: 1-Stage Pose Space Output Analysis
+            #####################################################
+            print("\n" + "="*70)
+            print("[DEBUG 1-STAGE] Pose Space Output Analysis")
+            print("="*70)
+            print(f"cur_motions_pose_space shape: {cur_motions_pose_space.shape}")  # [bs, 1, T, D]
+
+            # Compare with GT at key frames
+            print(f"\n[Pose Space vs GT - Hand Trajectory]:")
+            for frame_idx in [0, 49, 50, 100, 150, 199]:
+                if frame_idx < cur_motions_pose_space.shape[2] and frame_idx < motion_gt.shape[3]:
+                    gt_hand = motion_gt[0, 0, :10, frame_idx].cpu().numpy()
+                    pred_hand = cur_motions_pose_space[0, 0, frame_idx, :10]
+                    diff = np.abs(pred_hand - gt_hand).max()
+                    print(f"  Frame {frame_idx:3d}:")
+                    print(f"    GT   (dims 0-9): {gt_hand}")
+                    print(f"    Pred (dims 0-9): {pred_hand}")
+                    print(f"    Max diff: {diff:.6f}")
+
+            # Object pose comparison
+            obj_start, obj_end = 108, 117
+            print(f"\n[Pose Space vs GT - Object Pose]:")
+            for frame_idx in [0, 49, 50, 100, 150, 199]:
+                if frame_idx < cur_motions_pose_space.shape[2] and frame_idx < motion_gt.shape[3]:
+                    gt_obj = motion_gt[0, 0, obj_start:obj_end, frame_idx].cpu().numpy()
+                    pred_obj = cur_motions_pose_space[0, 0, frame_idx, obj_start:obj_end]
+                    diff = np.abs(pred_obj - gt_obj).max()
+                    print(f"  Frame {frame_idx:3d}:")
+                    print(f"    GT obj:   {gt_obj}")
+                    print(f"    Pred obj: {pred_obj}")
+                    print(f"    Max diff: {diff:.6f}")
+            print("="*70 + "\n")
 
             # Postprocess motion
             cur_motions_pose_space = postprocess_motion(cur_motions_pose_space)

@@ -29,6 +29,17 @@ def get_grasp_references(gt_motions, sampled_keyframes, dataset, dataset_post=No
     batch_size = gt_motions.shape[0]
     data_device = gt_motions.device
 
+    # DEBUG: Input info
+    print(f"\n{'='*60}")
+    print(f"[DEBUG get_grasp_references] INPUT")
+    print(f"  gt_motions shape: {gt_motions.shape}")
+    print(f"  gt_motions range: [{gt_motions.min().item():.4f}, {gt_motions.max().item():.4f}]")
+    print(f"  gt_motions[0, 0, :10, 0] (first 10 dims, frame 0): {gt_motions[0, 0, :10, 0].cpu().numpy()}")
+    print(f"  sampled_keyframes: {sampled_keyframes}")
+    print(f"  feat_dim_traj: {feat_dim_traj}, feat_dim_motion: {feat_dim_motion}")
+    print(f"  dataset.t2m_dataset.use_rand_proj: {dataset.t2m_dataset.use_rand_proj}")
+    print(f"{'='*60}")
+
     target = torch.zeros([batch_size, max_len, 1, feat_dim_traj], device=data_device)
     target_mask = torch.zeros_like(target, dtype=torch.bool)
 
@@ -86,6 +97,45 @@ def get_grasp_references(gt_motions, sampled_keyframes, dataset, dataset_post=No
     inpaint_motion_points[:, traj_only_idcs, :, :] = inpaint_traj_points[:, :, :, :]
     inpaint_mask[:, traj_only_idcs, :, :] = inpaint_traj_mask[:, :, :, :]
     inpaint_mask_points[:, traj_only_idcs, :, :] = inpaint_traj_mask_points[:, :, :, :]
+
+    # Also fill object pose dims (108-117) if present in gt_motions
+    # Object pose should be interpolated between keyframes just like hand trajectory
+    if feat_dim_motion > feat_dim_traj and gt_motions.shape[2] > feat_dim_traj:
+        obj_dim_start = feat_dim_traj  # 108
+        obj_dim_end = min(feat_dim_motion, gt_motions.shape[2])  # 117
+        obj_idcs = np.arange(obj_dim_start, obj_dim_end)
+
+        for idx in range(batch_size):
+            # Get object pose at keyframes
+            obj_positions = gt_motions[idx, 0, obj_dim_start:obj_dim_end, :].permute(1, 0)  # [num_kf, obj_dims]
+            cur_obj_pos = obj_positions[0]
+            last_kframe = 0
+
+            for kframe_id, kframe_t in enumerate(sampled_keyframes):
+                diff = kframe_t - last_kframe
+                obj_pos = obj_positions[kframe_id]
+
+                # Interpolate object pose between keyframes
+                for i in range(diff):
+                    interp_obj = cur_obj_pos + (obj_pos - cur_obj_pos) * i / diff
+                    inpaint_motion[idx, obj_idcs, 0, last_kframe + i] = interp_obj
+                    inpaint_mask[idx, obj_idcs, 0, last_kframe + i] = True
+
+                # Set keyframe values
+                inpaint_motion_points[idx, obj_idcs, 0, kframe_t] = obj_pos
+                inpaint_mask_points[idx, obj_idcs, 0, kframe_t] = True
+
+                cur_obj_pos = obj_pos
+                last_kframe = kframe_t
+
+                # Handle last keyframe
+                if kframe_id == len(sampled_keyframes) - 1:
+                    inpaint_motion[idx, obj_idcs, 0, kframe_t] = obj_pos
+                    inpaint_mask[idx, obj_idcs, 0, kframe_t] = True
+
+        print(f"[DEBUG get_grasp_references] Filled object pose dims {obj_dim_start}:{obj_dim_end}")
+        print(f"  Object pose frame 0: {inpaint_motion[0, obj_dim_start:obj_dim_end, 0, 0].cpu().numpy()}")
+        print(f"  Object pose frame 49: {inpaint_motion[0, obj_dim_start:obj_dim_end, 0, 49].cpu().numpy()}")
 
     # Transform to normalized space
     inpaint_traj = dataset.t2m_dataset.transform_th(

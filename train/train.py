@@ -198,6 +198,13 @@ def main():
     # Set data transform function for diffusion (needed for HOT3D and other datasets)
     diffusion.data_inv_transform_fn = data.dataset.t2m_dataset.inv_transform_th
 
+    # Print model architecture
+    print("\n" + "="*80)
+    print("MODEL ARCHITECTURE")
+    print("="*80)
+    print(model)
+    print("="*80 + "\n")
+
     # Count parameters (excluding frozen CLIP if available)
     if hasattr(model, 'parameters_wo_clip'):
         total_params = sum(p.numel() for p in model.parameters_wo_clip())

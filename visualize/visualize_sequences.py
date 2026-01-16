@@ -152,8 +152,16 @@ def render_sequence(
     count = 0
     sample_text_mapping = {}  # Mapping from sample index to text
 
+    import time
+    total_sequences = (range_max - range_min)
+    print(f"\n[DEBUG VIS] Starting visualization of {total_sequences} sequences")
+    print(f"[DEBUG VIS] num_reps={num_reps}, range_min={range_min}, range_max={range_max}")
+    print(f"[DEBUG VIS] save_video={save_video}, vis_gt={vis_gt}, dataset={dataset}")
+    vis_start_time = time.time()
+
     for rep in range(num_reps):
         for i in range(range_min // num_reps, range_max // num_reps):
+            seq_start_time = time.time()
             # Get sequence name from results file (same for both generated and GT)
             seq_name = feature_vec_in.item()['data_id'][i]
             # For HOT3D and EgoDex, seq_name is the same as seq_id (no mapping needed)
@@ -185,6 +193,9 @@ def render_sequence(
                 intent_name = seq_name.split('_')[2]
 
             data = [[seq_id, sbj_id, obj_name, intent_name]]
+
+            print(f"\n[DEBUG VIS] Processing sequence {count+1}/{total_sequences}: {seq_name}")
+            print(f"[DEBUG VIS]   obj_name={obj_name}, sbj_id={sbj_id}")
 
             # Load hand templates based on dataset
             if dataset in ['hot3d', 'egodex']:
@@ -267,6 +278,8 @@ def render_sequence(
                 feature_vec = feature_vec[:pre_grasp_len]
 
             # Load object mesh based on dataset
+            print(f"[DEBUG VIS]   Loading object mesh for {obj_name}...")
+            mesh_load_start = time.time()
             if dataset == 'hot3d':
                 if obj_name in HOT3D_OBJECT_MESH_UID:
                     mesh_uid = HOT3D_OBJECT_MESH_UID[obj_name]
@@ -288,6 +301,8 @@ def render_sequence(
                     + obj_name
                     + ".ply"
                 )
+            mesh_load_time = time.time() - mesh_load_start
+            print(f"[DEBUG VIS]   Mesh loaded in {mesh_load_time:.2f}s ({obj_mesh.vertices.shape[0]} vertices)")
 
             # Get object pose
             obj_verts = obj_mesh.vertices.copy()
@@ -363,14 +378,19 @@ def render_sequence(
 
             # Create object sequences
             # Apply rotation: vertices @ R^T (same as visualize_grab_representation.py)
+            print(f"[DEBUG VIS]   Transforming object vertices ({obj_verts.shape[0]} frames x {obj_verts.shape[1]} verts)...")
+            transform_start = time.time()
             obj_verts = np.matmul(obj_verts, obj_rot.transpose(0, 2, 1))
             obj_verts += feature_vec[:, np.newaxis, -9:-6]
+            print(f"[DEBUG VIS]   Object transform done in {time.time() - transform_start:.2f}s")
 
             if not save_video:
                 obj_verts[..., 0] += count * 2.0
                 obj_verts[..., 1] += rep * 2.0
 
             # Make hands watertight for nicer visualization
+            print(f"[DEBUG VIS]   Making hands watertight...")
+            wt_start = time.time()
             (
                 verts_hand_l,
                 verts_hand_r,
@@ -379,8 +399,11 @@ def render_sequence(
             ) = make_mano_sequence_wt(
                 seq_l.vertices, seq_r.vertices, seq_l.faces, seq_r.faces
             )
+            print(f"[DEBUG VIS]   Watertight done in {time.time() - wt_start:.2f}s")
 
             ### Collect Meshes to render
+            print(f"[DEBUG VIS]   Creating mesh objects...")
+            mesh_create_start = time.time()
             mesh_frame = Meshes(
                 obj_verts, obj_mesh.faces, z_up=True, color=obj_mesh_color
             )
@@ -391,9 +414,13 @@ def render_sequence(
             seq_r_mesh = Meshes(
                 verts_hand_r, faces_hand_r, z_up=True, color=hand_r_mesh_color
             )
+            print(f"[DEBUG VIS]   Mesh objects created in {time.time() - mesh_create_start:.2f}s")
 
             ### Add object and hand meshes to the scene
+            print(f"[DEBUG VIS]   Adding meshes to scene...")
+            scene_add_start = time.time()
             v.scene.add(mesh_frame, seq_l_mesh, seq_r_mesh)
+            print(f"[DEBUG VIS]   Meshes added to scene in {time.time() - scene_add_start:.2f}s")
 
             ### Visualization of grasp keyframes
             if keyframe_vis:
@@ -515,11 +542,17 @@ def render_sequence(
 
 
             if save_video:
+                print(f"[DEBUG VIS]   Running viewer to render frames...")
+                render_start = time.time()
                 v.run()
+                render_time = time.time() - render_start
+                print(f"[DEBUG VIS]   Rendering done in {render_time:.2f}s")
                 # Add _gt suffix for ground truth visualization
                 gt_suffix = "_gt" if vis_gt else ""
                 video_folder = "/ours_videos" + gt_suffix + "/"
                 video_name = str(count).zfill(4) + gt_suffix + ".mp4"
+                print(f"[DEBUG VIS]   Saving video: {video_name}")
+                video_save_start = time.time()
                 v.save_video(
                     video_dir="/".join(pose_data_path.split("/")[:-1])
                     + video_folder
@@ -531,6 +564,8 @@ def render_sequence(
                     quality="high",
                     output_fps=30,
                 )
+                video_save_time = time.time() - video_save_start
+                print(f"[DEBUG VIS]   Video saved in {video_save_time:.2f}s")
 
                 # Record sample to text mapping
                 sample_idx = rep * (range_max - range_min) // num_reps + i
@@ -546,6 +581,12 @@ def render_sequence(
                         v.scene.remove(node)
             ### Count the actual number of sequences (if some are skipped)
             count += 1
+            seq_time = time.time() - seq_start_time
+            elapsed = time.time() - vis_start_time
+            avg_time = elapsed / count if count > 0 else 0
+            remaining = avg_time * (total_sequences - count)
+            print(f"[DEBUG VIS] Sequence {count}/{total_sequences} done in {seq_time:.2f}s "
+                  f"(avg: {avg_time:.2f}s/seq, ETA: {remaining/60:.1f}min)")
 
     # Save sample to text mapping as JSON
     if save_video and sample_text_mapping:
@@ -566,23 +607,28 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Script with command line arguments")
 
     parser.add_argument(
-        "--file_path", type=str, required=True, help="The file path argument"
+        "--folder_path", type=str, required=True, help="Folder path containing results_test_objects_unseen.npy"
     )
     parser.add_argument("--is_pca", action="store_true", default=True, help="If PCA representation is used for the pose representation")
     parser.add_argument("--pre_grasp", action="store_true", default=False, help="If only the pre-grasp pose is used for the visualization")
     parser.add_argument("--kf_vis", action="store_true", default=False, help="If the keyframes should be visualized")
     parser.add_argument("--vis_gt", action="store_true", default=False, help="If the GT poses should be visualized")
-    parser.add_argument("--save_video", action="store_true", default=False, help="If a video should be saved instead of rendering in interactive mode")
+    parser.add_argument("--save_video", action="store_true", default=True, help="If a video should be saved instead of rendering in interactive mode")
     parser.add_argument("--num_reps", default=1, type=int, help="If multiple samples were generated for the same text prompt.")
     parser.add_argument("--range_min", default=0, type=int, help="The index of the first sequence to be visualized")
     parser.add_argument("--range_max", default=1000, type=int, help="The index of the last sequence to be visualized")
-    parser.add_argument("--resolution", default="high", type=str, help="The resolution of the visualization. Either 'high', 'medium', or 'low'")
+    parser.add_argument("--resolution", default="low", type=str, help="The resolution of the visualization. Either 'high', 'medium', or 'low'")
     parser.add_argument("--dataset", default="grab", type=str, choices=["grab", "hot3d", "egodex"], help="Dataset type: 'grab', 'hot3d', or 'egodex'")
 
     args = parser.parse_args()
 
+    # Construct full file path from folder path
+    file_path = os.path.join(args.folder_path, "results_test_objects_unseen.npy")
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(f"Results file not found: {file_path}")
+
     render_sequence(
-        args.file_path,
+        file_path,
         args.kf_vis,
         args.pre_grasp,
         args.save_video,

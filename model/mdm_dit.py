@@ -56,7 +56,7 @@ class DiTBlockConcat(nn.Module):
                 src_mask: Optional[Tensor] = None,
                 src_key_padding_mask: Optional[Tensor] = None):
         """
-        Args: 
+        Args:
             src: [t, bs, d_model]
             c: [1, bs, d_model]
         """
@@ -126,7 +126,7 @@ class DiTBlockConcatV2(nn.Module):
                 src_mask: Optional[Tensor] = None,
                 src_key_padding_mask: Optional[Tensor] = None):
         """
-        Args: 
+        Args:
             src: [t, bs, d_model]
             c: [1, bs, d_model]
         """
@@ -195,7 +195,7 @@ class DiTBlockPostNorm(nn.Module):
                 src_key_padding_mask: Optional[Tensor] = None,
                 **kwargs):
         """
-        Args: 
+        Args:
             src: [t, bs, d_model]
             c: [1, bs, d_model]
         """
@@ -255,7 +255,7 @@ class DiTBlockPreNorm(nn.Module):
                 src_key_padding_mask: Optional[Tensor] = None,
                 **kwargs):
         """
-        Args: 
+        Args:
             src: [t, bs, d_model]
             c: [1, bs, d_model]
         """
@@ -279,7 +279,7 @@ class DiTBlockPreNorm(nn.Module):
 class DiTBlockPreNormWithCrossAttn(nn.Module):
     """
     A DiT block with adaptive layer norm zero (adaLN-Zero) conditioning
-    and optional cross-attention for scene conditioning.
+    and optional cross-attention for text/scene conditioning.
     """
     def __init__(self,
                  d_model,
@@ -390,7 +390,7 @@ class InitialPosEncoder(nn.Module):
     Takes the first frame of the motion sequence and projects it to an embedding.
     Used for anchoring generated trajectories to a specific starting pose.
     """
-    def __init__(self, input_dim: int = 117, embed_dim: int = 128):
+    def __init__(self, input_dim: int = 117, embed_dim: int = 512):
         super().__init__()
         self.input_dim = input_dim
         self.embed_dim = embed_dim
@@ -767,7 +767,11 @@ def _get_clones(module, N):
 
 class MDM_DiT(nn.Module):
     """
-    DiT-style MDM that improves time condition.
+    DiT-style MDM with:
+    - Text conditioning via cross-attention (from old version)
+    - Scene conditioning via Perceiver + cross-attention (from new version)
+    - Grasp conditioning via AdaLN with last frame (from new version)
+    - Global scene conditioning via ViT + AdaLN (from new version)
     """
     def __init__(self,
                  modeltype,
@@ -802,7 +806,7 @@ class MDM_DiT(nn.Module):
                  use_initial_pos=False,
                  initial_pos_dim=117,
                  pos_embed_dim=512,
-                 # Scene cross-attention condition
+                 # Scene cross-attention condition (with Perceiver from new version)
                  use_scene_local=False,
                  scene_feature_dim=771,  # 3 (xyz) + 768 (langfeat) for HOT3D
                  cross_attn_layers="all",
@@ -812,10 +816,13 @@ class MDM_DiT(nn.Module):
                  perceiver_num_latents=64,  # K: number of compressed tokens
                  perceiver_num_layers=2,  # Depth of perceiver
                  perceiver_num_heads=8,  # Attention heads in perceiver
-                 # Grasp conditioning (AdaLN injection with last frame)
+                 # Object BPS encoding (AdaLN injection, from DiffH2O)
+                 obj_enc=True,  # Always enabled by default (like mdm_unet)
+                 obj_enc_dim=3072,  # BPS encoding dim (1024 basis points * 3)
+                 # Grasp conditioning (AdaLN injection with last frame, from new version)
                  use_grasp_condition=False,
                  grasp_feature_dim=108,  # grasp pose dim (hand trajectory, excluding object)
-                 # Global scene conditioning (ViT on occupancy map, SceneMI style)
+                 # Global scene conditioning (ViT on occupancy map, SceneMI style, from new version)
                  use_scene_global=False,
                  scene_size=48,  # occupancy map spatial resolution
                  scene_channels=24,  # occupancy map height channels
@@ -843,7 +850,7 @@ class MDM_DiT(nn.Module):
         self.initial_pos_dim = initial_pos_dim
         self.pos_embed_dim = pos_embed_dim
 
-        # Scene conditioning (cross-attention only)
+        # Scene conditioning (cross-attention with optional Perceiver)
         self.use_scene_local = use_scene_local
         self.scene_feature_dim = scene_feature_dim
         self.cross_attn_layers = cross_attn_layers
@@ -854,6 +861,10 @@ class MDM_DiT(nn.Module):
         self.perceiver_num_latents = perceiver_num_latents
         self.perceiver_num_layers = perceiver_num_layers
         self.perceiver_num_heads = perceiver_num_heads
+
+        # Object BPS encoding (AdaLN injection, from DiffH2O)
+        self.obj_enc = obj_enc
+        self.obj_enc_dim = obj_enc_dim
 
         # Grasp conditioning (AdaLN injection with last frame)
         self.use_grasp_condition = use_grasp_condition
@@ -915,19 +926,27 @@ class MDM_DiT(nn.Module):
 
         scale_only = 'scale' in self.arch
 
-        # Determine which layers should have cross-attention (for scene only)
-        # Note: grasp_condition now uses AdaLN injection instead of cross-attention
-        self.use_cross_attention = self.use_scene_local
+        # Determine which layers should have cross-attention
+        # Cross-attention is used for: text (always), scene (if enabled)
+        self.use_text_cross_attention = 'text' in kargs.get('cond_mode', 'no_cond')
+        self.use_cross_attention = self.use_text_cross_attention or self.use_scene_local
         if self.use_cross_attention:
             cross_attn_layer_indices = get_cross_attn_layer_indices(
                 self.cross_attn_layers, self.num_layers)
-            print(f"Cross-attention (scene) enabled on layers: {cross_attn_layer_indices}")
+            cond_types = []
+            if self.use_text_cross_attention:
+                cond_types.append("text")
+            if self.use_scene_local:
+                cond_types.append("scene")
+            print(f"Cross-attention ({'+'.join(cond_types)}) enabled on layers: {cross_attn_layer_indices}")
         else:
             cross_attn_layer_indices = []
 
         if self.arch.startswith('dit_prenorm'):
             print("DiT prenorm")
             if self.use_cross_attention:
+                print(f"  -> Cross-attention enabled for: text={self.use_text_cross_attention}, "
+                      f"scene={self.use_scene_local}")
                 # Create layers individually with cross-attention on selected layers
                 encoder_layers = []
                 for i in range(self.num_layers):
@@ -952,6 +971,9 @@ class MDM_DiT(nn.Module):
             use_skip_connection = False
         elif self.arch.startswith('dit_postnorm'):
             print("DiT postnorm")
+            if self.use_cross_attention:
+                print("WARNING: dit_postnorm does not support cross-attention. "
+                      "Text/scene conditions will be IGNORED.")
             seqTransEncoderLayer = DiTBlockPostNorm(
                 d_model=self.latent_dim,
                 nhead=self.num_heads,
@@ -1037,11 +1059,73 @@ class MDM_DiT(nn.Module):
         self.embed_timestep = TimestepEmbedder(self.latent_dim,
                                                self.sequence_pos_encoder)
 
+        # ============================================================
+        # AdaLN conditions: timestep + initial_pos + grasp_pose + scene_global
+        # These are concatenated and projected for DiT modulation
+        # ============================================================
+        adaln_cond_dim = self.latent_dim  # Base: timestep embedding
+
+        # Initial position encoder (for AdaLN)
+        if self.use_initial_pos:
+            self.embed_initial_pos = InitialPosEncoder(
+                input_dim=self.initial_pos_dim,
+                embed_dim=self.pos_embed_dim
+            )
+            adaln_cond_dim += self.pos_embed_dim
+            print(f'[AdaLN] EMBED INITIAL POS (dim={self.initial_pos_dim} -> {self.pos_embed_dim})')
+
+        # Object BPS encoder (AdaLN injection, from DiffH2O)
+        if self.obj_enc:
+            self.embed_object = nn.Linear(self.obj_enc_dim, self.latent_dim)
+            adaln_cond_dim += self.latent_dim
+            print(f'[AdaLN] EMBED OBJECT BPS (dim={self.obj_enc_dim} -> {self.latent_dim})')
+
+        # Grasp pose encoder (AdaLN injection with last frame, from new version)
+        if self.use_grasp_condition:
+            self.embed_grasp_pose = GraspPoseEncoder(
+                input_dim=self.grasp_feature_dim,
+                embed_dim=self.latent_dim,
+            )
+            adaln_cond_dim += self.latent_dim
+            print(f'[AdaLN] EMBED GRASP POSE (dim={self.grasp_feature_dim} -> {self.latent_dim})')
+
+        # Global scene encoder (ViT on occupancy map, AdaLN injection, from new version)
+        if self.use_scene_global:
+            self.embed_scene_global = GlobalSceneEncoder(
+                scene_size=self.scene_size,
+                scene_channels=self.scene_channels,
+                embed_dim=self.latent_dim,
+                vit_dim=self.vit_dim,
+                vit_depth=self.vit_depth,
+                vit_heads=self.vit_heads,
+                vit_mlp_dim=self.vit_mlp_dim,
+                dropout=self.dropout,
+            )
+            adaln_cond_dim += self.latent_dim
+            print(f'[AdaLN] EMBED SCENE GLOBAL (ViT: {self.scene_size}x{self.scene_size}x{self.scene_channels} -> {self.latent_dim})')
+
+        # AdaLN condition projection: concatenated global conditions -> latent_dim
+        self.adaln_cond_proj = nn.Sequential(
+            nn.Linear(adaln_cond_dim, self.latent_dim),
+            nn.SiLU(),
+            nn.Linear(self.latent_dim, self.latent_dim),
+        )
+        print(f'[AdaLN] COND PROJ (dim={adaln_cond_dim} -> {self.latent_dim})')
+
+        # ============================================================
+        # Cross-attention conditions: text + scene_local
+        # These are projected to tokens for cross-attention
+        # ============================================================
         if self.cond_mode != 'no_cond':
             if 'text' in self.cond_mode:
-                # Use text_feature_dim based on encoder type
-                self.embed_text = nn.Linear(self.text_feature_dim, self.latent_dim)
-                print(f'EMBED TEXT ({self.text_encoder_type}, dim={self.text_feature_dim})')
+                # Text token encoder for cross-attention (from old version)
+                # Projects text embedding to latent_dim tokens
+                self.text_token_encoder = nn.Sequential(
+                    nn.Linear(self.text_feature_dim, self.latent_dim),
+                    nn.LayerNorm(self.latent_dim),
+                    nn.GELU(),
+                )
+                print(f'[CrossAttn] TEXT TOKEN ENCODER ({self.text_encoder_type}, dim={self.text_feature_dim} -> {self.latent_dim})')
                 self.clip_version = clip_version
                 if self.use_precomputed_clip:
                     print('Using precomputed text features - skipping text model loading')
@@ -1050,24 +1134,10 @@ class MDM_DiT(nn.Module):
                     print(f'Loading {self.text_encoder_type.upper()} text encoder...')
                     self.text_model = self.load_and_freeze_text_encoder()
             if 'action' in self.cond_mode:
-                self.embed_action = EmbedAction(self.num_actions,
-                                                self.latent_dim)
-                print('EMBED ACTION')
+                self.embed_action = EmbedAction(self.num_actions, self.latent_dim)
+                print('[AdaLN] EMBED ACTION')
 
-        # Initial position encoder
-        if self.use_initial_pos:
-            self.embed_initial_pos = InitialPosEncoder(
-                input_dim=self.initial_pos_dim,
-                embed_dim=self.pos_embed_dim
-            )
-            # Projection layer if pos_embed_dim != latent_dim
-            if self.pos_embed_dim != self.latent_dim:
-                self.pos_proj = nn.Linear(self.pos_embed_dim, self.latent_dim)
-            else:
-                self.pos_proj = nn.Identity()
-            print(f'EMBED INITIAL POS (dim={self.initial_pos_dim} -> {self.pos_embed_dim} -> {self.latent_dim})')
-
-        # Scene token encoder (cross-attention injection)
+        # Scene token encoder (cross-attention injection, with Perceiver from new version)
         if self.use_scene_local:
             if self.use_scene_perceiver:
                 # Use Perceiver bottleneck: compress N points to K tokens
@@ -1080,7 +1150,7 @@ class MDM_DiT(nn.Module):
                     num_layers=self.perceiver_num_layers,
                     dropout=self.dropout,
                 )
-                print(f'EMBED SCENE PERCEIVER (N points -> {self.perceiver_num_latents} tokens, '
+                print(f'[CrossAttn] SCENE PERCEIVER (N points -> {self.perceiver_num_latents} tokens, '
                       f'{self.perceiver_num_layers} layers, preserves semantics)')
             else:
                 # Direct encoding: project each point independently (original behavior)
@@ -1088,31 +1158,7 @@ class MDM_DiT(nn.Module):
                     input_dim=self.scene_feature_dim,
                     hidden_dim=self.latent_dim
                 )
-                print(f'EMBED SCENE TOKENS (dim={self.scene_feature_dim} -> {self.latent_dim})')
-
-        # Grasp pose encoder (AdaLN injection)
-        # Uses last frame of grasp trajectory instead of full sequence
-        if self.use_grasp_condition:
-            self.embed_grasp_pose = GraspPoseEncoder(
-                input_dim=self.grasp_feature_dim,
-                embed_dim=self.latent_dim,
-            )
-            print(f'EMBED GRASP POSE (dim={self.grasp_feature_dim} -> {self.latent_dim})')
-
-        # Global scene encoder (ViT on occupancy map, AdaLN injection)
-        # SceneMI style: occupancy map -> ViT -> global embedding -> AdaLN
-        if self.use_scene_global:
-            self.embed_scene_global = GlobalSceneEncoder(
-                scene_size=self.scene_size,
-                scene_channels=self.scene_channels,
-                embed_dim=self.latent_dim,
-                vit_dim=self.vit_dim,
-                vit_depth=self.vit_depth,
-                vit_heads=self.vit_heads,
-                vit_mlp_dim=self.vit_mlp_dim,
-                dropout=self.dropout,
-            )
-            print(f'EMBED SCENE GLOBAL (ViT: {self.scene_size}x{self.scene_size}x{self.scene_channels} -> {self.latent_dim})')
+                print(f'[CrossAttn] SCENE TOKENS (dim={self.scene_feature_dim} -> {self.latent_dim})')
 
     def parameters_wo_clip(self):
         """Get all parameters excluding text encoders (CLIP or SigLIP)."""
@@ -1191,6 +1237,7 @@ class MDM_DiT(nn.Module):
             - 'clip_emb': [B, 512] precomputed CLIP embeddings (optional)
             - 'action': [B] action indices (optional)
             - 'initial_pos': [B, initial_pos_dim] initial position (optional)
+            - 'object_bps': list of [obj_enc_dim] BPS encodings (optional, for object geometry)
             - 'scene_points': [B, N, scene_feature_dim] scene point cloud (optional, for cross-attn)
                               If use_scene_perceiver=True, N points are compressed to K tokens
                               via learned cross-attention, preserving semantic features.
@@ -1201,36 +1248,91 @@ class MDM_DiT(nn.Module):
         """
         bs, njoints, nfeats, nframes = x.shape
         device = next(self.parameters()).device
-        emb = self.embed_timestep(timesteps)  # [1, bs, d]
-
         force_mask = y.get('uncond', False)
-        if 'text' in self.cond_mode:
+
+        # ============================================================
+        # AdaLN conditions: timestep + initial_pos + grasp_pose + scene_global
+        # ============================================================
+        adaln_cond_features = []
+
+        # 1. Timestep embedding (always present)
+        t_emb = self.embed_timestep(timesteps)  # [1, bs, latent_dim]
+        adaln_cond_features.append(t_emb.squeeze(0))  # [bs, latent_dim]
+
+        # 2. Initial position condition (AdaLN)
+        if self.use_initial_pos:
+            if 'initial_pos' in y and y['initial_pos'] is not None:
+                initial_pos = y['initial_pos'].to(device).float()  # [B, initial_pos_dim]
+                pos_emb = self.embed_initial_pos(initial_pos)  # [B, pos_embed_dim]
+            else:
+                # Provide zero embedding when condition is enabled but input is missing
+                pos_emb = torch.zeros(bs, self.pos_embed_dim, device=device)
+            adaln_cond_features.append(pos_emb)
+
+        # 3. Object BPS condition (AdaLN, from DiffH2O)
+        if self.obj_enc:
+            if 'object_bps' in y and y['object_bps'] is not None:
+                # object_bps is a list of tensors, concatenate and reshape
+                obj_bps = torch.cat(y['object_bps']).view(bs, -1).to(device).float()  # [B, obj_enc_dim]
+                obj_emb = self.embed_object(self.mask_cond(obj_bps, force_mask=force_mask))  # [B, latent_dim]
+            else:
+                # Provide zero embedding when condition is enabled but input is missing
+                obj_emb = torch.zeros(bs, self.latent_dim, device=device)
+            adaln_cond_features.append(obj_emb)
+
+        # 4. Grasp pose condition (AdaLN, from new version)
+        if self.use_grasp_condition:
+            if 'grasp_pose' in y and y['grasp_pose'] is not None:
+                grasp_pose = y['grasp_pose'].to(device).float()  # [B, grasp_feature_dim]
+                grasp_emb = self.embed_grasp_pose(grasp_pose)  # [B, latent_dim]
+            else:
+                # Provide zero embedding when condition is enabled but input is missing
+                grasp_emb = torch.zeros(bs, self.latent_dim, device=device)
+            adaln_cond_features.append(grasp_emb)
+
+        # 5. Global scene condition (AdaLN, ViT on occupancy map, from new version)
+        if self.use_scene_global:
+            if 'occ_map' in y and y['occ_map'] is not None:
+                occ_map = y['occ_map'].to(device).float()  # [B, C, H, W]
+                scene_global_emb = self.embed_scene_global(occ_map)  # [B, latent_dim]
+                # Apply classifier-free guidance masking (same as text)
+                scene_global_emb = self.mask_cond(scene_global_emb, force_mask=force_mask)
+            else:
+                scene_global_emb = torch.zeros(bs, self.latent_dim, device=device)
+            adaln_cond_features.append(scene_global_emb)
+
+        # Concatenate AdaLN conditions and project
+        adaln_combined = torch.cat(adaln_cond_features, dim=-1)  # [bs, adaln_cond_dim]
+        emb = self.adaln_cond_proj(adaln_combined)  # [bs, latent_dim]
+        emb = emb.unsqueeze(0)  # [1, bs, latent_dim] for transformer
+
+        # ============================================================
+        # Cross-attention conditions: text + scene_local
+        # ============================================================
+        cross_attn_tokens = None
+        cross_attn_mask = None
+
+        # 1. Text tokens (cross-attention, from old version)
+        if self.use_text_cross_attention:
             # Use precomputed text embeddings if available
             if 'clip_emb' in y and y['clip_emb'] is not None:
-                enc_text = y['clip_emb'].to(device).float()
+                enc_text = y['clip_emb'].to(device).float()  # [B, text_feature_dim]
             else:
                 # Fallback: load text model if not already loaded
                 if self.text_model is None:
-                    print(f'Loading {self.text_encoder_type.upper()} on-the-fly (precomputed features not available)...')
+                    print(f'Loading {self.text_encoder_type.upper()} on-the-fly...')
                     self.text_model = self.load_and_freeze_text_encoder()
                     self.text_model = self.text_model.to(device)
                 enc_text = self.encode_text(y['text'])
-            emb += self.embed_text(
-                self.mask_cond(enc_text, force_mask=force_mask))
-        if 'action' in self.cond_mode:
-            action_emb = self.embed_action(y['action'])
-            emb += self.mask_cond(action_emb, force_mask=force_mask)
+            # Apply conditioning mask for CFG
+            enc_text = self.mask_cond(enc_text, force_mask=force_mask)
+            # Project to tokens: [B, latent_dim] -> [1, B, latent_dim]
+            text_tokens = self.text_token_encoder(enc_text).unsqueeze(0)  # [1, B, latent_dim]
+            cross_attn_tokens = text_tokens
+            # Text token is always valid
+            cross_attn_mask = torch.ones(bs, 1, dtype=torch.bool, device=device)
 
-        # Initial position condition
-        if self.use_initial_pos and 'initial_pos' in y and y['initial_pos'] is not None:
-            initial_pos = y['initial_pos'].to(device).float()  # [B, initial_pos_dim]
-            pos_emb = self.embed_initial_pos(initial_pos)  # [B, pos_embed_dim]
-            pos_emb = self.pos_proj(pos_emb)  # [B, latent_dim]
-            emb += pos_emb.unsqueeze(0)  # [1, B, latent_dim]
-
-        # Scene token encoding (for cross-attention)
-        scene_tokens = None
-        scene_mask_for_attn = None
+        # 2. Scene tokens (cross-attention, with Perceiver from new version)
         if self.use_scene_local and 'scene_points' in y and y['scene_points'] is not None:
             scene_points = y['scene_points'].to(device).float()  # [B, N, F]
             scene_mask = y.get('scene_mask')
@@ -1240,31 +1342,30 @@ class MDM_DiT(nn.Module):
             if self.use_scene_perceiver:
                 # Use Perceiver: compress N points to K tokens
                 # Returns: [K, B, d], [B, K]
-                scene_tokens, scene_mask_for_attn = self.scene_perceiver(
+                scene_tokens, scene_token_mask = self.scene_perceiver(
                     scene_points, scene_mask
                 )
-                # scene_tokens is already [K, B, d], scene_mask_for_attn is [B, K] all True
+                # scene_tokens is already [K, B, d], scene_token_mask is [B, K] all True
             else:
                 # Direct encoding: project each point independently
                 scene_tokens = self.scene_token_encoder(scene_points)  # [B, N, latent_dim]
                 scene_tokens = scene_tokens.permute(1, 0, 2)  # [N, B, latent_dim]
-                scene_mask_for_attn = scene_mask  # [B, N]
+                if scene_mask is None:
+                    scene_token_mask = torch.ones(bs, scene_tokens.shape[0], dtype=torch.bool, device=device)
+                else:
+                    scene_token_mask = scene_mask  # [B, N]
 
-        # Grasp pose condition (AdaLN injection)
-        # Uses last frame of grasp trajectory instead of cross-attention on full sequence
-        if self.use_grasp_condition and 'grasp_pose' in y and y['grasp_pose'] is not None:
-            grasp_pose = y['grasp_pose'].to(device).float()  # [B, grasp_feature_dim]
-            grasp_emb = self.embed_grasp_pose(grasp_pose)  # [B, latent_dim]
-            emb += grasp_emb.unsqueeze(0)  # [1, B, latent_dim]
+            # Concatenate with existing tokens
+            if cross_attn_tokens is not None:
+                cross_attn_tokens = torch.cat([cross_attn_tokens, scene_tokens], dim=0)
+                cross_attn_mask = torch.cat([cross_attn_mask, scene_token_mask], dim=1)
+            else:
+                cross_attn_tokens = scene_tokens
+                cross_attn_mask = scene_token_mask
 
-        # Global scene condition (ViT on occupancy map, AdaLN injection)
-        # SceneMI style: occ_map -> ViT -> global embedding -> AdaLN
-        if self.use_scene_global and 'occ_map' in y and y['occ_map'] is not None:
-            occ_map = y['occ_map'].to(device).float()  # [B, C, H, W]
-            scene_global_emb = self.embed_scene_global(occ_map)  # [B, latent_dim]
-            # Apply classifier-free guidance masking (same as text)
-            scene_global_emb = self.mask_cond(scene_global_emb, force_mask=force_mask)
-            emb += scene_global_emb.unsqueeze(0)  # [1, B, latent_dim]
+        # Use unified naming for cross-attention
+        scene_tokens_for_attn = cross_attn_tokens
+        scene_mask_for_attn = cross_attn_mask
 
         x = self.input_process(x)
 
@@ -1273,7 +1374,7 @@ class MDM_DiT(nn.Module):
         x = self.seqTransEncoder(
             x, c=emb,
             skip=skip,
-            scene_tokens=scene_tokens,
+            scene_tokens=scene_tokens_for_attn,
             scene_mask=scene_mask_for_attn)  # [seqlen, bs, d]
         output = self.output_process(
             x, c=emb, skip=skip)  # [bs, njoints, nfeats, nframes]
