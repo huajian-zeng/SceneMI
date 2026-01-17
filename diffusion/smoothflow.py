@@ -354,6 +354,10 @@ class SmoothFlow:
         # True velocity: v = x - epsilon (constant along OT path)
         v_true = x_start - noise
 
+        # Pass x_start to model for pose conditioning (v6 uses this for mask-based inpainting)
+        if 'y' in model_kwargs:
+            model_kwargs['y']['x_start'] = x_start
+
         # Model predicts x1 (clean data)
         x1_pred = model(z_t, t, **model_kwargs)
 

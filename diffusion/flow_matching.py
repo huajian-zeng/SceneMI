@@ -253,6 +253,10 @@ class FlowMatching:
         # Target is the clean data x1 (NOT velocity!)
         target = x_start
 
+        # Pass x_start to model for pose conditioning (v6 uses this for mask-based inpainting)
+        if 'y' in model_kwargs:
+            model_kwargs['y']['x_start'] = x_start
+
         # Model prediction (predicts x1)
         model_output = model(x_t, t, **model_kwargs)
 

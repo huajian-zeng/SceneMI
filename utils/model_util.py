@@ -12,6 +12,8 @@ from diffusion.flow_matching import create_flow_matching
 from diffusion.smoothflow import create_smoothflow
 from model.mdm import MDM
 from model.mdm_dit import MDM_DiT
+from model.mdm_dit_v6 import MDM_DiT_v6
+from model.mdm_dit_v7 import MDM_DiT_v7
 from model.mdm_unet import MDM_UNET
 from utils.parser_util import DataOptions, DiffusionOptions, ModelOptions, TrainingOptions
 from torch.utils.data import DataLoader
@@ -70,7 +72,13 @@ def load_model_wo_clip(model: nn.Module, state_dict, allow_new_modules: bool = T
 
 
 def create_model_and_diffusion(args: FullModelOptions, data: DataLoader):
-    if args.arch.startswith('dit'):
+    if 'dit_v7' in args.arch:
+        # v7: Text cross-attention + CHOIS-style pose/BPS conditioning
+        model = MDM_DiT_v7(**get_model_args(args, data))
+    elif 'dit_v6' in args.arch:
+        # v6: CHOIS-style conditioning (text+timestep AdaLN, mask-based pose, BPS concat)
+        model = MDM_DiT_v6(**get_model_args(args, data))
+    elif args.arch.startswith('dit'):
         # NOTE: adding 'two_head' in the args.arch would imply two_head=True
         # the model would predict both eps and x0.
         model = MDM_DiT(**get_model_args(args, data))
@@ -201,6 +209,15 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
         'vit_depth': getattr(args, 'vit_depth', 6),
         'vit_heads': getattr(args, 'vit_heads', 16),
         'vit_mlp_dim': getattr(args, 'vit_mlp_dim', 2048),
+        # v6/v7: CHOIS-style conditioning
+        'use_pose_cond': getattr(args, 'use_pose_cond', True),
+        'pose_cond_type': getattr(args, 'pose_cond_type', 'grasp'),  # 'grasp' or 'full'
+        'grasp_frame': getattr(args, 'grasp_frame', 49),
+        'use_bps': getattr(args, 'use_bps', False),
+        'bps_dim': getattr(args, 'bps_dim', 3072),  # 1024 * 3
+        'bps_hidden_dim': getattr(args, 'bps_hidden_dim', 256),
+        # v7: Text cross-attention options
+        'num_text_tokens': getattr(args, 'num_text_tokens', 4),
     }
 
 

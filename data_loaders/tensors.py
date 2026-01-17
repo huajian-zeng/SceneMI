@@ -126,12 +126,20 @@ def collate(batch):
 # an adapter to our collate func
 def t2m_collate(batch):
 
+    def to_tensor(x):
+        """Convert to tensor, handling both numpy arrays and existing tensors."""
+        if x is None:
+            return None
+        if isinstance(x, torch.Tensor):
+            return x.clone().detach().float()
+        return torch.tensor(x).float()
+
     adapted_batch = [{
         'inp': torch.tensor(b[4].T).float().unsqueeze(1),
         'text': b[2],
         'tokens': b[6],
         'lengths': b[5],
-        'object_bps': b[7],
+        'object_bps': to_tensor(b[7]),
         'motion_enc_frames': b[8],
         'motion_full': torch.tensor(b[9].T).float().unsqueeze(1),
         'data_id': b[10],

@@ -583,3 +583,157 @@ class hot3d_grasp_dit_v0_flow(
     save_dir: str = 'save/hot3d_grasp_dit_v0_flow'
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
+
+
+# ----------------------------------------------------------------------------
+# V6: CHOIS-Style Conditioning (Text+Timestep AdaLN, Mask-based pose, BPS concat)
+# ----------------------------------------------------------------------------
+
+# GRAB Grasp with V6
+@dataclass
+class diffh2o_grasp_dit_v6_flow(
+        data.diffh2o_grasp,
+        model.traj_dit_v6,
+):
+    save_dir: str = 'save/diffh2o_grasp_dit_v6_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# GRAB Full with V6
+@dataclass
+class diffh2o_full_dit_v6_flow(
+        data.diffh2o_full_detailed,
+        model.motion_dit_v6,
+):
+    save_dir: str = 'save/diffh2o_full_dit_v6_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# HOT3D Grasp with V6
+@dataclass
+class hot3d_grasp_dit_v6_flow(
+        data.hot3d_grasp,
+        model.traj_dit_v6,
+):
+    save_dir: str = 'save/hot3d_grasp_dit_v6_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# HOT3D Full with V6
+@dataclass
+class hot3d_full_dit_v6_flow(
+        data.hot3d_full,
+        model.motion_dit_v6,
+):
+    save_dir: str = 'save/hot3d_full_dit_v6_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# EgoDex Grasp with V6
+@dataclass
+class egodex_grasp_dit_v6_flow(
+        data.egodex_grasp,
+        model.traj_dit_v6,
+):
+    save_dir: str = 'save/egodex_grasp_dit_v6_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# EgoDex Full with V6
+@dataclass
+class egodex_full_dit_v6_flow(
+        data.egodex_full,
+        model.motion_dit_v6,
+):
+    save_dir: str = 'save/egodex_full_dit_v6_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    num_steps: int = 500_000
+    obj_enc: bool = True
+
+
+# ----------------------------------------------------------------------------
+# V7: Text Cross-Attention + CHOIS-Style Pose/BPS Conditioning
+# ----------------------------------------------------------------------------
+
+# GRAB Grasp with V7
+@dataclass
+class diffh2o_grasp_dit_v7_flow(
+        data.diffh2o_grasp,
+        model.traj_dit_v7,
+):
+    save_dir: str = 'save/diffh2o_grasp_dit_v7_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# GRAB Full with V7
+@dataclass
+class diffh2o_full_dit_v7_flow(
+        data.diffh2o_full_detailed,
+        model.motion_dit_v7,
+):
+    save_dir: str = 'save/diffh2o_full_dit_v7_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# HOT3D Grasp with V7
+@dataclass
+class hot3d_grasp_dit_v7_flow(
+        data.hot3d_grasp,
+        model.traj_dit_v7,
+):
+    save_dir: str = 'save/hot3d_grasp_dit_v7_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# HOT3D Full with V7
+@dataclass
+class hot3d_full_dit_v7_flow(
+        data.hot3d_full,
+        model.motion_dit_v7,
+):
+    save_dir: str = 'save/hot3d_full_dit_v7_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# EgoDex Grasp with V7
+@dataclass
+class egodex_grasp_dit_v7_flow(
+        data.egodex_grasp,
+        model.traj_dit_v7,
+):
+    save_dir: str = 'save/egodex_grasp_dit_v7_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# EgoDex Full with V7
+@dataclass
+class egodex_full_dit_v7_flow(
+        data.egodex_full,
+        model.motion_dit_v7,
+):
+    save_dir: str = 'save/egodex_full_dit_v7_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    num_steps: int = 500_000
+    obj_enc: bool = True
