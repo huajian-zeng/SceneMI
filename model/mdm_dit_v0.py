@@ -650,8 +650,17 @@ class TimestepEmbedder(nn.Module):
         )
 
     def forward(self, timesteps):
-        return self.time_embed(
-            self.sequence_pos_encoder.pe[timesteps]).permute(1, 0, 2)
+        from diffusion.nn import timestep_embedding
+
+        if timesteps.dtype in [torch.float32, torch.float64, torch.float16]:
+            # Flow matching: use sinusoidal embedding for continuous t in [0, 1]
+            t_emb = timestep_embedding(timesteps, self.latent_dim)
+            t_emb = t_emb.unsqueeze(1)
+        else:
+            # DDPM: use positional encoding lookup for discrete t
+            t_emb = self.sequence_pos_encoder.pe[timesteps]
+
+        return self.time_embed(t_emb).permute(1, 0, 2)
 
 
 class InputProcess(nn.Module):

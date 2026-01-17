@@ -1272,8 +1272,9 @@ class MDM_DiT(nn.Module):
         # 3. Object BPS condition (AdaLN, from DiffH2O)
         if self.obj_enc:
             if 'object_bps' in y and y['object_bps'] is not None:
-                # object_bps is a list of tensors, concatenate and reshape
-                obj_bps = torch.cat(y['object_bps']).view(bs, -1).to(device).float()  # [B, obj_enc_dim]
+                # object_bps is a list of tensors or numpy arrays, concatenate and reshape
+                obj_bps_list = [torch.from_numpy(x) if isinstance(x, np.ndarray) else x for x in y['object_bps']]
+                obj_bps = torch.cat(obj_bps_list).view(bs, -1).to(device).float()  # [B, obj_enc_dim]
                 obj_emb = self.embed_object(self.mask_cond(obj_bps, force_mask=force_mask))  # [B, latent_dim]
             else:
                 # Provide zero embedding when condition is enabled but input is missing
