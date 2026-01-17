@@ -68,6 +68,12 @@ class ModelOptions:
     arch: str = field(
         default='trans_enc',
         metadata={"help": "Architecture types as reported in the paper."})
+    dit_version: str = field(
+        default='v0',
+        metadata={
+            "help": "DiT version to use: 'v0', 'v1', 'v2', 'v3'",
+            "choices": ['v0', 'v1', 'v2', 'v3']
+        })
     emb_trans_dec: bool = field(
         default=False,
         metadata={
@@ -450,7 +456,7 @@ class SamplingOptions:
             "Path to results dir (auto created by the script). If empty, will create dir in parallel to checkpoint."
         })
     num_samples: int = field(
-        default=6,
+        default=10,
         metadata={
             "help":
             "Maximal number of prompts to sample, if loading dataset from file, this field will be ignored."

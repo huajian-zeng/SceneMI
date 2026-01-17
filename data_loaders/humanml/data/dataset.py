@@ -98,10 +98,13 @@ class Text2MotionDatasetV2(data.Dataset):
         if local_scenes_path is None:
             local_scenes_path = os.path.join(opt.data_root, f'local_scenes_{scene_downsample}')
         self.local_scenes_path = Path(local_scenes_path) if local_scenes_path else None
+        self._preloaded_local_scenes = {}  # Pre-loaded scenes cache (loaded at init, shared across workers)
 
         if self.use_scene_points:
             if self.use_precomputed_local_scenes and self.local_scenes_path and self.local_scenes_path.exists():
                 print(f"Using pre-computed local scenes from: {self.local_scenes_path}")
+                # Pre-load all local scenes into memory for fast access
+                self._preload_local_scenes()
             elif not HAS_PLYFILE:
                 print("Warning: plyfile not installed. Install with 'pip install plyfile' to enable scene point loading.")
                 self.use_scene_points = False
@@ -112,24 +115,35 @@ class Text2MotionDatasetV2(data.Dataset):
         # Occupancy map options (SceneMI-style global scene)
         self.use_occ_maps = use_occ_maps
         self.occ_maps_path = Path(occ_maps_path) if occ_maps_path else None
+        self._preloaded_occ_maps = {}  # Pre-loaded occupancy maps cache
         if self.use_occ_maps and self.occ_maps_path and self.occ_maps_path.exists():
             print(f"Occupancy maps enabled: {self.occ_maps_path}")
+            # Pre-load all occupancy maps into memory
+            self._preload_occ_maps()
         elif self.use_occ_maps:
             print(f"Warning: Occupancy maps path not found: {occ_maps_path}")
             self.use_occ_maps = False
 
-        # Precomputed CLIP features
-        self.use_precomputed_clip = use_precomputed_clip
+        # Precomputed CLIP features (auto-detect from data_root and text type)
         self.clip_features = None
-        if use_precomputed_clip and clip_features_path is not None:
-            if os.path.exists(clip_features_path):
-                print(f'Loading precomputed CLIP features from {clip_features_path}')
-                self.clip_features = torch.load(clip_features_path)
-                print(f'Loaded {len(self.clip_features)} CLIP embeddings')
+        self.use_precomputed_clip = False
+        # Auto-construct path if not provided
+        if clip_features_path is None:
+            # Determine text type from opt.text_dir
+            text_dir_name = os.path.basename(opt.text_dir)
+            if 'grasp' in text_dir_name:
+                clip_suffix = 'grasp'
+            elif 'detailed' in text_dir_name:
+                clip_suffix = 'detailed'
             else:
-                print(f'Warning: CLIP features file not found: {clip_features_path}')
-                print('Falling back to on-the-fly CLIP encoding')
-                self.use_precomputed_clip = False
+                clip_suffix = 'simple'
+            clip_features_path = os.path.join(opt.data_root, f'clip_features_{clip_suffix}.pt')
+        # Load if file exists
+        if clip_features_path is not None and os.path.exists(clip_features_path):
+            print(f'Loading precomputed CLIP features from {clip_features_path}')
+            self.clip_features = torch.load(clip_features_path)
+            print(f'Loaded {len(self.clip_features)} CLIP embeddings')
+            self.use_precomputed_clip = True
 
         self.pointer = 0
         self.max_motion_length = opt.max_motion_length
@@ -407,8 +421,47 @@ class Text2MotionDatasetV2(data.Dataset):
             self._scene_cache[seq_name] = (None, None)
             return None, None
 
+    def _preload_local_scenes(self):
+        """Pre-load all local scenes into memory at initialization.
+
+        This avoids disk I/O during training and ensures data is shared
+        across DataLoader workers (via fork copy-on-write).
+        """
+        if self.local_scenes_path is None or not self.local_scenes_path.exists():
+            return
+
+        npz_files = list(self.local_scenes_path.glob('*.npz'))
+        print(f"Pre-loading {len(npz_files)} local scenes into memory...")
+
+        loaded = 0
+        for npz_path in tqdm(npz_files, desc="Loading scenes"):
+            data_id = npz_path.stem  # filename without .npz
+            try:
+                data = np.load(str(npz_path))
+                xyz = data['xyz'].astype(np.float32)
+                features = data['features'].astype(np.float32)
+                # Store as concatenated numpy array (convert to tensor in __getitem__)
+                self._preloaded_local_scenes[data_id] = np.concatenate([xyz, features], axis=-1)
+                loaded += 1
+            except Exception as e:
+                print(f"Error loading {npz_path}: {e}")
+
+        # Calculate memory usage
+        if self._preloaded_local_scenes:
+            sample_size = next(iter(self._preloaded_local_scenes.values())).nbytes
+            total_mb = (sample_size * len(self._preloaded_local_scenes)) / (1024 * 1024)
+            print(f"Pre-loaded {loaded} scenes, ~{total_mb:.1f} MB in memory")
+
     def _load_precomputed_local_scene(self, data_id):
-        """Load pre-computed local scene (fastest path)."""
+        """Load pre-computed local scene (fastest path).
+
+        Returns from pre-loaded cache if available, otherwise loads from disk.
+        """
+        # Check pre-loaded cache first (no disk I/O)
+        if data_id in self._preloaded_local_scenes:
+            return torch.from_numpy(self._preloaded_local_scenes[data_id].copy())
+
+        # Fallback to disk loading (should rarely happen after pre-loading)
         if self.local_scenes_path is None:
             return None
         npz_path = self.local_scenes_path / f'{data_id}.npz'
@@ -468,14 +521,48 @@ class Text2MotionDatasetV2(data.Dataset):
         scene_points = np.concatenate([xyz_centered, features], axis=-1)  # [N, 771]
         return torch.from_numpy(scene_points)
 
+    def _preload_occ_maps(self):
+        """Pre-load all occupancy maps into memory at initialization."""
+        if self.occ_maps_path is None or not self.occ_maps_path.exists():
+            return
+
+        npy_files = list(self.occ_maps_path.glob('*.npy'))
+        print(f"Pre-loading {len(npy_files)} occupancy maps into memory...")
+
+        loaded = 0
+        for npy_path in tqdm(npy_files, desc="Loading occ maps"):
+            data_id = npy_path.stem  # filename without .npy
+            try:
+                occ_map = np.load(str(npy_path)).astype(np.float32)
+                self._preloaded_occ_maps[data_id] = occ_map
+                loaded += 1
+            except Exception as e:
+                print(f"Error loading {npy_path}: {e}")
+
+        # Calculate memory usage
+        if self._preloaded_occ_maps:
+            sample_size = next(iter(self._preloaded_occ_maps.values())).nbytes
+            total_mb = (sample_size * len(self._preloaded_occ_maps)) / (1024 * 1024)
+            print(f"Pre-loaded {loaded} occ maps, ~{total_mb:.1f} MB in memory")
+
     def _load_occ_map(self, data_id):
         """Load occupancy map for a sequence (SceneMI-style global scene).
+
+        Returns from pre-loaded cache if available, otherwise loads from disk.
 
         Returns:
             occ_map: torch.Tensor [Z, Y, X] = [24, 48, 48]
             Returns None if loading fails.
         """
-        if not self.use_occ_maps or self.occ_maps_path is None:
+        if not self.use_occ_maps:
+            return None
+
+        # Check pre-loaded cache first (no disk I/O)
+        if data_id in self._preloaded_occ_maps:
+            return torch.from_numpy(self._preloaded_occ_maps[data_id].copy())
+
+        # Fallback to disk loading
+        if self.occ_maps_path is None:
             return None
 
         occ_path = self.occ_maps_path / f'{data_id}.npy'
@@ -750,7 +837,8 @@ class HumanML3D(data.Dataset):
         self.mode = mode
         # dataset_name will be set from opt after get_opt() call
         self.dataname = 't2m'
-        self.use_precomputed_clip = use_precomputed_clip
+        # clip_features_path: if None, auto-constructed from data_root and text type
+        self.use_precomputed_clip = use_precomputed_clip  # Deprecated, ignored
         self.clip_features_path = clip_features_path
         self.use_occ_maps = use_occ_maps
         self.occ_maps_path = occ_maps_path
