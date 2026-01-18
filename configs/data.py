@@ -118,6 +118,7 @@ class hot3d_motion_rel_pca(BaseOptions, DataOptions):
     data_dir: str = ''
     abs_3d: bool = False
     use_pca: bool = True
+    split_set: str = 'random'  # Use random split for HOT3D (all objects in both train/test)
 
 ## HOT3D GRASPING
 @dataclass
