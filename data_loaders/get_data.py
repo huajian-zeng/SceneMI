@@ -55,8 +55,8 @@ class DatasetConfig:
     std_name: str = ''
     proj_matrix_name: str = ''
     wrist_only: bool = False
-    use_precomputed_clip: bool = False
-    clip_features_path: str = None
+    use_precomputed_clip: bool = False  # Deprecated: auto-detected from clip_features_path
+    clip_features_path: str = None  # If provided and file exists, precomputed CLIP features are used automatically
     # Scene point cloud options (auto-loaded when use_scene_local is True)
     use_scene_local: bool = False
     scene_data_root: str = '/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed'
@@ -121,11 +121,16 @@ def get_dataset_loader(conf: DatasetConfig, shuffle=True):
     collate = get_collate_fn(conf.name, conf.hml_mode)
 
     # return dataset
+    # With pre-loaded scene/occ data in memory, use multiple workers for parallelism
+    num_workers = 4
     loader = DataLoader(dataset,
                         batch_size=conf.batch_size,
-                        num_workers=1,
+                        num_workers=num_workers,
                         shuffle=shuffle,
                         drop_last=True,
-                        collate_fn=collate)
+                        collate_fn=collate,
+                        prefetch_factor=2 if num_workers > 0 else None,
+                        persistent_workers=True if num_workers > 0 else False,
+                        pin_memory=True)
 
     return loader

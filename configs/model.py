@@ -286,6 +286,7 @@ class _motion_dit_v6(_motion):
     weight_decay: float = 0.01
     use_fp16: bool = True
     arch: str = 'dit_v6_prenorm'
+    dit_version: str = 'v6'
     latent_dim: int = 512
     ff_size: int = 1024
     layers: int = 8
@@ -308,6 +309,7 @@ class _traj_dit_v6(_traj):
     weight_decay: float = 0.01
     use_fp16: bool = True
     arch: str = 'dit_v6_prenorm'
+    dit_version: str = 'v6'
     latent_dim: int = 256
     ff_size: int = 512
     layers: int = 8
@@ -379,6 +381,7 @@ class _motion_dit_v7(_motion):
     weight_decay: float = 0.01
     use_fp16: bool = True
     arch: str = 'dit_v7_prenorm'
+    dit_version: str = 'v7'
     latent_dim: int = 512
     ff_size: int = 1024
     layers: int = 8
@@ -404,6 +407,7 @@ class _traj_dit_v7(_traj):
     weight_decay: float = 0.01
     use_fp16: bool = True
     arch: str = 'dit_v7_prenorm'
+    dit_version: str = 'v7'
     latent_dim: int = 256
     ff_size: int = 512
     layers: int = 8
@@ -462,3 +466,236 @@ class motion_dit_v7_no_bps(_motion_dit_v7):
 class motion_dit_v7_no_pose(_motion_dit_v7):
     """DiT v7 without pose conditioning (for ablation study)."""
     use_pose_cond: bool = False
+
+
+# ============================================================================
+# DiT v8: V7 + Local Scene Cross-Attention (NO Perceiver)
+# - Text: Cross-attention (from v7)
+# - Mask-based pose conditioning (from v7/CHOIS)
+# - BPS concatenation per-frame (from v7/CHOIS)
+# - Local scene: Direct cross-attention on scene points (NO Perceiver)
+# ============================================================================
+
+@dataclass
+class _motion_dit_v8(_motion):
+    """Base DiT v8 motion model: V7 + local scene cross-attention (NO Perceiver)."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v8_prenorm'
+    dit_version: str = 'v8'
+    latent_dim: int = 512
+    ff_size: int = 1024
+    layers: int = 8
+    heads: int = 8
+    dropout: float = 0.1
+
+    # v8: Text cross-attention options (from v7)
+    num_text_tokens: int = 4
+
+    # v8: CHOIS-style conditioning options (from v7)
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'full'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+    # v8: Local scene cross-attention (NO Perceiver)
+    use_scene_local: bool = True
+    scene_feature_dim: int = 771  # 3 (xyz) + 768 (langfeat)
+    cross_attn_layers: str = 'all'
+    max_scene_points: int = 5000
+    scene_downsample: int = 5000  # Matches local_scenes_5000 folder
+    use_precomputed_local_scenes: bool = True
+
+
+@dataclass
+class _traj_dit_v8(_traj):
+    """Base DiT v8 trajectory model: V7 + local scene cross-attention (NO Perceiver)."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v8_prenorm'
+    dit_version: str = 'v8'
+    latent_dim: int = 256
+    ff_size: int = 512
+    layers: int = 8
+    heads: int = 4
+    dropout: float = 0.1
+
+    # v8: Text cross-attention options (from v7)
+    num_text_tokens: int = 4
+
+    # v8: CHOIS-style conditioning options (from v7)
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'grasp'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+    # v8: Local scene cross-attention (NO Perceiver)
+    use_scene_local: bool = True
+    scene_feature_dim: int = 771
+    cross_attn_layers: str = 'all'
+    max_scene_points: int = 5000
+    scene_downsample: int = 5000  # Matches local_scenes_5000 folder
+    use_precomputed_local_scenes: bool = True
+
+
+@dataclass
+class motion_dit_v8(_motion_dit_v8):
+    """DiT v8 for full motion generation with local scene (NO Perceiver)."""
+    pass
+
+
+@dataclass
+class motion_dit_v8_xl(_motion_dit_v8):
+    """Large DiT v8 for full motion generation."""
+    layers: int = 12
+
+
+@dataclass
+class traj_dit_v8(_traj_dit_v8):
+    """DiT v8 for grasp/trajectory generation with local scene (NO Perceiver)."""
+    pass
+
+
+@dataclass
+class motion_dit_v8_no_scene(_motion_dit_v8):
+    """DiT v8 without scene conditioning (for ablation study)."""
+    use_scene_local: bool = False
+
+
+# ============================================================================
+# DiT v9: V7 + Global Scene (ViT) + Local Scene (Perceiver)
+# - Text: Cross-attention (from v7)
+# - Mask-based pose conditioning (from v7/CHOIS)
+# - BPS concatenation per-frame (from v7/CHOIS)
+# - Local scene: Cross-attention with Perceiver bottleneck
+# - Global scene: ViT on occupancy map -> AdaLN
+# ============================================================================
+
+@dataclass
+class _motion_dit_v9(_motion):
+    """Base DiT v9 motion model: V7 + global scene (ViT) + local scene (Perceiver)."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v9_prenorm'
+    dit_version: str = 'v9'
+    latent_dim: int = 512
+    ff_size: int = 1024
+    layers: int = 8
+    heads: int = 8
+    dropout: float = 0.1
+
+    # v9: Text cross-attention options (from v7)
+    num_text_tokens: int = 4
+
+    # v9: CHOIS-style conditioning options (from v7)
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'full'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+    # v9: Local scene with Perceiver
+    use_scene_local: bool = True
+    scene_feature_dim: int = 771
+    cross_attn_layers: str = 'all'
+    max_scene_points: int = 5000
+    scene_downsample: int = 5000  # Matches local_scenes_5000 folder
+    use_precomputed_local_scenes: bool = True
+    perceiver_num_latents: int = 64
+    perceiver_num_layers: int = 2
+    perceiver_num_heads: int = 8
+
+    # v9: Global scene with ViT
+    use_scene_global: bool = True
+    scene_size: int = 48
+    scene_channels: int = 24
+    vit_dim: int = 1024
+    vit_depth: int = 6
+    vit_heads: int = 16
+    vit_mlp_dim: int = 2048
+    occ_maps_path: str = './dataset/HOT3D_HANDS/occ_maps_48x24'
+
+
+@dataclass
+class _traj_dit_v9(_traj):
+    """Base DiT v9 trajectory model: V7 + global scene (ViT) + local scene (Perceiver)."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v9_prenorm'
+    dit_version: str = 'v9'
+    latent_dim: int = 256
+    ff_size: int = 512
+    layers: int = 8
+    heads: int = 4
+    dropout: float = 0.1
+
+    # v9: Text cross-attention options (from v7)
+    num_text_tokens: int = 4
+
+    # v9: CHOIS-style conditioning options (from v7)
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'grasp'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+    # v9: Local scene with Perceiver
+    use_scene_local: bool = True
+    scene_feature_dim: int = 771
+    cross_attn_layers: str = 'all'
+    max_scene_points: int = 5000
+    scene_downsample: int = 5000  # Matches local_scenes_5000 folder
+    use_precomputed_local_scenes: bool = True
+    perceiver_num_latents: int = 64
+    perceiver_num_layers: int = 2
+    perceiver_num_heads: int = 8
+
+    # v9: Global scene with ViT
+    use_scene_global: bool = True
+    scene_size: int = 48
+    scene_channels: int = 24
+    vit_dim: int = 1024
+    vit_depth: int = 6
+    vit_heads: int = 16
+    vit_mlp_dim: int = 2048
+    occ_maps_path: str = './dataset/HOT3D_HANDS/occ_maps_48x24'
+
+
+@dataclass
+class motion_dit_v9(_motion_dit_v9):
+    """DiT v9 for full motion generation with global + local scene."""
+    pass
+
+
+@dataclass
+class motion_dit_v9_xl(_motion_dit_v9):
+    """Large DiT v9 for full motion generation."""
+    layers: int = 12
+
+
+@dataclass
+class traj_dit_v9(_traj_dit_v9):
+    """DiT v9 for grasp/trajectory generation with global + local scene."""
+    pass
+
+
+@dataclass
+class motion_dit_v9_local_only(_motion_dit_v9):
+    """DiT v9 with local scene only (for ablation study)."""
+    use_scene_global: bool = False
+
+
+@dataclass
+class motion_dit_v9_global_only(_motion_dit_v9):
+    """DiT v9 with global scene only (for ablation study)."""
+    use_scene_local: bool = False

@@ -385,7 +385,7 @@ def get_conditioning_thresholds(is_flow_matching: bool, dataset: str = "grab") -
             # GRAB: default values
             cond_until = 0.98
             impute_until_grasp = 0.9
-            impute_until_interaction = 0.5
+            impute_until_interaction = 0.9
     else:
         # DDPM: lower values = closer to data
         cond_until = 20                # Stop guidance when t < 20

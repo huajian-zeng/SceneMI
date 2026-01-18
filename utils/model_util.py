@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
+import re
 from typing import Union
 
 import torch
@@ -20,12 +21,20 @@ def get_dit_model_class(dit_version: str):
     """Get the MDM_DiT class based on version string.
 
     Args:
-        dit_version: Version string ('v0', 'v1', 'v2', 'v3', 'v4', 'v5')
+        dit_version: Version string ('v0', 'v1', ..., 'v9')
 
     Returns:
         MDM_DiT class from the corresponding module
     """
-    if dit_version == 'v5':
+    if dit_version == 'v9':
+        from model.mdm_dit_v9 import MDM_DiT_v9 as MDM_DiT
+    elif dit_version == 'v8':
+        from model.mdm_dit_v8 import MDM_DiT_v8 as MDM_DiT
+    elif dit_version == 'v7':
+        from model.mdm_dit_v7 import MDM_DiT_v7 as MDM_DiT
+    elif dit_version == 'v6':
+        from model.mdm_dit_v6 import MDM_DiT_v6 as MDM_DiT
+    elif dit_version == 'v5':
         from model.mdm_dit_v5 import MDM_DiT
     elif dit_version == 'v4':
         from model.mdm_dit_v4 import MDM_DiT
@@ -112,7 +121,13 @@ def create_model_and_diffusion(args: FullModelOptions, data: DataLoader):
     if args.arch.startswith('dit'):
         # NOTE: adding 'two_head' in the args.arch would imply two_head=True
         # the model would predict both eps and x0.
+        # Extract version from arch name (e.g., 'dit_v6_prenorm' -> 'v6')
+        # or fall back to dit_version attribute
         dit_version = getattr(args, 'dit_version', 'v0')
+        # Check if version is encoded in arch name (e.g., dit_v6_prenorm, dit_v3_prenorm)
+        arch_version_match = re.search(r'dit_(v\d+)', args.arch)
+        if arch_version_match:
+            dit_version = arch_version_match.group(1)
         MDM_DiT = get_dit_model_class(dit_version)
         print(f'Using MDM_DiT {dit_version}')
         model = MDM_DiT(**get_model_args(args, data))
@@ -199,8 +214,8 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
         'latent_dim': args.latent_dim,
         'ff_size': args.ff_size,
         'num_layers': args.layers,
-        'num_heads': 4,
-        'dropout': 0.1,
+        'num_heads': getattr(args, 'heads', 4),
+        'dropout': getattr(args, 'dropout', 0.1),
         'activation': "gelu",
         'data_rep': data_rep,
         'cond_mode': cond_mode,
@@ -249,6 +264,16 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
         'vit_depth': getattr(args, 'vit_depth', 6),
         'vit_heads': getattr(args, 'vit_heads', 16),
         'vit_mlp_dim': getattr(args, 'vit_mlp_dim', 2048),
+        # BPS object encoding (CHOIS style, v6+)
+        'use_bps': getattr(args, 'use_bps', False),
+        'bps_dim': getattr(args, 'bps_dim', 3072),
+        'bps_hidden_dim': getattr(args, 'bps_hidden_dim', 256),
+        # Pose conditioning (v6+)
+        'use_pose_cond': getattr(args, 'use_pose_cond', False),
+        'pose_cond_type': getattr(args, 'pose_cond_type', 'full'),
+        'grasp_frame': getattr(args, 'grasp_frame', 49),
+        # Text token options (v9+)
+        'num_text_tokens': getattr(args, 'num_text_tokens', 4),
     }
 
 

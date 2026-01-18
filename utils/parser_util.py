@@ -200,6 +200,43 @@ class ModelOptions:
         default=None,
         metadata={"help": "Path to pre-computed occupancy maps (default: data_root/occ_maps_<res>)."})
 
+    # BPS (Basis Point Set) conditioning for object encoding
+    use_bps: bool = field(
+        default=False,
+        metadata={"help": "Use BPS (Basis Point Set) encoding for object representation."})
+    bps_dim: int = field(
+        default=3072,
+        metadata={"help": "BPS feature dimension (default: 3072 = 1024 points x 3 coords)."})
+    bps_hidden_dim: int = field(
+        default=256,
+        metadata={"help": "Hidden dimension for BPS encoder."})
+
+    # Pose conditioning options
+    pose_cond_type: str = field(
+        default="full",
+        metadata={"help": "Type of pose condition: 'full' (all dims), 'hands_only', 'traj_only'."})
+    use_pose_cond: bool = field(
+        default=False,
+        metadata={"help": "Use pose conditioning (initial frame pose) for the model."})
+
+    # Frame-specific options
+    grasp_frame: int = field(
+        default=49,
+        metadata={"help": "Frame index considered as grasp frame (default: 49)."})
+
+    # Model architecture details
+    dropout: float = field(
+        default=0.1,
+        metadata={"help": "Dropout rate for transformer layers."})
+    heads: int = field(
+        default=8,
+        metadata={"help": "Number of attention heads in transformer."})
+
+    # Text token options (v9+)
+    num_text_tokens: int = field(
+        default=4,
+        metadata={"help": "Number of text tokens for cross-attention (v9+)."})
+
 
 @dataclass
 class DataOptions:
@@ -271,7 +308,8 @@ class DataOptions:
     use_contacts: bool = field(default=False, metadata={"help": "Use binary contact prediction."})
     obj_enc: bool = field(default=False, metadata={"help": "Use bps based object encoding"})
     traj_only: bool = field(default=False,metadata={"help": "Use trajectory model."})
-   
+    use_pca: bool = field(default=True, metadata={"help": "Use PCA for hand representation."})
+
     use_random_proj: bool = field(default=False,
                                   metadata={"help": "Use random projection."})
     random_proj_scale: float = field(

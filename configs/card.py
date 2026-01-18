@@ -737,3 +737,123 @@ class egodex_full_dit_v7_flow(
     num_sampling_steps: int = 50
     num_steps: int = 500_000
     obj_enc: bool = True
+
+# ============================================================================
+# DiT V8 Configs: V7 + Local Scene Cross-Attention (NO Perceiver)
+# ============================================================================
+
+# HOT3D Full with V8
+@dataclass
+class hot3d_full_dit_v8_flow(
+        data.hot3d_full,
+        model.motion_dit_v8,
+):
+    save_dir: str = 'save/hot3d_full_dit_v8_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# HOT3D Grasp with V8
+@dataclass
+class hot3d_grasp_dit_v8_flow(
+        data.hot3d_grasp,
+        model.traj_dit_v8,
+):
+    save_dir: str = 'save/hot3d_grasp_dit_v8_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# EgoDex Full with V8
+@dataclass
+class egodex_full_dit_v8_flow(
+        data.egodex_full,
+        model.motion_dit_v8,
+):
+    save_dir: str = 'save/egodex_full_dit_v8_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    num_steps: int = 500_000
+    obj_enc: bool = True
+
+# EgoDex Grasp with V8
+@dataclass
+class egodex_grasp_dit_v8_flow(
+        data.egodex_grasp,
+        model.traj_dit_v8,
+):
+    save_dir: str = 'save/egodex_grasp_dit_v8_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# ============================================================================
+# DiT V9 Configs: V7 + Global Scene (ViT) + Local Scene (Perceiver)
+# ============================================================================
+
+# HOT3D Full with V9
+@dataclass
+class hot3d_full_dit_v9_flow(
+        data.hot3d_full,
+        model.motion_dit_v9,
+):
+    save_dir: str = 'save/hot3d_full_dit_v9_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# HOT3D Grasp with V9
+@dataclass
+class hot3d_grasp_dit_v9_flow(
+        data.hot3d_grasp,
+        model.traj_dit_v9,
+):
+    save_dir: str = 'save/hot3d_grasp_dit_v9_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# EgoDex Full with V9
+@dataclass
+class egodex_full_dit_v9_flow(
+        data.egodex_full,
+        model.motion_dit_v9,
+):
+    save_dir: str = 'save/egodex_full_dit_v9_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    num_steps: int = 500_000
+    obj_enc: bool = True
+
+# EgoDex Grasp with V9
+@dataclass
+class egodex_grasp_dit_v9_flow(
+        data.egodex_grasp,
+        model.traj_dit_v9,
+):
+    save_dir: str = 'save/egodex_grasp_dit_v9_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# V9 Ablation: Local scene only (no global ViT)
+@dataclass
+class hot3d_full_dit_v9_local_only_flow(
+        data.hot3d_full,
+        model.motion_dit_v9_local_only,
+):
+    save_dir: str = 'save/hot3d_full_dit_v9_local_only_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# V9 Ablation: Global scene only (no local Perceiver)
+@dataclass
+class hot3d_full_dit_v9_global_only_flow(
+        data.hot3d_full,
+        model.motion_dit_v9_global_only,
+):
+    save_dir: str = 'save/hot3d_full_dit_v9_global_only_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
