@@ -69,6 +69,7 @@ class Text2MotionDatasetV2(data.Dataset):
                  dataset_name='grab',
                  use_precomputed_clip=False,
                  clip_features_path=None,
+                 t5_features_path=None,
                  # Scene point cloud options
                  use_scene_points=False,
                  scene_data_root='/mnt/ssd/DataSpace/HuajianZeng/hot3d_preprocessed',
@@ -83,6 +84,7 @@ class Text2MotionDatasetV2(data.Dataset):
         self.opt = opt
         self.dataset_name = dataset_name
         self.w_vectorizer = w_vectorizer
+        self.t5_features_path = t5_features_path
 
         # Scene point cloud options
         self.use_scene_points = use_scene_points and dataset_name == 'hot3d'
@@ -144,6 +146,34 @@ class Text2MotionDatasetV2(data.Dataset):
             self.clip_features = torch.load(clip_features_path)
             print(f'Loaded {len(self.clip_features)} CLIP embeddings')
             self.use_precomputed_clip = True
+
+        # Precomputed T5 features (for v11/v12 models)
+        self.t5_features = None
+        self.t5_masks = None
+        self.use_precomputed_t5 = False
+        # Auto-construct path if not provided
+        if t5_features_path is None:
+            text_dir_name = os.path.basename(opt.text_dir)
+            if 'grasp' in text_dir_name:
+                t5_suffix = 'grasp'
+            elif 'detailed' in text_dir_name:
+                t5_suffix = 'detailed'
+            else:
+                t5_suffix = 'simple'
+            t5_features_path = os.path.join(opt.data_root, f't5_features_{t5_suffix}.pt')
+        # Load if file exists
+        if t5_features_path is not None and os.path.exists(t5_features_path):
+            print(f'Loading precomputed T5 features from {t5_features_path}')
+            t5_data = torch.load(t5_features_path)
+            if isinstance(t5_data, dict) and 'embeddings' in t5_data:
+                self.t5_features = t5_data['embeddings']
+                self.t5_masks = t5_data.get('masks', None)
+                print(f'Loaded {len(self.t5_features)} T5 embeddings with masks')
+            else:
+                # Legacy format: just embeddings
+                self.t5_features = t5_data
+                print(f'Loaded {len(self.t5_features)} T5 embeddings (no masks)')
+            self.use_precomputed_t5 = True
 
         self.pointer = 0
         self.max_motion_length = opt.max_motion_length
@@ -714,6 +744,15 @@ class Text2MotionDatasetV2(data.Dataset):
                 # Caption not found in precomputed features - will fall back to on-the-fly encoding
                 pass
 
+        # Get precomputed T5 embedding if available (for v11/v12 models)
+        t5_emb = None
+        t5_mask = None
+        if self.use_precomputed_t5 and self.t5_features is not None:
+            if caption in self.t5_features:
+                t5_emb = self.t5_features[caption]
+                if self.t5_masks is not None and caption in self.t5_masks:
+                    t5_mask = self.t5_masks[caption]
+
         # Load scene points if enabled (aligned with motion coordinates)
         scene_points = None
         if self.use_scene_points:
@@ -725,7 +764,7 @@ class Text2MotionDatasetV2(data.Dataset):
             occ_map = self._load_occ_map(data_id)
 
         return word_embeddings, pos_one_hots, caption, sent_len, motion, m_length, '_'.join(
-            tokens), obj_bps, self.motion_enc_frames, motion_full, data_id, clip_emb, scene_points, occ_map
+            tokens), obj_bps, self.motion_enc_frames, motion_full, data_id, clip_emb, scene_points, occ_map, t5_emb, t5_mask
 
     def init_random_projection(self, save_at, scale: float, proj_matrix_name=''):
 

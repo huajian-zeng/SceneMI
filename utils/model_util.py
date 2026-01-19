@@ -21,12 +21,22 @@ def get_dit_model_class(dit_version: str):
     """Get the MDM_DiT class based on version string.
 
     Args:
-        dit_version: Version string ('v0', 'v1', ..., 'v9')
+        dit_version: Version string ('v0', 'v1', ..., 'v14')
 
     Returns:
         MDM_DiT class from the corresponding module
     """
-    if dit_version == 'v9':
+    if dit_version == 'v14':
+        from model.mdm_dit_v14 import MDM_DiT_v14 as MDM_DiT
+    elif dit_version == 'v13':
+        from model.mdm_dit_v13 import MDM_DiT_v13 as MDM_DiT
+    elif dit_version == 'v12':
+        from model.mdm_dit_v12 import MDM_DiT_v12 as MDM_DiT
+    elif dit_version == 'v11':
+        from model.mdm_dit_v11 import MDM_DiT_v11 as MDM_DiT
+    elif dit_version == 'v10':
+        from model.mdm_dit_v10 import MDM_DiT_v10 as MDM_DiT
+    elif dit_version == 'v9':
         from model.mdm_dit_v9 import MDM_DiT_v9 as MDM_DiT
     elif dit_version == 'v8':
         from model.mdm_dit_v8 import MDM_DiT_v8 as MDM_DiT
@@ -274,6 +284,15 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
         'grasp_frame': getattr(args, 'grasp_frame', 49),
         # Text token options (v9+)
         'num_text_tokens': getattr(args, 'num_text_tokens', 4),
+        # T5 encoder options (v11+)
+        't5_model_name': getattr(args, 't5_model_name', 'google/flan-t5-large'),
+        'text_max_length': getattr(args, 'text_max_length', 77),
+        # TMR alignment options (v12+)
+        'use_tmr_alignment': getattr(args, 'use_tmr_alignment', False),
+        'tmr_align_dim': getattr(args, 'tmr_align_dim', 512),
+        'tmr_temperature': getattr(args, 'tmr_temperature', 0.7),
+        'tmr_loss_weight': getattr(args, 'tmr_loss_weight', 0.1),
+        'tmr_motion_encoder_layers': getattr(args, 'tmr_motion_encoder_layers', 4),
     }
 
 

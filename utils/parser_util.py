@@ -334,13 +334,36 @@ class DataOptions:
     text_encoder_type: str = field(
         default="clip",
         metadata={
-            "help": "Type of text encoder to use: 'clip' or 'siglip'.",
-            "choices": ["clip", "siglip"]
+            "help": "Type of text encoder: 'clip' (pooled), 'clip_full' (77 tokens), 't5' (T5-large), 'siglip'.",
+            "choices": ["clip", "clip_full", "t5", "siglip"]
         })
     text_feature_dim: int = field(
         default=None,
-        metadata={"help": "Dimension of text features. CLIP=512, SigLIP=768. "
+        metadata={"help": "Dimension of text features. CLIP=512, SigLIP=768, T5-large=1024. "
                   "Auto-set based on text_encoder_type if not specified."})
+    clip_version: str = field(
+        default="ViT-B/32",
+        metadata={"help": "CLIP model version for 'clip' or 'clip_full' encoder types."})
+    t5_model_name: str = field(
+        default="google/flan-t5-large",
+        metadata={"help": "T5 model name for 't5' encoder type."})
+    text_max_length: int = field(
+        default=77,
+        metadata={"help": "Maximum text sequence length for T5/CLIP encoders."})
+
+    # TMR Alignment options (for v12)
+    use_tmr_alignment: bool = field(
+        default=False,
+        metadata={"help": "Enable TMR contrastive alignment loss (v12)."})
+    tmr_align_dim: int = field(
+        default=512,
+        metadata={"help": "Dimension of TMR alignment embeddings."})
+    tmr_temperature: float = field(
+        default=0.07,
+        metadata={"help": "Temperature for TMR contrastive loss."})
+    tmr_loss_weight: float = field(
+        default=0.1,
+        metadata={"help": "Weight for TMR alignment loss."})
 
     # Scene point cloud data options (for HOT3D dataset)
     # Note: Scene points are automatically loaded when use_scene_local is True

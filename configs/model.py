@@ -699,3 +699,571 @@ class motion_dit_v9_local_only(_motion_dit_v9):
 class motion_dit_v9_global_only(_motion_dit_v9):
     """DiT v9 with global scene only (for ablation study)."""
     use_scene_local: bool = False
+
+
+# ============================================================================
+# DiT v10: CLIP Full Sequence Cross-Attention (77 tokens)
+# - Text: Full CLIP token sequence (77 tokens) for real multi-token cross-attention
+# - Mask-based pose conditioning (from v7/CHOIS)
+# - BPS concatenation per-frame (from v7/CHOIS)
+# ============================================================================
+
+@dataclass
+class _motion_dit_v10(_motion):
+    """Base DiT v10 motion model: CLIP full sequence (77 tokens) cross-attention."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v10_prenorm'
+    dit_version: str = 'v10'
+    latent_dim: int = 512
+    ff_size: int = 1024
+    layers: int = 8
+    heads: int = 8
+    dropout: float = 0.1
+
+    # v10: CLIP full sequence cross-attention
+    text_encoder_type: str = 'clip_full'
+    clip_version: str = 'ViT-B/32'
+
+    # v10: CHOIS-style conditioning options (from v7)
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'full'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+
+@dataclass
+class _traj_dit_v10(_traj):
+    """Base DiT v10 trajectory model: CLIP full sequence cross-attention."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v10_prenorm'
+    dit_version: str = 'v10'
+    latent_dim: int = 256
+    ff_size: int = 512
+    layers: int = 8
+    heads: int = 4
+    dropout: float = 0.1
+
+    # v10: CLIP full sequence cross-attention
+    text_encoder_type: str = 'clip_full'
+    clip_version: str = 'ViT-B/32'
+
+    # v10: CHOIS-style conditioning options (from v7)
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'grasp'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+
+@dataclass
+class motion_dit_v10(_motion_dit_v10):
+    """DiT v10 for full motion generation.
+
+    Uses CLIP full token sequence (77 tokens) for real multi-token cross-attention,
+    providing richer text understanding than pooled embeddings.
+    """
+    pass
+
+
+@dataclass
+class motion_dit_v10_xl(_motion_dit_v10):
+    """Large DiT v10 for full motion generation."""
+    layers: int = 12
+
+
+@dataclass
+class traj_dit_v10(_traj_dit_v10):
+    """DiT v10 for grasp/trajectory generation."""
+    pass
+
+
+# ============================================================================
+# DiT v11: T5-Large Cross-Attention (MoLingo-style)
+# - Text: T5-large encoder (1024-dim, better compositional understanding)
+# - Mask-based pose conditioning (from v7/CHOIS)
+# - BPS concatenation per-frame (from v7/CHOIS)
+# ============================================================================
+
+@dataclass
+class _motion_dit_v11(_motion):
+    """Base DiT v11 motion model: T5-large cross-attention (MoLingo-style)."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v11_prenorm'
+    dit_version: str = 'v11'
+    latent_dim: int = 512
+    ff_size: int = 1024
+    layers: int = 8
+    heads: int = 8
+    dropout: float = 0.1
+
+    # v11: T5-large cross-attention
+    text_encoder_type: str = 't5'
+    t5_model_name: str = 'google/flan-t5-large'
+    text_max_length: int = 77
+
+    # v11: CHOIS-style conditioning options (from v7)
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'full'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+
+@dataclass
+class _traj_dit_v11(_traj):
+    """Base DiT v11 trajectory model: T5-large cross-attention."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v11_prenorm'
+    dit_version: str = 'v11'
+    latent_dim: int = 256
+    ff_size: int = 512
+    layers: int = 8
+    heads: int = 4
+    dropout: float = 0.1
+
+    # v11: T5-large cross-attention
+    text_encoder_type: str = 't5'
+    t5_model_name: str = 'google/flan-t5-large'
+    text_max_length: int = 77
+
+    # v11: CHOIS-style conditioning options (from v7)
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'grasp'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+
+@dataclass
+class motion_dit_v11(_motion_dit_v11):
+    """DiT v11 for full motion generation.
+
+    Uses T5-large encoder (like MoLingo paper) for better compositional
+    understanding of complex text descriptions.
+    """
+    pass
+
+
+@dataclass
+class motion_dit_v11_xl(_motion_dit_v11):
+    """Large DiT v11 for full motion generation."""
+    layers: int = 12
+
+
+@dataclass
+class traj_dit_v11(_traj_dit_v11):
+    """DiT v11 for grasp/trajectory generation."""
+    pass
+
+
+# ============================================================================
+# DiT v12: T5-Large + TMR Contrastive Alignment Loss
+# - Text: T5-large encoder (1024-dim)
+# - TMR: Contrastive alignment loss for explicit text-motion alignment
+# - Mask-based pose conditioning (from v7/CHOIS)
+# - BPS concatenation per-frame (from v7/CHOIS)
+# ============================================================================
+
+@dataclass
+class _motion_dit_v12(_motion):
+    """Base DiT v12 motion model: T5-large + TMR contrastive alignment."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v12_prenorm'
+    dit_version: str = 'v12'
+    latent_dim: int = 512
+    ff_size: int = 1024
+    layers: int = 8
+    heads: int = 8
+    dropout: float = 0.1
+
+    # v12: T5-large cross-attention
+    text_encoder_type: str = 't5'
+    t5_model_name: str = 'google/flan-t5-large'
+    text_max_length: int = 77
+
+    # v12: TMR contrastive alignment
+    use_tmr_alignment: bool = True
+    tmr_align_dim: int = 512
+    tmr_temperature: float = 0.7  # Same as original TMR paper
+    tmr_loss_weight: float = 0.1
+
+    # v12: CHOIS-style conditioning options (from v7)
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'full'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+
+@dataclass
+class _traj_dit_v12(_traj):
+    """Base DiT v12 trajectory model: T5-large + TMR contrastive alignment."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v12_prenorm'
+    dit_version: str = 'v12'
+    latent_dim: int = 256
+    ff_size: int = 512
+    layers: int = 8
+    heads: int = 4
+    dropout: float = 0.1
+
+    # v12: T5-large cross-attention
+    text_encoder_type: str = 't5'
+    t5_model_name: str = 'google/flan-t5-large'
+    text_max_length: int = 77
+
+    # v12: TMR contrastive alignment
+    use_tmr_alignment: bool = True
+    tmr_align_dim: int = 512
+    tmr_temperature: float = 0.7  # Same as original TMR paper
+    tmr_loss_weight: float = 0.1
+
+    # v12: CHOIS-style conditioning options (from v7)
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'grasp'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+
+@dataclass
+class motion_dit_v12(_motion_dit_v12):
+    """DiT v12 for full motion generation.
+
+    Uses T5-large encoder with TMR contrastive alignment loss to explicitly
+    align text and motion embeddings in a shared space, improving text-motion
+    correspondence.
+    """
+    pass
+
+
+@dataclass
+class motion_dit_v12_xl(_motion_dit_v12):
+    """Large DiT v12 for full motion generation."""
+    layers: int = 12
+
+
+@dataclass
+class traj_dit_v12(_traj_dit_v12):
+    """DiT v12 for grasp/trajectory generation."""
+    pass
+
+
+@dataclass
+class motion_dit_v12_no_tmr(_motion_dit_v12):
+    """DiT v12 without TMR loss (for ablation study)."""
+    use_tmr_alignment: bool = False
+
+
+# ============================================================================
+# DiT v13: V12 (T5-Large + TMR) + Direct Scene Cross-Attention
+# - Text: T5-large encoder (1024-dim)
+# - TMR: Contrastive alignment loss
+# - Scene: Direct cross-attention on scene points (from v8, NO Perceiver)
+# - Mask-based pose conditioning (from v7/CHOIS)
+# - BPS concatenation per-frame (from v7/CHOIS)
+# ============================================================================
+
+@dataclass
+class _motion_dit_v13(_motion):
+    """Base DiT v13 motion model: T5-large + TMR + direct scene cross-attention."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v13_prenorm'
+    dit_version: str = 'v13'
+    latent_dim: int = 512
+    ff_size: int = 1024
+    layers: int = 8
+    heads: int = 8
+    dropout: float = 0.1
+
+    # v13: T5-large cross-attention
+    text_encoder_type: str = 't5'
+    t5_model_name: str = 'google/flan-t5-large'
+    text_max_length: int = 77
+
+    # v13: TMR contrastive alignment
+    use_tmr_alignment: bool = True
+    tmr_align_dim: int = 512
+    tmr_temperature: float = 0.7
+    tmr_loss_weight: float = 0.1
+
+    # v13: CHOIS-style conditioning options
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'full'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+    # v13: Local scene cross-attention (from v8, NO Perceiver)
+    use_scene_local: bool = True
+    scene_feature_dim: int = 771  # 3 (xyz) + 768 (langfeat)
+    cross_attn_layers: str = 'all'
+    max_scene_points: int = 5000
+    scene_downsample: int = 5000
+    use_precomputed_local_scenes: bool = True
+
+
+@dataclass
+class _traj_dit_v13(_traj):
+    """Base DiT v13 trajectory model: T5-large + TMR + direct scene cross-attention."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v13_prenorm'
+    dit_version: str = 'v13'
+    latent_dim: int = 256
+    ff_size: int = 512
+    layers: int = 8
+    heads: int = 4
+    dropout: float = 0.1
+
+    # v13: T5-large cross-attention
+    text_encoder_type: str = 't5'
+    t5_model_name: str = 'google/flan-t5-large'
+    text_max_length: int = 77
+
+    # v13: TMR contrastive alignment
+    use_tmr_alignment: bool = True
+    tmr_align_dim: int = 512
+    tmr_temperature: float = 0.7
+    tmr_loss_weight: float = 0.1
+
+    # v13: CHOIS-style conditioning options
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'grasp'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+    # v13: Local scene cross-attention (from v8, NO Perceiver)
+    use_scene_local: bool = True
+    scene_feature_dim: int = 771
+    cross_attn_layers: str = 'all'
+    max_scene_points: int = 5000
+    scene_downsample: int = 5000
+    use_precomputed_local_scenes: bool = True
+
+
+@dataclass
+class motion_dit_v13(_motion_dit_v13):
+    """DiT v13 for full motion generation.
+
+    Combines T5-large text encoder with TMR contrastive alignment
+    and direct scene cross-attention (from v8).
+    """
+    pass
+
+
+@dataclass
+class motion_dit_v13_xl(_motion_dit_v13):
+    """Large DiT v13 for full motion generation."""
+    layers: int = 12
+
+
+@dataclass
+class traj_dit_v13(_traj_dit_v13):
+    """DiT v13 for grasp/trajectory generation."""
+    pass
+
+
+@dataclass
+class motion_dit_v13_no_scene(_motion_dit_v13):
+    """DiT v13 without scene conditioning (for ablation study)."""
+    use_scene_local: bool = False
+
+
+@dataclass
+class motion_dit_v13_no_tmr(_motion_dit_v13):
+    """DiT v13 without TMR loss (for ablation study)."""
+    use_tmr_alignment: bool = False
+
+
+# ============================================================================
+# DiT v14: V12 (T5-Large + TMR) + Perceiver Local Scene + ViT Global Scene
+# - Text: T5-large encoder (1024-dim)
+# - TMR: Contrastive alignment loss
+# - Local scene: Perceiver-compressed cross-attention (from v9)
+# - Global scene: ViT on occupancy map -> AdaLN (from v9)
+# - Mask-based pose conditioning (from v7/CHOIS)
+# - BPS concatenation per-frame (from v7/CHOIS)
+# ============================================================================
+
+@dataclass
+class _motion_dit_v14(_motion):
+    """Base DiT v14 motion model: T5-large + TMR + Perceiver + ViT global scene."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v14_prenorm'
+    dit_version: str = 'v14'
+    latent_dim: int = 512
+    ff_size: int = 1024
+    layers: int = 8
+    heads: int = 8
+    dropout: float = 0.1
+
+    # v14: T5-large cross-attention
+    text_encoder_type: str = 't5'
+    t5_model_name: str = 'google/flan-t5-large'
+    text_max_length: int = 77
+
+    # v14: TMR contrastive alignment
+    use_tmr_alignment: bool = True
+    tmr_align_dim: int = 512
+    tmr_temperature: float = 0.7
+    tmr_loss_weight: float = 0.1
+
+    # v14: CHOIS-style conditioning options
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'full'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+    # v14: Local scene with Perceiver (from v9)
+    use_scene_local: bool = True
+    scene_feature_dim: int = 771
+    cross_attn_layers: str = 'all'
+    max_scene_points: int = 5000
+    scene_downsample: int = 5000
+    use_precomputed_local_scenes: bool = True
+    perceiver_num_latents: int = 64
+    perceiver_num_layers: int = 2
+    perceiver_num_heads: int = 8
+
+    # v14: Global scene with ViT (from v9)
+    use_scene_global: bool = True
+    scene_size: int = 48
+    scene_channels: int = 24
+    vit_dim: int = 1024
+    vit_depth: int = 6
+    vit_heads: int = 16
+    vit_mlp_dim: int = 2048
+    occ_maps_path: str = './dataset/HOT3D_HANDS/occ_maps_48x24'
+
+
+@dataclass
+class _traj_dit_v14(_traj):
+    """Base DiT v14 trajectory model: T5-large + TMR + Perceiver + ViT global scene."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v14_prenorm'
+    dit_version: str = 'v14'
+    latent_dim: int = 256
+    ff_size: int = 512
+    layers: int = 8
+    heads: int = 4
+    dropout: float = 0.1
+
+    # v14: T5-large cross-attention
+    text_encoder_type: str = 't5'
+    t5_model_name: str = 'google/flan-t5-large'
+    text_max_length: int = 77
+
+    # v14: TMR contrastive alignment
+    use_tmr_alignment: bool = True
+    tmr_align_dim: int = 512
+    tmr_temperature: float = 0.7
+    tmr_loss_weight: float = 0.1
+
+    # v14: CHOIS-style conditioning options
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'grasp'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+    # v14: Local scene with Perceiver (from v9)
+    use_scene_local: bool = True
+    scene_feature_dim: int = 771
+    cross_attn_layers: str = 'all'
+    max_scene_points: int = 5000
+    scene_downsample: int = 5000
+    use_precomputed_local_scenes: bool = True
+    perceiver_num_latents: int = 64
+    perceiver_num_layers: int = 2
+    perceiver_num_heads: int = 8
+
+    # v14: Global scene with ViT (from v9)
+    use_scene_global: bool = True
+    scene_size: int = 48
+    scene_channels: int = 24
+    vit_dim: int = 1024
+    vit_depth: int = 6
+    vit_heads: int = 16
+    vit_mlp_dim: int = 2048
+    occ_maps_path: str = './dataset/HOT3D_HANDS/occ_maps_48x24'
+
+
+@dataclass
+class motion_dit_v14(_motion_dit_v14):
+    """DiT v14 for full motion generation.
+
+    Combines T5-large text encoder with TMR contrastive alignment,
+    Perceiver-compressed local scene cross-attention, and
+    ViT global scene encoding with AdaLN injection.
+    """
+    pass
+
+
+@dataclass
+class motion_dit_v14_xl(_motion_dit_v14):
+    """Large DiT v14 for full motion generation."""
+    layers: int = 12
+
+
+@dataclass
+class traj_dit_v14(_traj_dit_v14):
+    """DiT v14 for grasp/trajectory generation."""
+    pass
+
+
+@dataclass
+class motion_dit_v14_local_only(_motion_dit_v14):
+    """DiT v14 with local scene only (for ablation study)."""
+    use_scene_global: bool = False
+
+
+@dataclass
+class motion_dit_v14_global_only(_motion_dit_v14):
+    """DiT v14 with global scene only (for ablation study)."""
+    use_scene_local: bool = False
+
+
+@dataclass
+class motion_dit_v14_no_scene(_motion_dit_v14):
+    """DiT v14 without scene conditioning (for ablation study)."""
+    use_scene_local: bool = False
+    use_scene_global: bool = False
+
+
+@dataclass
+class motion_dit_v14_no_tmr(_motion_dit_v14):
+    """DiT v14 without TMR loss (for ablation study)."""
+    use_tmr_alignment: bool = False

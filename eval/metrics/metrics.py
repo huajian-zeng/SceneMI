@@ -88,25 +88,31 @@ class ObjectContactMetrics:
                                                     torch.Tensor([0.4395064455, 0.617598629942, 0.652231566745]).to(self.device))
                 penetr_mask = ~exterior.squeeze(dim=0)
 
+                # ALWAYS compute distance to closest point (needed for contact_ratio)
+                # This must be computed regardless of penetration status
+                if self._use_multiprocessing:
+                    self._dist_to_closets_point_on_obj = dist_to_closest_point_list[frame-start_id]
+                else:
+                    self._dist_to_closets_point_on_obj = _pre_compute_closest_dist(frame, obj_faces, obj_vertices, sbj_vertices)
+
+                # ALWAYS compute contact_ratio (independent of penetration)
+                # Contact = hand vertices close to object surface (within 5mm)
+                # Penetration = hand vertices INSIDE object mesh
+                # These are different concepts - contact can exist without penetration
+                contact_ratio = self.compute_contact_ratio(obj_faces=obj_faces, obj_vertices=obj_vertices[frame],
+                                                        sbj_vertices=sbj_vertices[frame])
+
+                # Only compute penetration metrics when there IS penetration
                 if penetr_mask.sum() == 0:
                     max_depth = 0.0
                     volume = 0.0
-                    contact_ratio = 0.0
                     ivu = 0.0
                 else:
-                    if self._use_multiprocessing:
-                        self._dist_to_closets_point_on_obj = dist_to_closest_point_list[frame-start_id]
-                    else:
-                        self._dist_to_closets_point_on_obj = _pre_compute_closest_dist(frame, obj_faces, obj_vertices, sbj_vertices)
-
                     max_depth, volume = self.compute_interpenetration_volume_depth_mesh_2_mesh(obj_faces=obj_faces,
                                                                                             obj_vertices=obj_vertices[frame],
                                                                                             sbj_faces=sbj_faces,
                                                                                             sbj_vertices=sbj_vertices[frame],
                                                                                             penetr_mask=penetr_mask.detach().cpu().numpy())
-
-                    contact_ratio = self.compute_contact_ratio(obj_faces=obj_faces, obj_vertices=obj_vertices[frame],
-                                                            sbj_vertices=sbj_vertices[frame])
                     contact_frames.append(frame-start_id)
 
                     # Compute IVU (Interpenetration Volume per contact Unit)
@@ -162,6 +168,42 @@ class ObjectContactMetrics:
         jerk_ang = compute_jerk(obj_poses[:,3:6])
 
         self.jerk = {"jerk_pos": jerk_pos, "jerk_ang": jerk_ang}
+
+        # Compute off-ground masks (following LatentHOI implementation)
+        # Off-ground detection: object is moving if mean vertex displacement > 1cm between frames
+        # IMPORTANT: Use the same frame range as ratio_list (start_id to end_id)
+        if start_id == -1 or start_id == end_id:
+            # Edge case: no valid frames, set single-element tensor to match ratio_list
+            off_ground_masks = torch.zeros((1,), dtype=torch.int32)
+        else:
+            if isinstance(obj_vertices, torch.Tensor):
+                obj_vertices_eval = obj_vertices[start_id:end_id]
+            else:
+                obj_vertices_eval = torch.tensor(obj_vertices[start_id:end_id])
+
+            if len(obj_vertices_eval) > 1:
+                obj_vertices_dis = obj_vertices_eval[1:] - obj_vertices_eval[:-1]
+                obj_vertices_dis = torch.norm(obj_vertices_dis, dim=-1).mean(dim=-1)
+                off_ground_masks = (obj_vertices_dis > 0.01).to(torch.int)
+                off_ground_masks = torch.cat([torch.zeros((1,), dtype=torch.int32), off_ground_masks], dim=0)
+            else:
+                off_ground_masks = torch.zeros((len(obj_vertices_eval),), dtype=torch.int32)
+
+        # Verify ratio_list and off_ground_masks have same length
+        assert len(ratio_list) == len(off_ground_masks), \
+            f"ratio_list ({len(ratio_list)}) and off_ground_masks ({len(off_ground_masks)}) must have same length"
+
+        # Store ratio_list and off_ground_masks for combined Phy computation later
+        # (Phy needs to combine both hands' contact ratios, done at higher level)
+        self.ratio_list = ratio_list
+        self.off_ground_masks = off_ground_masks
+
+        # Placeholder phy dict (actual Phy computed in evaluate_seqs with both hands)
+        self.phy = {
+            "phy_mean": 0.0,
+            "ratio_list": ratio_list,
+            "off_ground_masks": off_ground_masks,
+        }
 
         return
 

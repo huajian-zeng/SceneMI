@@ -199,7 +199,7 @@ def main():
     # Metrics containers (all metrics that may be returned by evaluators)
     metrics = {
         # Physics metrics
-        'iv': [], 'id': [], 'id_max': [], 'cr': [], 'ivu': [], 'jp': [], 'ja': [], 'nc': [],
+        'iv': [], 'id': [], 'id_max': [], 'cr': [], 'ivu': [], 'jp': [], 'ja': [], 'nc': [], 'phy': [],
         # Grasp reference metrics
         't_vels': [], 'handedness': [], 'grasp_error': [],
         # Acceleration metrics (always computed for HOT3D)
@@ -648,13 +648,43 @@ def main():
         # Mark that inpainted_motion is now in normalized space (not pose space)
         model_kwargs['y']['inpainted_in_pose_space'] = False
 
-        # Grasp pose for AdaLN conditioning (if model supports it)
+        # Grasp pose for AdaLN conditioning (if model supports it, v1-v4)
         # Uses last frame of grasp trajectory as the grasp target pose
         if getattr(args_interaction, 'use_grasp_condition', False):
             # grasp_traj_tensor shape: [bs, 108, 1, n_frames] -> extract last frame -> [bs, 108]
             grasp_pose = grasp_traj_tensor[:, :, 0, -1]  # [bs, 108]
             model_kwargs['y']['grasp_pose'] = grasp_pose
             print(f"[Grasp Conditioning] Using grasp pose (last frame) shape: {grasp_pose.shape}")
+
+        # x_start for mask-based pose conditioning (v6+ models)
+        # V6 uses x_pose_cond = x_start * (1 - cond_mask), where cond_mask marks unknown frames
+        # For 'full' mode: frames 0 and grasp_frame (49) are known
+        if getattr(args_interaction, 'use_pose_cond', False):
+            grasp_frame = getattr(args_interaction, 'grasp_frame', 49)
+            feature_dim = data_interaction.dataset.t2m_dataset.mean.shape[0]
+
+            # Create x_start in pose space [B, D, 1, T]
+            x_start_pose = torch.zeros(
+                (args.num_samples, feature_dim, 1, n_frames_post),
+                dtype=torch.float32).to(model_device)
+
+            # Frame 0: from GT initial pose
+            x_start_pose[:, :, 0, 0] = motion_gt[:, 0, :, 0]
+
+            # Grasp frame (49): hand trajectory from Stage 1's last frame, object from GT
+            # Hand trajectory (0:108) from Stage 1 output
+            x_start_pose[:, :obj_pose_idcs[0], 0, grasp_frame] = grasp_traj_tensor[:, :, 0, -1]
+            # Object pose (108:117) from GT frame 0 (object is static during grasp)
+            x_start_pose[:, obj_pose_idcs[0]:obj_pose_idcs[1], 0, grasp_frame] = motion_gt[:, 0, obj_pose_idcs[0]:obj_pose_idcs[1], 0]
+
+            # Transform to normalized space
+            x_start_normalized = data_interaction.dataset.t2m_dataset.transform_th(
+                x_start_pose.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+
+            model_kwargs['y']['x_start'] = x_start_normalized
+            print(f"[Pose Conditioning V6+] Using x_start for mask-based conditioning")
+            print(f"  x_start shape: {x_start_normalized.shape}")
+            print(f"  Conditioned frames: 0 and {grasp_frame}")
 
         if args_interaction.pre_grasp:
             model_kwargs['y']['inpainted_motion'] = inpaint_traj_p2p.to(model_device)

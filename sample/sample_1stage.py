@@ -123,7 +123,7 @@ def main():
     # Metrics containers (all metrics that may be returned by evaluators)
     metrics = {
         # Physics metrics
-        'iv': [], 'id': [], 'id_max': [], 'cr': [], 'ivu': [], 'jp': [], 'ja': [], 'nc': [],
+        'iv': [], 'id': [], 'id_max': [], 'cr': [], 'ivu': [], 'jp': [], 'ja': [], 'nc': [], 'phy': [],
         # Grasp reference metrics
         't_vels': [], 'handedness': [], 'grasp_error': [],
         # Acceleration metrics (always computed for HOT3D)
@@ -205,7 +205,7 @@ def main():
             model_kwargs['y']['target'] = target
             model_kwargs['y']['target_mask'] = target_mask
 
-            # Set grasp_pose for models trained with use_grasp_condition=True
+            # Set grasp_pose for models trained with use_grasp_condition=True (v1-v4)
             # Model expects grasp_pose = last frame of grasp phase (frame 49)
             # This matches 2-stage behavior where grasp_pose = Stage 1 last frame
             if getattr(args, 'use_grasp_condition', False):
@@ -214,6 +214,39 @@ def main():
                 grasp_pose = motion_gt[:, 0, :grasp_feature_dim, 49].to(model_device)  # GT frame 49
                 model_kwargs['y']['grasp_pose'] = grasp_pose
                 print(f"[Grasp Conditioning] Using GT grasp_pose (frame 49) shape: {grasp_pose.shape}")
+
+            # x_start for mask-based pose conditioning (v6+ models)
+            # V6 uses x_pose_cond = x_start * (1 - cond_mask), where cond_mask marks unknown frames
+            # In 1-stage mode, use GT for conditioned frames
+            if getattr(args, 'use_pose_cond', False):
+                grasp_frame = getattr(args, 'grasp_frame', 49)
+                pose_cond_type = getattr(args, 'pose_cond_type', 'full')
+                feature_dim = motion_gt.shape[2]
+                n_frames_total = motion_gt.shape[3]
+
+                # Create x_start in pose space [B, D, 1, T]
+                x_start_pose = torch.zeros(
+                    (args.batch_size, feature_dim, 1, n_frames_total),
+                    dtype=torch.float32).to(model_device)
+
+                # Frame 0: from GT initial pose
+                x_start_pose[:, :, 0, 0] = motion_gt[:, 0, :, 0]
+
+                # For 'full' mode, also set grasp frame (49) from GT
+                if pose_cond_type == 'full':
+                    x_start_pose[:, :, 0, grasp_frame] = motion_gt[:, 0, :, grasp_frame]
+
+                # Transform to normalized space
+                x_start_normalized = data.dataset.t2m_dataset.transform_th(
+                    x_start_pose.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+
+                model_kwargs['y']['x_start'] = x_start_normalized
+                print(f"[Pose Conditioning V6+] Using x_start for mask-based conditioning")
+                print(f"  x_start shape: {x_start_normalized.shape}")
+                if pose_cond_type == 'full':
+                    print(f"  Conditioned frames: 0 and {grasp_frame} (GT)")
+                else:
+                    print(f"  Conditioned frames: 0 only (GT)")
 
         # Save args
         save_args(args, out_path)

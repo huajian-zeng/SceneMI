@@ -25,6 +25,7 @@ METRICS_INFO = {
     'cr': ('up', '%', 'Contact Ratio'),
     'ivu': ('down', 'cm', 'Inter-penetration Volume per contact Unit'),
     'nc': ('up', 'frames', 'Num Contact Frames'),
+    'phy': ('up', '%', 'Physical Plausibility'),
 
     # Smoothness metrics
     'jp': ('down', 'm/s^3', 'Jerk (Position)'),
@@ -201,6 +202,8 @@ def extract_metrics_from_results(res: Dict, args, metrics: Dict) -> None:
             metrics['ja'].extend(res["jerk_ang"])
         if 'num_contact_frames' in res:
             metrics['nc'].extend(res["num_contact_frames"])
+        if 'phy' in res:
+            metrics['phy'].extend(res["phy"])
 
 
 def load_dataset(args, max_frames: int, n_frames: int, shuffle: bool = None):

@@ -79,6 +79,20 @@ def collate(batch):
             clip_embs_tensor = torch.stack(clip_embs, dim=0)
             cond['y'].update({'clip_emb': clip_embs_tensor})
 
+    # Collate precomputed T5 embeddings if available (for v11/v12 models)
+    if 't5_emb' in notnone_batches[0] and notnone_batches[0]['t5_emb'] is not None:
+        t5_embs = [b['t5_emb'] for b in notnone_batches]
+        # Check if all t5_embs are valid tensors
+        if all(emb is not None for emb in t5_embs):
+            t5_embs_tensor = torch.stack(t5_embs, dim=0)
+            cond['y'].update({'t5_emb': t5_embs_tensor})
+            # Also collate masks if available
+            if 't5_mask' in notnone_batches[0] and notnone_batches[0]['t5_mask'] is not None:
+                t5_masks = [b['t5_mask'] for b in notnone_batches]
+                if all(m is not None for m in t5_masks):
+                    t5_masks_tensor = torch.stack(t5_masks, dim=0)
+                    cond['y'].update({'t5_mask': t5_masks_tensor})
+
     # Extract initial position (frame 0) from motion_full
     # motion_full shape: [B, njoints, nfeats, T] -> initial_pos: [B, njoints * nfeats]
     if 'motion_full' in notnone_batches[0]:
@@ -146,6 +160,8 @@ def t2m_collate(batch):
         'clip_emb': b[11] if len(b) > 11 else None,
         'scene_points': b[12] if len(b) > 12 else None,
         'occ_map': b[13] if len(b) > 13 else None,
+        't5_emb': b[14] if len(b) > 14 else None,
+        't5_mask': b[15] if len(b) > 15 else None,
     } for b in batch]
 
     return collate(adapted_batch)

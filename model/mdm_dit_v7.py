@@ -190,8 +190,6 @@ class MDM_DiT_v7(nn.Module):
                  text_encoder_type="clip",
                  text_feature_dim=None,
                  siglip_model_name="google/siglip2-base-patch16-512",
-                 # Number of text tokens for cross-attention
-                 num_text_tokens=4,
                  # Mask-based pose conditioning (replaces initial_pos)
                  use_pose_cond=True,
                  pose_cond_type='grasp',  # 'grasp' (frame 0) or 'full' (frames 0 and 49)
@@ -208,7 +206,6 @@ class MDM_DiT_v7(nn.Module):
         # Text encoder settings
         self.text_encoder_type = text_encoder_type
         self.siglip_model_name = siglip_model_name
-        self.num_text_tokens = num_text_tokens
         # Auto-set text feature dimension based on encoder type
         if text_feature_dim is None:
             from model.text_encoders import get_text_feature_dim
@@ -332,15 +329,14 @@ class MDM_DiT_v7(nn.Module):
         # ============================================================
         if self.cond_mode != 'no_cond':
             if 'text' in self.cond_mode:
-                # Text token encoder for cross-attention (like v5)
+                # Text token encoder for cross-attention (single token, like v5)
                 self.text_token_encoder = nn.Sequential(
                     nn.Linear(self.text_feature_dim, self.latent_dim),
                     nn.LayerNorm(self.latent_dim),
                     nn.GELU(),
-                    nn.Linear(self.latent_dim, self.latent_dim * self.num_text_tokens),
                 )
-                print(f'[CrossAttn] TEXT TOKENS ({self.text_encoder_type}, '
-                      f'dim={self.text_feature_dim} -> {self.num_text_tokens} x {self.latent_dim})')
+                print(f'[CrossAttn] TEXT TOKEN ({self.text_encoder_type}, '
+                      f'dim={self.text_feature_dim} -> 1 x {self.latent_dim})')
                 self.clip_version = clip_version
                 if self.use_precomputed_clip:
                     print('Using precomputed text features - skipping text model loading')
@@ -480,10 +476,9 @@ class MDM_DiT_v7(nn.Module):
             # Apply mask for classifier-free guidance
             enc_text = self.mask_cond(enc_text, force_mask=force_mask)
 
-            # Create text tokens for cross-attention: [B, text_dim] -> [num_tokens, B, latent_dim]
-            text_tokens = self.text_token_encoder(enc_text)  # [B, num_tokens * latent_dim]
-            text_tokens = text_tokens.view(bs, self.num_text_tokens, self.latent_dim)
-            text_tokens = text_tokens.permute(1, 0, 2)  # [num_tokens, B, latent_dim]
+            # Create single text token for cross-attention: [B, text_dim] -> [1, B, latent_dim]
+            text_tokens = self.text_token_encoder(enc_text)  # [B, latent_dim]
+            text_tokens = text_tokens.unsqueeze(0)  # [1, B, latent_dim]
 
         # ============================================================
         # Concatenation conditions: pose_cond + BPS

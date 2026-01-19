@@ -260,6 +260,20 @@ class FlowMatching:
         # Model prediction (predicts x1)
         model_output = model(x_t, t, **model_kwargs)
 
+        # Handle tuple output from v12 (with TMR alignment loss)
+        tmr_loss_dict = None
+        if isinstance(model_output, tuple):
+            # Check if last element is a dict (TMR loss)
+            if len(model_output) >= 2 and isinstance(model_output[-1], dict):
+                if len(model_output) == 2:
+                    model_output, tmr_loss_dict = model_output
+                elif len(model_output) == 3:
+                    # two_head model with TMR
+                    model_output, output2, tmr_loss_dict = model_output
+            else:
+                # two_head model without TMR
+                model_output = model_output[0]
+
         # Get trajectory weights (for hand/object positions)
         weights = self._get_traj_weights(target, model_kwargs)
 
@@ -289,6 +303,14 @@ class FlowMatching:
 
         # Total loss
         terms["loss"] = terms["rot_mse"] + self.lambda_vel * terms.get("vel_mse", 0.0)
+
+        # Add TMR alignment loss (v12)
+        if tmr_loss_dict is not None:
+            terms["tmr_loss"] = tmr_loss_dict.get("tmr_loss", 0.0)
+            terms["tmr_acc_t2m"] = tmr_loss_dict.get("acc_t2m", 0.0)
+            terms["tmr_acc_m2t"] = tmr_loss_dict.get("acc_m2t", 0.0)
+            # tmr_loss already has weight applied in model
+            terms["loss"] = terms["loss"] + terms["tmr_loss"]
 
         return terms
 

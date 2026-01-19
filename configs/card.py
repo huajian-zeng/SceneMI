@@ -857,3 +857,391 @@ class hot3d_full_dit_v9_global_only_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+
+
+# ============================================================================
+# DiT V10 Configs: CLIP Full Sequence Cross-Attention (77 tokens)
+# Better text-motion alignment via real multi-token cross-attention
+# ============================================================================
+
+# GRAB Full with V10
+@dataclass
+class diffh2o_full_dit_v10_flow(
+        data.diffh2o_full_detailed,
+        model.motion_dit_v10,
+):
+    save_dir: str = 'save/diffh2o_full_dit_v10_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# GRAB Grasp with V10
+@dataclass
+class diffh2o_grasp_dit_v10_flow(
+        data.diffh2o_grasp,
+        model.traj_dit_v10,
+):
+    save_dir: str = 'save/diffh2o_grasp_dit_v10_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# HOT3D Full with V10
+@dataclass
+class hot3d_full_dit_v10_flow(
+        data.hot3d_full,
+        model.motion_dit_v10,
+):
+    save_dir: str = 'save/hot3d_full_dit_v10_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# HOT3D Grasp with V10
+@dataclass
+class hot3d_grasp_dit_v10_flow(
+        data.hot3d_grasp,
+        model.traj_dit_v10,
+):
+    save_dir: str = 'save/hot3d_grasp_dit_v10_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# EgoDex Full with V10
+@dataclass
+class egodex_full_dit_v10_flow(
+        data.egodex_full,
+        model.motion_dit_v10,
+):
+    save_dir: str = 'save/egodex_full_dit_v10_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    num_steps: int = 500_000
+    obj_enc: bool = True
+
+
+# EgoDex Grasp with V10
+@dataclass
+class egodex_grasp_dit_v10_flow(
+        data.egodex_grasp,
+        model.traj_dit_v10,
+):
+    save_dir: str = 'save/egodex_grasp_dit_v10_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# ============================================================================
+# DiT V11 Configs: T5-Large Cross-Attention (MoLingo-style)
+# Better compositional understanding of complex text descriptions
+# ============================================================================
+
+# GRAB Full with V11
+@dataclass
+class diffh2o_full_dit_v11_flow(
+        data.diffh2o_full_detailed,
+        model.motion_dit_v11,
+):
+    save_dir: str = 'save/diffh2o_full_dit_v11_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# GRAB Grasp with V11
+@dataclass
+class diffh2o_grasp_dit_v11_flow(
+        data.diffh2o_grasp,
+        model.traj_dit_v11,
+):
+    save_dir: str = 'save/diffh2o_grasp_dit_v11_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# HOT3D Full with V11
+@dataclass
+class hot3d_full_dit_v11_flow(
+        data.hot3d_full,
+        model.motion_dit_v11,
+):
+    save_dir: str = 'save/hot3d_full_dit_v11_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# HOT3D Grasp with V11
+@dataclass
+class hot3d_grasp_dit_v11_flow(
+        data.hot3d_grasp,
+        model.traj_dit_v11,
+):
+    save_dir: str = 'save/hot3d_grasp_dit_v11_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# EgoDex Full with V11
+@dataclass
+class egodex_full_dit_v11_flow(
+        data.egodex_full,
+        model.motion_dit_v11,
+):
+    save_dir: str = 'save/egodex_full_dit_v11_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    num_steps: int = 500_000
+    obj_enc: bool = True
+
+
+# EgoDex Grasp with V11
+@dataclass
+class egodex_grasp_dit_v11_flow(
+        data.egodex_grasp,
+        model.traj_dit_v11,
+):
+    save_dir: str = 'save/egodex_grasp_dit_v11_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# ============================================================================
+# DiT V12 Configs: T5-Large + TMR Contrastive Alignment Loss
+# Explicit text-motion alignment in shared embedding space
+# ============================================================================
+
+# GRAB Full with V12
+@dataclass
+class diffh2o_full_dit_v12_flow(
+        data.diffh2o_full_detailed,
+        model.motion_dit_v12,
+):
+    save_dir: str = 'save/diffh2o_full_dit_v12_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# GRAB Grasp with V12
+@dataclass
+class diffh2o_grasp_dit_v12_flow(
+        data.diffh2o_grasp,
+        model.traj_dit_v12,
+):
+    save_dir: str = 'save/diffh2o_grasp_dit_v12_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# HOT3D Full with V12
+@dataclass
+class hot3d_full_dit_v12_flow(
+        data.hot3d_full,
+        model.motion_dit_v12,
+):
+    save_dir: str = 'save/hot3d_full_dit_v12_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# HOT3D Grasp with V12
+@dataclass
+class hot3d_grasp_dit_v12_flow(
+        data.hot3d_grasp,
+        model.traj_dit_v12,
+):
+    save_dir: str = 'save/hot3d_grasp_dit_v12_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# EgoDex Full with V12
+@dataclass
+class egodex_full_dit_v12_flow(
+        data.egodex_full,
+        model.motion_dit_v12,
+):
+    save_dir: str = 'save/egodex_full_dit_v12_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    num_steps: int = 500_000
+    obj_enc: bool = True
+
+
+# EgoDex Grasp with V12
+@dataclass
+class egodex_grasp_dit_v12_flow(
+        data.egodex_grasp,
+        model.traj_dit_v12,
+):
+    save_dir: str = 'save/egodex_grasp_dit_v12_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# V12 Ablation: Without TMR loss
+@dataclass
+class hot3d_full_dit_v12_no_tmr_flow(
+        data.hot3d_full,
+        model.motion_dit_v12_no_tmr,
+):
+    save_dir: str = 'save/hot3d_full_dit_v12_no_tmr_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# ============================================================================
+# V13: T5-Large + TMR + Direct Scene Cross-Attention (from V8)
+# ============================================================================
+
+# HOT3D Full with V13
+@dataclass
+class hot3d_full_dit_v13_flow(
+        data.hot3d_full,
+        model.motion_dit_v13,
+):
+    save_dir: str = 'save/hot3d_full_dit_v13_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# HOT3D Grasp with V13
+@dataclass
+class hot3d_grasp_dit_v13_flow(
+        data.hot3d_grasp,
+        model.traj_dit_v13,
+):
+    save_dir: str = 'save/hot3d_grasp_dit_v13_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# V13 XL variant
+@dataclass
+class hot3d_full_dit_v13_xl_flow(
+        data.hot3d_full,
+        model.motion_dit_v13_xl,
+):
+    save_dir: str = 'save/hot3d_full_dit_v13_xl_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# V13 Ablation: Without scene conditioning
+@dataclass
+class hot3d_full_dit_v13_no_scene_flow(
+        data.hot3d_full,
+        model.motion_dit_v13_no_scene,
+):
+    save_dir: str = 'save/hot3d_full_dit_v13_no_scene_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# V13 Ablation: Without TMR loss
+@dataclass
+class hot3d_full_dit_v13_no_tmr_flow(
+        data.hot3d_full,
+        model.motion_dit_v13_no_tmr,
+):
+    save_dir: str = 'save/hot3d_full_dit_v13_no_tmr_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+
+# ============================================================================
+# V14: T5-Large + TMR + Perceiver Local Scene + ViT Global Scene (from V9)
+# ============================================================================
+
+# HOT3D Full with V14
+@dataclass
+class hot3d_full_dit_v14_flow(
+        data.hot3d_full,
+        model.motion_dit_v14,
+):
+    save_dir: str = 'save/hot3d_full_dit_v14_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# HOT3D Grasp with V14
+@dataclass
+class hot3d_grasp_dit_v14_flow(
+        data.hot3d_grasp,
+        model.traj_dit_v14,
+):
+    save_dir: str = 'save/hot3d_grasp_dit_v14_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# V14 XL variant
+@dataclass
+class hot3d_full_dit_v14_xl_flow(
+        data.hot3d_full,
+        model.motion_dit_v14_xl,
+):
+    save_dir: str = 'save/hot3d_full_dit_v14_xl_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# V14 Ablation: Local scene only
+@dataclass
+class hot3d_full_dit_v14_local_only_flow(
+        data.hot3d_full,
+        model.motion_dit_v14_local_only,
+):
+    save_dir: str = 'save/hot3d_full_dit_v14_local_only_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# V14 Ablation: Global scene only
+@dataclass
+class hot3d_full_dit_v14_global_only_flow(
+        data.hot3d_full,
+        model.motion_dit_v14_global_only,
+):
+    save_dir: str = 'save/hot3d_full_dit_v14_global_only_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# V14 Ablation: Without scene conditioning
+@dataclass
+class hot3d_full_dit_v14_no_scene_flow(
+        data.hot3d_full,
+        model.motion_dit_v14_no_scene,
+):
+    save_dir: str = 'save/hot3d_full_dit_v14_no_scene_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+
+# V14 Ablation: Without TMR loss
+@dataclass
+class hot3d_full_dit_v14_no_tmr_flow(
+        data.hot3d_full,
+        model.motion_dit_v14_no_tmr,
+):
+    save_dir: str = 'save/hot3d_full_dit_v14_no_tmr_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True

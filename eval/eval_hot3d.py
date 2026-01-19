@@ -113,7 +113,8 @@ def compute_all_metrics(_vertices_sbj, _faces_sbj, _verts_obj, _faces_obj, obj_p
     contact_ratio_pred = contact_collision_metric.contact_ratio
     ivu_pred = contact_collision_metric.ivu
     jerk = contact_collision_metric.jerk
-    return {**volume_pred, **depth_pred, **contact_ratio_pred, **ivu_pred, **jerk}
+    phy = contact_collision_metric.phy
+    return {**volume_pred, **depth_pred, **contact_ratio_pred, **ivu_pred, **jerk, **phy}
 
 
 def nearest_point(A, B, topk=1):
@@ -214,6 +215,7 @@ class EvalNodeHOT3D:
         ivu = []
         jerk_pos = []
         jerk_ang = []
+        phy = []  # Physical Plausibility
         acc_glob_pos_list = []
         acc_loc_pos_list = []
         acc_glob_rot_list = []
@@ -295,6 +297,30 @@ class EvalNodeHOT3D:
                 jerk_pos.append(res_l['jerk_pos'])
                 jerk_ang.append(res_l['jerk_ang'])
 
+                # Physical Plausibility (following LatentHOI: combine both hands' contact ratios)
+                ratio_list_l = res_l.get('ratio_list', [])
+                ratio_list_r = res_r.get('ratio_list', [])
+                off_ground_masks = res_l.get('off_ground_masks', res_r.get('off_ground_masks', None))
+
+                if off_ground_masks is not None and (ratio_list_l or ratio_list_r):
+                    # Combine contact ratios from both hands (sum) or use single hand
+                    if ratio_list_l and ratio_list_r:
+                        in_contact_ratio = torch.tensor([x + y for x, y in zip(ratio_list_l, ratio_list_r)])
+                    elif ratio_list_r:
+                        in_contact_ratio = torch.tensor(ratio_list_r)
+                    else:
+                        in_contact_ratio = torch.tensor(ratio_list_l)
+
+                    in_contact_flag = (in_contact_ratio > 0.02).to(torch.int)  # >2% combined contact
+                    off_ground_mask_bool = off_ground_masks > 0
+
+                    if off_ground_mask_bool.sum() > 0:
+                        # Phy = proportion of off-ground frames with good contact (>2%)
+                        phy_val = (torch.masked_select(in_contact_flag, off_ground_mask_bool).sum() / off_ground_mask_bool.sum()).item()
+                    else:
+                        phy_val = 0.0
+                    phy.append(phy_val)
+
                 print('inter volume', np.mean([res_l['inter_volume_mean'] + res_r['inter_volume_mean']]) * 1e6)
                 print('inter depth', np.mean([res_l['inter_depth_mean'] + res_r['inter_depth_mean']]) * 1e3)
                 print('inter depth max', np.max([res_l['inter_depth_max'], res_r['inter_depth_max']]) * 1e3)
@@ -329,6 +355,7 @@ class EvalNodeHOT3D:
             res_dict['jerk_pos'] = np.array(jerk_pos)
             res_dict['jerk_ang'] = np.array(jerk_ang)
             res_dict['num_contact_frames'] = np.array(num_contact_frames)
+            res_dict['phy'] = np.array(phy)
 
             res_dict['inter_volume_mean'] = np.mean(inter_volume) if inter_volume else 0
             res_dict['inter_depth_mean'] = np.mean(inter_depth) if inter_depth else 0
@@ -337,6 +364,7 @@ class EvalNodeHOT3D:
             res_dict['jerk_pos_mean'] = np.mean(jerk_pos) if jerk_pos else 0
             res_dict['jerk_ang_mean'] = np.mean(jerk_ang) if jerk_ang else 0
             res_dict['num_contact_frames_mean'] = np.mean(num_contact_frames) if num_contact_frames else 0
+            res_dict['phy_mean'] = np.mean(phy) if phy else 0
 
         return res_dict
 
