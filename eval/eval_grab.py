@@ -217,8 +217,8 @@ class EvalNode:
                 print('grasp_error', np.mean(grasp_error_list))
                 print('transition_velocity', np.mean(t_vel_list))
             if eval_physics:
-            
-                res_l, res_r = self.evaluate_physics(feature_vec, hand_l, hand_r, obj_mesh, num_downsample_frames)
+                # Use downsampled feature_vec to match hand_seq frames
+                res_l, res_r = self.evaluate_physics(feature_vec[downsampled_idcs], hand_l, hand_r, obj_mesh, num_downsample_frames)
 
 
                 inter_volume.append(np.mean([res_l['inter_volume_mean']+res_r['inter_volume_mean']])*1e6)

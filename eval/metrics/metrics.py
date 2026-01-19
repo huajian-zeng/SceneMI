@@ -88,31 +88,28 @@ class ObjectContactMetrics:
                                                     torch.Tensor([0.4395064455, 0.617598629942, 0.652231566745]).to(self.device))
                 penetr_mask = ~exterior.squeeze(dim=0)
 
-                # ALWAYS compute distance to closest point (needed for contact_ratio)
-                # This must be computed regardless of penetration status
-                if self._use_multiprocessing:
-                    self._dist_to_closets_point_on_obj = dist_to_closest_point_list[frame-start_id]
-                else:
-                    self._dist_to_closets_point_on_obj = _pre_compute_closest_dist(frame, obj_faces, obj_vertices, sbj_vertices)
-
-                # ALWAYS compute contact_ratio (independent of penetration)
-                # Contact = hand vertices close to object surface (within 5mm)
-                # Penetration = hand vertices INSIDE object mesh
-                # These are different concepts - contact can exist without penetration
-                contact_ratio = self.compute_contact_ratio(obj_faces=obj_faces, obj_vertices=obj_vertices[frame],
-                                                        sbj_vertices=sbj_vertices[frame])
-
-                # Only compute penetration metrics when there IS penetration
+                # Match LatentHOI behavior: only compute contact_ratio when penetration exists
+                # This is stricter than distance-based contact detection
                 if penetr_mask.sum() == 0:
                     max_depth = 0.0
                     volume = 0.0
+                    contact_ratio = 0.0  # LatentHOI: contact=0 when no penetration
                     ivu = 0.0
                 else:
+                    # Compute distance to closest point (needed for contact_ratio and max_depth)
+                    if self._use_multiprocessing:
+                        self._dist_to_closets_point_on_obj = dist_to_closest_point_list[frame-start_id]
+                    else:
+                        self._dist_to_closets_point_on_obj = _pre_compute_closest_dist(frame, obj_faces, obj_vertices, sbj_vertices)
+
                     max_depth, volume = self.compute_interpenetration_volume_depth_mesh_2_mesh(obj_faces=obj_faces,
                                                                                             obj_vertices=obj_vertices[frame],
                                                                                             sbj_faces=sbj_faces,
                                                                                             sbj_vertices=sbj_vertices[frame],
                                                                                             penetr_mask=penetr_mask.detach().cpu().numpy())
+
+                    contact_ratio = self.compute_contact_ratio(obj_faces=obj_faces, obj_vertices=obj_vertices[frame],
+                                                            sbj_vertices=sbj_vertices[frame])
                     contact_frames.append(frame-start_id)
 
                     # Compute IVU (Interpenetration Volume per contact Unit)
