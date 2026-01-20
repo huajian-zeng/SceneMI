@@ -17,8 +17,10 @@ import trimesh.registration
 from aitviewer.headless import HeadlessRenderer
 from aitviewer.models.smpl import SMPLLayer
 from aitviewer.renderables.meshes import Meshes
+from aitviewer.renderables.point_clouds import PointClouds
 from aitviewer.renderables.smpl import SMPLSequence
 from aitviewer.viewer import Viewer
+from pathlib import Path
 from pytorch3d.transforms.rotation_conversions import rotation_6d_to_matrix
 from scipy.spatial.transform import Rotation as R
 from vis_utils import GENDER_MAP, make_mano_sequence_wt
@@ -85,6 +87,10 @@ def render_sequence(
     range_min=0,
     range_max=20,
     dataset='grab',
+    output_fps=30,
+    show_scene=False,
+    local_scenes_path=None,
+    scene_point_size=3.0,
 ):
     assert range_max > range_min, "range_max must be greater than range_min"
 
@@ -99,6 +105,10 @@ def render_sequence(
     v = (
             HeadlessRenderer(size=resolution) if save_video else Viewer(size=resolution)
         )
+
+    # Set playback FPS to control animation speed
+    # This is the key setting that determines real-time playback speed
+    v.playback_fps = output_fps
 
     ### Camera settings
     v.scene.camera.fov = 40
@@ -422,6 +432,52 @@ def render_sequence(
             v.scene.add(mesh_frame, seq_l_mesh, seq_r_mesh)
             print(f"[DEBUG VIS]   Meshes added to scene in {time.time() - scene_add_start:.2f}s")
 
+            ### Add scene point cloud if requested (HOT3D only)
+            if show_scene and dataset == 'hot3d' and local_scenes_path is not None:
+                scene_path = Path(local_scenes_path) / f"{seq_name}.npz"
+                if scene_path.exists():
+                    print(f"[DEBUG VIS]   Loading scene point cloud from {scene_path}...")
+                    scene_load_start = time.time()
+                    scene_data = np.load(str(scene_path))
+                    scene_xyz = scene_data['xyz'].astype(np.float32)
+                    scene_features = scene_data['features'].astype(np.float32)
+
+                    # Filter out padded zeros
+                    valid_mask = np.abs(scene_xyz).sum(axis=1) > 1e-6
+                    scene_xyz = scene_xyz[valid_mask]
+                    scene_features = scene_features[valid_mask]
+
+                    print(f"[DEBUG VIS]   Loaded {len(scene_xyz)} scene points")
+
+                    # PCA for coloring (768D -> 3D RGB)
+                    from sklearn.decomposition import PCA
+                    if len(scene_features) > 3:
+                        pca = PCA(n_components=3)
+                        pca_colors = pca.fit_transform(scene_features)
+                        pca_min = pca_colors.min(axis=0)
+                        pca_max = pca_colors.max(axis=0)
+                        pca_range = pca_max - pca_min
+                        pca_range[pca_range < 1e-6] = 1.0
+                        pca_colors = (pca_colors - pca_min) / pca_range
+                    else:
+                        pca_colors = np.ones((len(scene_xyz), 3)) * 0.5
+
+                    # Add alpha channel (RGBA required by aitviewer)
+                    alpha = np.ones((len(scene_xyz), 1), dtype=np.float32)
+                    pca_colors = np.concatenate([pca_colors, alpha], axis=1)
+
+                    # Add to aitviewer scene
+                    scene_pc = PointClouds(
+                        points=scene_xyz[np.newaxis],  # Shape: (1, N, 3)
+                        colors=pca_colors[np.newaxis],  # Shape: (1, N, 4)
+                        point_size=scene_point_size,
+                        z_up=True,
+                    )
+                    v.scene.add(scene_pc)
+                    print(f"[DEBUG VIS]   Scene point cloud added in {time.time() - scene_load_start:.2f}s")
+                else:
+                    print(f"[DEBUG VIS]   Warning: Scene file not found: {scene_path}")
+
             ### Visualization of grasp keyframes
             if keyframe_vis:
                 feature_vec_kf = feature_vec_in.item()["gt_kf"][
@@ -562,7 +618,7 @@ def render_sequence(
                     + str(count).zfill(4)
                     + gt_suffix,
                     quality="high",
-                    output_fps=30,
+                    output_fps=output_fps,
                 )
                 video_save_time = time.time() - video_save_start
                 print(f"[DEBUG VIS]   Video saved in {video_save_time:.2f}s")
@@ -577,7 +633,7 @@ def render_sequence(
 
                 nodes = v.scene.nodes.copy()
                 for node in nodes:
-                    if node.name == "Meshes":
+                    if node.name in ["Meshes", "PointClouds"]:
                         v.scene.remove(node)
             ### Count the actual number of sequences (if some are skipped)
             count += 1
@@ -607,7 +663,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Script with command line arguments")
 
     parser.add_argument(
-        "--folder_path", type=str, required=True, help="Folder path containing results_test_objects_unseen.npy"
+        "--folder_path", type=str, required=True, help="Folder path containing results_test_*.npy (objects_unseen, random, or scenes_unseen)"
     )
     parser.add_argument("--is_pca", action="store_true", default=True, help="If PCA representation is used for the pose representation")
     parser.add_argument("--pre_grasp", action="store_true", default=False, help="If only the pre-grasp pose is used for the visualization")
@@ -619,13 +675,29 @@ if __name__ == "__main__":
     parser.add_argument("--range_max", default=1000, type=int, help="The index of the last sequence to be visualized")
     parser.add_argument("--resolution", default="low", type=str, help="The resolution of the visualization. Either 'high', 'medium', or 'low'")
     parser.add_argument("--dataset", default="grab", type=str, choices=["grab", "hot3d", "egodex"], help="Dataset type: 'grab', 'hot3d', or 'egodex'")
+    parser.add_argument("--output_fps", default=30, type=int, help="Output video FPS (HOT3D: 15, GRAB: 30)")
+    parser.add_argument("--show_scene", action="store_true", default=False, help="Show local scene point cloud (HOT3D only)")
+    parser.add_argument("--local_scenes_path", type=str, default="dataset/HOT3D_HANDS/local_scenes_5000",
+                        help="Path to pre-computed local scenes directory")
+    parser.add_argument("--scene_point_size", type=float, default=3.0, help="Point size for scene visualization")
 
     args = parser.parse_args()
 
     # Construct full file path from folder path
-    file_path = os.path.join(args.folder_path, "results_test_objects_unseen.npy")
-    if not os.path.exists(file_path):
-        raise FileNotFoundError(f"Results file not found: {file_path}")
+    # Try multiple possible file names
+    possible_names = [
+        "results_test_objects_unseen.npy",
+        "results_test_random.npy",
+        "results_test_scenes_unseen.npy",
+    ]
+    file_path = None
+    for name in possible_names:
+        candidate = os.path.join(args.folder_path, name)
+        if os.path.exists(candidate):
+            file_path = candidate
+            break
+    if file_path is None:
+        raise FileNotFoundError(f"Results file not found in {args.folder_path}. Tried: {possible_names}")
 
     render_sequence(
         file_path,
@@ -638,4 +710,8 @@ if __name__ == "__main__":
         args.range_min,
         args.range_max,
         args.dataset,
+        args.output_fps,
+        args.show_scene,
+        args.local_scenes_path,
+        args.scene_point_size,
     )

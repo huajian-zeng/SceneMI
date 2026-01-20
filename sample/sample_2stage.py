@@ -180,7 +180,12 @@ def main():
 
     # Determine number of repetitions
     if args.eval_entire_set:
-        num_reps = len(data.dataset.t2m_dataset.name_list) // args.batch_size * args.num_repetitions
+        # Use min of grasp and interaction dataset sizes to avoid StopIteration
+        dataset_size = min(
+            len(data.dataset.t2m_dataset.name_list),
+            len(data_interaction.dataset.t2m_dataset.name_list)
+        )
+        num_reps = dataset_size // args.batch_size * args.num_repetitions
     else:
         num_reps = args.num_repetitions
     print(f"NUM REPS: {num_reps}")
@@ -251,18 +256,26 @@ def main():
             motion_gt, model_kwargs = next(iterator)
             texts = model_kwargs['y']['text']
 
-            for _ in range(rep_i):
-                motion_gt_grasp, model_kwargs_grasp = next(iterator_pre)
-                texts_pre = model_kwargs_grasp['y']['text']
-                motion_gt, model_kwargs = next(iterator)
-                texts = model_kwargs['y']['text']
+            try:
+                for _ in range(rep_i):
+                    motion_gt_grasp, model_kwargs_grasp = next(iterator_pre)
+                    texts_pre = model_kwargs_grasp['y']['text']
+                    motion_gt, model_kwargs = next(iterator)
+                    texts = model_kwargs['y']['text']
+            except StopIteration:
+                print(f"Warning: Dataset exhausted at rep_i={rep_i}, skipping remaining reps")
+                break
         else:
             iterator_pre = iter(data)
             iterator = iter(data_interaction)
 
-            for _ in range(rep_i + 1):
-                motion_gt_grasp, model_kwargs_grasp = next(iterator_pre)
-                motion_gt, model_kwargs = next(iterator)
+            try:
+                for _ in range(rep_i + 1):
+                    motion_gt_grasp, model_kwargs_grasp = next(iterator_pre)
+                    motion_gt, model_kwargs = next(iterator)
+            except StopIteration:
+                print(f"Warning: Dataset exhausted at rep_i={rep_i}, skipping remaining reps")
+                break
 
             collate_args = [{
                 'inp': torch.zeros(n_frames),
