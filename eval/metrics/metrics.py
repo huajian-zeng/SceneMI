@@ -23,16 +23,41 @@ def _pre_compute_closest_dist(frame, obj_faces, obj_vertices, sbj_vertices):
 
 
 class ObjectContactMetrics:
-    def __init__(self, device, use_multiprocessing=True):
+    def __init__(self, device, use_multiprocessing=True, use_distance_based_contact=False, contact_threshold=0.005):
+        """
+        Initialize ObjectContactMetrics.
+
+        Args:
+            device: torch device
+            use_multiprocessing: whether to use multiprocessing for distance computation
+            use_distance_based_contact: if True, use distance-based contact detection (within threshold)
+                                        instead of penetration-based. Recommended for HOT3D
+                                        where object meshes may have topology issues causing
+                                        unreliable penetration detection.
+            contact_threshold: distance threshold in meters for contact detection (default 5mm=0.005)
+                               Use larger values (e.g., 10mm=0.01) for HOT3D due to mesh alignment.
+        """
         self.volume = {}
         self.depth = {}
         self.contact_ratio = {}
         self.ivu = {}
 
         self._use_multiprocessing = use_multiprocessing
+        self._use_distance_based_contact = use_distance_based_contact
+        self._contact_threshold = contact_threshold
         self.device = device
         self.pool = multiprocessing.Pool(64)
         return
+
+    def cleanup(self):
+        """Call explicitly when done with all evaluations."""
+        if hasattr(self, 'pool') and self.pool is not None:
+            self.pool.close()
+            self.pool.join()
+            self.pool = None
+
+    def __del__(self):
+        self.cleanup()
 
     def compute_mesh_area(self, vertices, faces):
         """
@@ -77,51 +102,85 @@ class ObjectContactMetrics:
             if self._use_multiprocessing:
                 dist_to_closest_point_list = self.pool.starmap(_pre_compute_closest_dist, zip(np.arange(start=start_id, stop=end_id), repeat(obj_faces),
                                                                                      repeat(obj_vertices), repeat(sbj_vertices)))
-                self.pool.close()
-                self.pool.join()
 
 
             for frame in range(start_id, end_id):
-                obj_triangles = obj_vertices[:,obj_faces.numpy()]
-                exterior = contactutils.batch_mesh_contains_points(sbj_vertices[None, frame, :].float().to(self.device),
-                                                    obj_triangles[None, frame, :, :].float().to(self.device),
-                                                    torch.Tensor([0.4395064455, 0.617598629942, 0.652231566745]).to(self.device))
-                penetr_mask = ~exterior.squeeze(dim=0)
-
-                # Match LatentHOI behavior: only compute contact_ratio when penetration exists
-                # This is stricter than distance-based contact detection
-                if penetr_mask.sum() == 0:
-                    max_depth = 0.0
-                    volume = 0.0
-                    contact_ratio = 0.0  # LatentHOI: contact=0 when no penetration
-                    ivu = 0.0
+                # Compute distance to closest point (always needed for distance-based contact)
+                if self._use_multiprocessing:
+                    self._dist_to_closets_point_on_obj = dist_to_closest_point_list[frame-start_id]
                 else:
-                    # Compute distance to closest point (needed for contact_ratio and max_depth)
-                    if self._use_multiprocessing:
-                        self._dist_to_closets_point_on_obj = dist_to_closest_point_list[frame-start_id]
-                    else:
-                        self._dist_to_closets_point_on_obj = _pre_compute_closest_dist(frame, obj_faces, obj_vertices, sbj_vertices)
+                    self._dist_to_closets_point_on_obj = _pre_compute_closest_dist(frame, obj_faces, obj_vertices, sbj_vertices)
 
-                    max_depth, volume = self.compute_interpenetration_volume_depth_mesh_2_mesh(obj_faces=obj_faces,
-                                                                                            obj_vertices=obj_vertices[frame],
-                                                                                            sbj_faces=sbj_faces,
-                                                                                            sbj_vertices=sbj_vertices[frame],
-                                                                                            penetr_mask=penetr_mask.detach().cpu().numpy())
-
+                if self._use_distance_based_contact:
+                    # Distance-based contact detection (recommended for HOT3D)
+                    # Count vertices within contact_threshold as in contact
                     contact_ratio = self.compute_contact_ratio(obj_faces=obj_faces, obj_vertices=obj_vertices[frame],
-                                                            sbj_vertices=sbj_vertices[frame])
-                    contact_frames.append(frame-start_id)
+                                                               sbj_vertices=sbj_vertices[frame],
+                                                               in_contact_threshold=self._contact_threshold)
+                    has_contact = contact_ratio > 0
 
-                    # Compute IVU (Interpenetration Volume per contact Unit)
-                    # IVU = Interpenetration Volume (cm^3) / Contact Region (cm^2)
-                    # Contact Region = Contact Ratio * Mesh Area (cm^2)
-                    # Volume is in m^3, convert to cm^3 (multiply by 1e6)
+                    if has_contact:
+                        # Also compute penetration for volume/depth stats
+                        obj_triangles = obj_vertices[:,obj_faces.numpy()]
+                        exterior = contactutils.batch_mesh_contains_points(sbj_vertices[None, frame, :].float().to(self.device),
+                                                            obj_triangles[None, frame, :, :].float().to(self.device),
+                                                            torch.Tensor([0.4395064455, 0.617598629942, 0.652231566745]).to(self.device))
+                        penetr_mask = ~exterior.squeeze(dim=0)
+
+                        if penetr_mask.sum() > 0:
+                            max_depth, volume = self.compute_interpenetration_volume_depth_mesh_2_mesh(obj_faces=obj_faces,
+                                                                                                    obj_vertices=obj_vertices[frame],
+                                                                                                    sbj_faces=sbj_faces,
+                                                                                                    sbj_vertices=sbj_vertices[frame],
+                                                                                                    penetr_mask=penetr_mask.detach().cpu().numpy())
+                        else:
+                            max_depth = 0.0
+                            volume = 0.0
+                        contact_frames.append(frame-start_id)
+                    else:
+                        max_depth = 0.0
+                        volume = 0.0
+
+                    # Compute IVU
                     volume_cm3 = volume * 1e6
                     contact_region_cm2 = contact_ratio * sbj_mesh_area_cm2
                     if contact_region_cm2 > 0:
                         ivu = volume_cm3 / contact_region_cm2
                     else:
                         ivu = 0.0
+                else:
+                    # Penetration-based contact detection (LatentHOI style, for GRAB)
+                    obj_triangles = obj_vertices[:,obj_faces.numpy()]
+                    exterior = contactutils.batch_mesh_contains_points(sbj_vertices[None, frame, :].float().to(self.device),
+                                                        obj_triangles[None, frame, :, :].float().to(self.device),
+                                                        torch.Tensor([0.4395064455, 0.617598629942, 0.652231566745]).to(self.device))
+                    penetr_mask = ~exterior.squeeze(dim=0)
+
+                    # Match LatentHOI behavior: only compute contact_ratio when penetration exists
+                    if penetr_mask.sum() == 0:
+                        max_depth = 0.0
+                        volume = 0.0
+                        contact_ratio = 0.0  # LatentHOI: contact=0 when no penetration
+                        ivu = 0.0
+                    else:
+                        max_depth, volume = self.compute_interpenetration_volume_depth_mesh_2_mesh(obj_faces=obj_faces,
+                                                                                                obj_vertices=obj_vertices[frame],
+                                                                                                sbj_faces=sbj_faces,
+                                                                                                sbj_vertices=sbj_vertices[frame],
+                                                                                                penetr_mask=penetr_mask.detach().cpu().numpy())
+
+                        contact_ratio = self.compute_contact_ratio(obj_faces=obj_faces, obj_vertices=obj_vertices[frame],
+                                                                sbj_vertices=sbj_vertices[frame],
+                                                                in_contact_threshold=self._contact_threshold)
+                        contact_frames.append(frame-start_id)
+
+                        # Compute IVU (Interpenetration Volume per contact Unit)
+                        volume_cm3 = volume * 1e6
+                        contact_region_cm2 = contact_ratio * sbj_mesh_area_cm2
+                        if contact_region_cm2 > 0:
+                            ivu = volume_cm3 / contact_region_cm2
+                        else:
+                            ivu = 0.0
 
                 volume_list += [volume]
                 depth_list += [max_depth]
@@ -181,6 +240,7 @@ class ObjectContactMetrics:
             if len(obj_vertices_eval) > 1:
                 obj_vertices_dis = obj_vertices_eval[1:] - obj_vertices_eval[:-1]
                 obj_vertices_dis = torch.norm(obj_vertices_dis, dim=-1).mean(dim=-1)
+
                 off_ground_masks = (obj_vertices_dis > 0.01).to(torch.int)
                 off_ground_masks = torch.cat([torch.zeros((1,), dtype=torch.int32), off_ground_masks], dim=0)
             else:

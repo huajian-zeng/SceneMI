@@ -90,7 +90,11 @@ def rotation_6d_to_matrix_local(d6: torch.Tensor) -> torch.Tensor:
 def compute_all_metrics(_vertices_sbj, _faces_sbj, _verts_obj, _faces_obj, obj_poses, start_id, end_id, fps=15, eval_contact_last_x_frames_only=False,
                         eval_contact_evenly_distributed=False, eval_contact_n_frames=5, device=None) -> dict:
 
-    contact_collision_metric = ObjectContactMetrics(device)
+    # Use distance-based contact for HOT3D because object meshes may have topology issues
+    # (non-watertight, holes, wrong normals) causing unreliable penetration detection.
+    # Use default 5mm threshold. Note: HOT3D GT Phy is ~14% due to larger hand-object distances
+    # in egocentric RGB-based data compared to GRAB motion capture data.
+    contact_collision_metric = ObjectContactMetrics(device, use_distance_based_contact=True, contact_threshold=0.005)
 
     if eval_contact_last_x_frames_only:
         contact_collision_metric.compute_metrics(sbj_vertices=_vertices_sbj[-eval_contact_n_frames:],
@@ -114,6 +118,10 @@ def compute_all_metrics(_vertices_sbj, _faces_sbj, _verts_obj, _faces_obj, obj_p
     ivu_pred = contact_collision_metric.ivu
     jerk = contact_collision_metric.jerk
     phy = contact_collision_metric.phy
+
+    # Explicitly cleanup multiprocessing pool to avoid resource leaks
+    contact_collision_metric.cleanup()
+
     return {**volume_pred, **depth_pred, **contact_ratio_pred, **ivu_pred, **jerk, **phy}
 
 
@@ -284,8 +292,10 @@ class EvalNodeHOT3D:
                 print('transition_velocity', np.mean(t_vel_list))
 
             if eval_physics:
+                # IMPORTANT: Use downsampled feature_vec to match hand meshes
+                # (hand_l/hand_r were created from feature_vec[downsampled_idcs])
                 res_l, res_r = self.evaluate_physics(
-                    feature_vec, hand_l, hand_r, obj_mesh, num_downsample_frames
+                    feature_vec[downsampled_idcs], hand_l, hand_r, obj_mesh, num_downsample_frames
                 )
 
                 inter_volume.append(np.mean([res_l['inter_volume_mean'] + res_r['inter_volume_mean']]) * 1e6)
@@ -320,12 +330,6 @@ class EvalNodeHOT3D:
                     else:
                         phy_val = 0.0
                     phy.append(phy_val)
-
-                print('inter volume', np.mean([res_l['inter_volume_mean'] + res_r['inter_volume_mean']]) * 1e6)
-                print('inter depth', np.mean([res_l['inter_depth_mean'] + res_r['inter_depth_mean']]) * 1e3)
-                print('inter depth max', np.max([res_l['inter_depth_max'], res_r['inter_depth_max']]) * 1e3)
-                print('contact ratio', np.mean([res_l['contact_ratio_contact'], res_r['contact_ratio_contact']]))
-                print('IVU', np.mean([res_l['ivu_contact'], res_r['ivu_contact']]))
 
         res_dict = {}
 
