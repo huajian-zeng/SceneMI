@@ -77,6 +77,7 @@ def load_model_wo_clip(model: nn.Module, state_dict, allow_new_modules: bool = T
     """
     # Filter out text encoder keys from checkpoint before loading
     # This allows loading checkpoints with full CLIP into models using precomputed features
+    # Filter out text encoder keys (loaded separately or frozen)
     text_encoder_prefixes = ('clip_model.', 'text_model.')
     filtered_state_dict = {
         k: v for k, v in state_dict.items()
@@ -89,7 +90,19 @@ def load_model_wo_clip(model: nn.Module, state_dict, allow_new_modules: bool = T
     missing_keys, unexpected_keys = model.load_state_dict(filtered_state_dict,
                                                           strict=False)
     print('missing', missing_keys)
-    assert len(unexpected_keys) == 0, f'unexpected keys: {unexpected_keys}'
+
+    # TMR alignment components (motion_encoder, text_pooler, tmr_loss) are only
+    # used during training for contrastive learning - ignore them during inference
+    tmr_prefixes = ('motion_encoder.', 'text_pooler.', 'tmr_loss.')
+    unexpected_keys_filtered = [
+        k for k in unexpected_keys
+        if not any(k.startswith(p) for p in tmr_prefixes)
+    ]
+    n_tmr_ignored = len(unexpected_keys) - len(unexpected_keys_filtered)
+    if n_tmr_ignored > 0:
+        print(f'Ignored {n_tmr_ignored} TMR alignment keys (training-only)')
+
+    assert len(unexpected_keys_filtered) == 0, f'unexpected keys: {unexpected_keys_filtered}'
 
     # Allowed missing key prefixes:
     # - clip_model.*, text_model.*: Text encoders (loaded separately or frozen)

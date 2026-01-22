@@ -117,6 +117,7 @@ def main():
     dataset_attrs = [
         'dataset', 'data_dir', 'motion_representation', 'split_file',
         'mean_name', 'std_name', 'proj_matrix_name',
+        'split_set',  # Ensure both stages use the same train/test split
     ]
     # Map interaction mean/std to grasp versions (e.g., diffh2o_full -> diffh2o_grasp)
     mean_std_mapping = {

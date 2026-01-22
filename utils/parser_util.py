@@ -71,8 +71,8 @@ class ModelOptions:
     dit_version: str = field(
         default='v0',
         metadata={
-            "help": "DiT version to use: 'v0', 'v1', 'v2', 'v3'",
-            "choices": ['v0', 'v1', 'v2', 'v3']
+            "help": "DiT version to use: 'v0', 'v1', 'v2', 'v3', 'v7', 'v10', 'v11', 'v12'",
+            "choices": ['v0', 'v1', 'v2', 'v3', 'v7', 'v10', 'v11', 'v12']
         })
     emb_trans_dec: bool = field(
         default=False,

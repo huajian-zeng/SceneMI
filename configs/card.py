@@ -1030,6 +1030,7 @@ class diffh2o_full_dit_v12_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 
 # GRAB Grasp with V12
@@ -1042,6 +1043,7 @@ class diffh2o_grasp_dit_v12_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 
 # HOT3D Full with V12
@@ -1054,6 +1056,7 @@ class hot3d_full_dit_v12_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 
 # HOT3D Grasp with V12
@@ -1066,6 +1069,7 @@ class hot3d_grasp_dit_v12_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 
 # EgoDex Full with V12
@@ -1079,6 +1083,7 @@ class egodex_full_dit_v12_flow(
     num_sampling_steps: int = 50
     num_steps: int = 500_000
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 
 # EgoDex Grasp with V12
@@ -1091,6 +1096,7 @@ class egodex_grasp_dit_v12_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 
 # V12 Ablation: Without TMR loss
@@ -1119,6 +1125,7 @@ class hot3d_full_dit_v13_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 # HOT3D Grasp with V13
 @dataclass
@@ -1130,6 +1137,7 @@ class hot3d_grasp_dit_v13_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 # V13 XL variant
 @dataclass
@@ -1141,6 +1149,7 @@ class hot3d_full_dit_v13_xl_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 # V13 Ablation: Without scene conditioning
 @dataclass
@@ -1152,6 +1161,7 @@ class hot3d_full_dit_v13_no_scene_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 # V13 Ablation: Without TMR loss
 @dataclass
@@ -1179,6 +1189,7 @@ class hot3d_full_dit_v14_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 # HOT3D Grasp with V14
 @dataclass
@@ -1190,6 +1201,7 @@ class hot3d_grasp_dit_v14_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 # V14 XL variant
 @dataclass
@@ -1201,6 +1213,7 @@ class hot3d_full_dit_v14_xl_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 # V14 Ablation: Local scene only
 @dataclass
@@ -1212,6 +1225,7 @@ class hot3d_full_dit_v14_local_only_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 # V14 Ablation: Global scene only
 @dataclass
@@ -1223,6 +1237,7 @@ class hot3d_full_dit_v14_global_only_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 # V14 Ablation: Without scene conditioning
 @dataclass
@@ -1234,6 +1249,7 @@ class hot3d_full_dit_v14_no_scene_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+    use_tmr_alignment: bool = True  # Override MRO default
 
 # V14 Ablation: Without TMR loss
 @dataclass
