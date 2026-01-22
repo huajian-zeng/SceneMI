@@ -12,6 +12,7 @@ Scene Visualization Options (HOT3D only):
 - --show_scene: Full scene point cloud with language features (PCA-colored)
 - --show_partial_scene: Pre-computed local scene (trajectory-filtered)
 - --show_occ_map: Occupancy grid visualization (voxels colored by height)
+- --show_gaussian: Photorealistic Gaussian splatting (requires CUDA and gsplat)
 
 Controls (Viser web UI - use buttons/slider in browser):
 - Prev (B) / Next (N) buttons: previous / next frame
@@ -166,6 +167,98 @@ def parse_seq_info_hot3d(seq_id: str, metadata_path: Optional[Path] = None) -> T
     return seq_name, None, obj_name, None
 
 
+def load_inference_results(results_path: Path, sample_idx: int) -> Dict:
+    """Load motion data from inference results file.
+
+    Args:
+        results_path: Path to results .npy file (e.g., results_test_random.npy)
+        sample_idx: Index of sample to load
+
+    Returns:
+        dict with:
+            - motion: [T, 117] generated motion features
+            - seq_name: Sequence identifier (for mesh lookup)
+            - text_prompt: Text description used for generation (or None)
+            - actual_length: Actual sequence length (or None)
+    """
+    # Load main results file
+    results = np.load(results_path, allow_pickle=True).item()
+
+    # Get sequence name/ID
+    data_ids = results.get('data_id', [])
+    if sample_idx >= len(data_ids):
+        raise IndexError(f"sample_idx {sample_idx} out of range (max: {len(data_ids)-1})")
+    seq_name = data_ids[sample_idx]
+
+    # Get generated motion
+    motions = results.get('motion', [])
+    if sample_idx >= len(motions):
+        raise IndexError(f"sample_idx {sample_idx} out of range for motions")
+    motion = motions[sample_idx]
+    # Handle case where motion may have extra dimension [1, T, D] -> [T, D]
+    if motion.ndim == 3 and motion.shape[0] == 1:
+        motion = motion[0]
+
+    # Load text prompt from companion .txt file
+    text_file = str(results_path).replace('.npy', '.txt')
+    text_prompt = None
+    if Path(text_file).exists():
+        with open(text_file, "r") as f:
+            texts = f.read().splitlines()
+        if sample_idx < len(texts):
+            text_prompt = texts[sample_idx]
+
+    # Load actual length from companion _len.txt file
+    len_file = str(results_path).replace('.npy', '_len.txt')
+    actual_length = None
+    if Path(len_file).exists():
+        with open(len_file, "r") as f:
+            lengths = f.read().splitlines()
+        if sample_idx < len(lengths):
+            try:
+                actual_length = int(lengths[sample_idx])
+            except ValueError:
+                pass
+
+    # Truncate motion to actual length if available
+    if actual_length is not None and actual_length > 0 and actual_length < motion.shape[0]:
+        motion = motion[:actual_length]
+
+    return {
+        'motion': motion,
+        'seq_name': seq_name,
+        'text_prompt': text_prompt,
+        'actual_length': actual_length,
+    }
+
+
+def load_gt_for_sequence(seq_name: str, dataset: str, data_root: Path) -> Optional[np.ndarray]:
+    """Load ground truth motion for a sequence.
+
+    Args:
+        seq_name: Sequence identifier
+        dataset: Dataset type ('grab', 'egodex', 'hot3d')
+        data_root: Root directory for dataset
+
+    Returns:
+        gt_data: [T, 117] ground truth motion features, or None if not found
+    """
+    # Determine GT path based on dataset
+    if dataset == 'hot3d':
+        gt_path = data_root / "diffh2o_representation_full" / f"{seq_name}.npy"
+    elif dataset == 'egodex':
+        gt_path = data_root / "diffh2o_representation_full" / f"{seq_name}.npy"
+    else:
+        # GRAB: seq_name might be in different formats
+        gt_path = data_root / "diffh2o_representation_full" / f"{seq_name}.npy"
+
+    if gt_path.exists():
+        return np.load(gt_path)
+    else:
+        print(f"Warning: GT file not found at {gt_path}")
+        return None
+
+
 def make_mano(
     model_path: Path,
     is_rhand: bool,
@@ -258,40 +351,31 @@ def build_hand_vertices(
 
 def main(args: argparse.Namespace):
     dataset_type = args.dataset.lower()
-    seq_path = Path(args.seq_path)
 
-    # Infer data_root from seq_path if it's a full path containing data_repr
-    if args.data_root is None:
-        # Check if seq_path contains the data_repr folder
-        if seq_path.is_file() or seq_path.suffix == ".npy":
-            # seq_path can be:
-            # - Flat: <data_root>/<data_repr>/<seq_id>.npy
-            # - Hierarchical: <data_root>/<data_repr>/<category>/<index>.npy
-            parent = seq_path.parent
-            # Check for diffh2o_representation_* pattern in path to auto-detect data_repr
-            for i, p in enumerate(seq_path.parts):
-                if p.startswith("diffh2o_representation_"):
-                    # Found the data_repr folder, infer data_root
-                    data_repr_idx = i
-                    inferred_root = Path(*seq_path.parts[:data_repr_idx])
-                    args.data_root = str(inferred_root)
-                    args.data_repr = p  # Update data_repr to match actual path
-                    print(f"Inferred data_root from seq_path: {inferred_root}")
-                    print(f"Inferred data_repr from seq_path: {p}")
-                    break
-            else:
-                # Fallback to original logic if pattern not found
-                if parent.name == args.data_repr:
-                    # Flat structure
-                    inferred_root = parent.parent
-                    print(f"Inferred data_root from seq_path: {inferred_root}")
-                    args.data_root = str(inferred_root)
-                elif parent.parent.name == args.data_repr:
-                    # Hierarchical structure
-                    inferred_root = parent.parent.parent
-                    print(f"Inferred data_root from seq_path (hierarchical): {inferred_root}")
-                    args.data_root = str(inferred_root)
-        # Fall back to defaults if inference failed
+    # Mode flags
+    inference_mode = args.results_path is not None
+    text_prompt = None
+    gt_data = None
+
+    if inference_mode:
+        # Load inference results
+        results_path = Path(args.results_path)
+        if not results_path.exists():
+            raise FileNotFoundError(f"Results file not found: {results_path}")
+
+        print(f"Loading inference results from: {results_path}")
+        print(f"Sample index: {args.sample_idx}")
+
+        inference_data = load_inference_results(results_path, args.sample_idx)
+        data = inference_data['motion']
+        seq_name = inference_data['seq_name']
+        text_prompt = inference_data['text_prompt']
+
+        print(f"Loaded sequence: {seq_name}")
+        if text_prompt:
+            print(f"Text prompt: {text_prompt}")
+
+        # Set data_root based on dataset type
         if args.data_root is None:
             if dataset_type == "grab":
                 args.data_root = "dataset/GRAB_HANDS"
@@ -300,42 +384,123 @@ def main(args: argparse.Namespace):
             elif dataset_type == "hot3d":
                 args.data_root = "dataset/HOT3D_HANDS"
 
-    data_root = Path(args.data_root)
-    seq_root = data_root / args.data_repr
+        data_root = Path(args.data_root)
 
-    if not seq_path.suffix:
-        seq_path = seq_root / f"{seq_path.name}.npy"
-    if not seq_path.exists():
-        raise FileNotFoundError(f"Cannot find sequence file: {seq_path}")
+        # Parse sequence info for mesh lookup
+        egodex_category = None
+        if dataset_type == "grab":
+            mapping = load_name_map(Path(args.file_names))
+            # seq_name from inference might be the full name or ID
+            if seq_name in mapping:
+                seq_name_parsed, subject, obj_name = parse_seq_info_grab(seq_name, mapping)
+            else:
+                # Try reverse lookup or direct use
+                subject = None
+                obj_name = seq_name.split("_")[1] if "_" in seq_name else seq_name
+        elif dataset_type == "egodex":
+            seq_name, subject, obj_name, egodex_category = parse_seq_info_egodex(seq_name)
+        elif dataset_type == "hot3d":
+            seq_name, subject, obj_name, _ = parse_seq_info_hot3d(seq_name)
+        else:
+            raise ValueError(f"Unknown dataset type: {dataset_type}")
 
-    seq_id = seq_path.stem
+        seq_id = seq_name
+        mesh_seq_id = seq_id.removesuffix("_corrected")
 
-    # Strip _corrected suffix for mesh lookup (corrected files use original mesh)
-    mesh_seq_id = seq_id.removesuffix("_corrected")
+        # Load GT data for side-by-side comparison
+        if args.show_gt:
+            gt_data = load_gt_for_sequence(seq_name, dataset_type, data_root)
+            if gt_data is not None:
+                print(f"Loaded GT data: {gt_data.shape[0]} frames")
+            else:
+                print("GT data not available, showing generated only")
+                args.show_gt = False
 
-    # Detect hierarchical structure for EgoDex: data_repr/category/index.npy
-    egodex_category = None
-    if dataset_type == "egodex":
-        # Check if parent is not the data_repr folder (hierarchical structure)
-        if seq_path.parent.name != args.data_repr:
-            egodex_category = seq_path.parent.name
-
-    # Parse sequence info based on dataset type
-    if dataset_type == "grab":
-        mapping = load_name_map(Path(args.file_names))
-        seq_name, subject, obj_name = parse_seq_info_grab(seq_id, mapping)
-    elif dataset_type == "egodex":
-        seq_name, subject, obj_name, egodex_category = parse_seq_info_egodex(seq_id, egodex_category)
-    elif dataset_type == "hot3d":
-        seq_name, subject, obj_name, _ = parse_seq_info_hot3d(seq_id)
     else:
-        raise ValueError(f"Unknown dataset type: {dataset_type}. Use 'grab', 'egodex', or 'hot3d'.")
+        # Original direct file loading mode
+        seq_path = Path(args.seq_path)
+
+        # Infer data_root from seq_path if it's a full path containing data_repr
+        if args.data_root is None:
+            # Check if seq_path contains the data_repr folder
+            if seq_path.is_file() or seq_path.suffix == ".npy":
+                # seq_path can be:
+                # - Flat: <data_root>/<data_repr>/<seq_id>.npy
+                # - Hierarchical: <data_root>/<data_repr>/<category>/<index>.npy
+                parent = seq_path.parent
+                # Check for diffh2o_representation_* pattern in path to auto-detect data_repr
+                for i, p in enumerate(seq_path.parts):
+                    if p.startswith("diffh2o_representation_"):
+                        # Found the data_repr folder, infer data_root
+                        data_repr_idx = i
+                        inferred_root = Path(*seq_path.parts[:data_repr_idx])
+                        args.data_root = str(inferred_root)
+                        args.data_repr = p  # Update data_repr to match actual path
+                        print(f"Inferred data_root from seq_path: {inferred_root}")
+                        print(f"Inferred data_repr from seq_path: {p}")
+                        break
+                else:
+                    # Fallback to original logic if pattern not found
+                    if parent.name == args.data_repr:
+                        # Flat structure
+                        inferred_root = parent.parent
+                        print(f"Inferred data_root from seq_path: {inferred_root}")
+                        args.data_root = str(inferred_root)
+                    elif parent.parent.name == args.data_repr:
+                        # Hierarchical structure
+                        inferred_root = parent.parent.parent
+                        print(f"Inferred data_root from seq_path (hierarchical): {inferred_root}")
+                        args.data_root = str(inferred_root)
+            # Fall back to defaults if inference failed
+            if args.data_root is None:
+                if dataset_type == "grab":
+                    args.data_root = "dataset/GRAB_HANDS"
+                elif dataset_type == "egodex":
+                    args.data_root = "dataset/EGODEX_HANDS"
+                elif dataset_type == "hot3d":
+                    args.data_root = "dataset/HOT3D_HANDS"
+
+        data_root = Path(args.data_root)
+        seq_root = data_root / args.data_repr
+
+        if not seq_path.suffix:
+            seq_path = seq_root / f"{seq_path.name}.npy"
+        if not seq_path.exists():
+            raise FileNotFoundError(f"Cannot find sequence file: {seq_path}")
+
+        seq_id = seq_path.stem
+
+        # Strip _corrected suffix for mesh lookup (corrected files use original mesh)
+        mesh_seq_id = seq_id.removesuffix("_corrected")
+
+        # Detect hierarchical structure for EgoDex: data_repr/category/index.npy
+        egodex_category = None
+        if dataset_type == "egodex":
+            # Check if parent is not the data_repr folder (hierarchical structure)
+            if seq_path.parent.name != args.data_repr:
+                egodex_category = seq_path.parent.name
+
+        # Parse sequence info based on dataset type
+        if dataset_type == "grab":
+            mapping = load_name_map(Path(args.file_names))
+            seq_name, subject, obj_name = parse_seq_info_grab(seq_id, mapping)
+        elif dataset_type == "egodex":
+            seq_name, subject, obj_name, egodex_category = parse_seq_info_egodex(seq_id, egodex_category)
+        elif dataset_type == "hot3d":
+            seq_name, subject, obj_name, _ = parse_seq_info_hot3d(seq_id)
+        else:
+            raise ValueError(f"Unknown dataset type: {dataset_type}. Use 'grab', 'egodex', or 'hot3d'.")
+
+        data = np.load(seq_path)
 
     print(f"Dataset: {dataset_type}, Sequence: {seq_name}")
+    if inference_mode:
+        print(f"Mode: Inference results visualization")
+        if args.show_gt:
+            print(f"Side-by-side: GT (yellow/cyan/purple) vs Generated (red/blue/green) at same position")
 
-    data = np.load(seq_path)
     if data.shape[1] != 117:
-        raise ValueError(f"Expected 117 features, got {data.shape[1]} in {seq_path}")
+        raise ValueError(f"Expected 117 features, got {data.shape[1]}")
 
     left_pos = data[:, :3]
     right_pos = data[:, 3:6]
@@ -356,6 +521,35 @@ def main(args: argparse.Namespace):
         .cpu()
         .numpy()
     )
+
+    # Extract GT motion data for side-by-side comparison (if available)
+    gt_left_pos = gt_right_pos = gt_left_pca = gt_right_pca = None
+    gt_left_rot6d = gt_right_rot6d = gt_obj_pos = gt_obj_rot = None
+    gt_left_sdf = gt_right_sdf = None
+    show_gt_meshes = inference_mode and args.show_gt and gt_data is not None
+
+    if show_gt_meshes:
+        gt_left_pos = gt_data[:, :3]
+        gt_right_pos = gt_data[:, 3:6]
+        if dataset_type == "hot3d":
+            gt_left_pca = gt_data[:, 6:21]
+            gt_right_pca = gt_data[:, 36:51]
+        else:
+            gt_left_pca = gt_data[:, 6:30]
+            gt_right_pca = gt_data[:, 36:60]
+        gt_left_rot6d = gt_data[:, 30:36]
+        gt_right_rot6d = gt_data[:, 60:66]
+        gt_left_sdf = gt_data[:, 66:87]
+        gt_right_sdf = gt_data[:, 87:108]
+        gt_obj_pos = gt_data[:, 108:111]
+        gt_obj_rot = (
+            rotation_6d_to_matrix(torch.tensor(gt_data[:, 111:], dtype=torch.float32))
+            .cpu()
+            .numpy()
+        )
+        # Use minimum length between generated and GT
+        min_len = min(len(data), len(gt_data))
+        print(f"Generated frames: {len(data)}, GT frames: {len(gt_data)}, using: {min_len}")
 
     # Load MANO shape parameters (betas) for HOT3D
     mano_betas = None
@@ -542,9 +736,68 @@ def main(args: argparse.Namespace):
 
     server = viser.ViserServer(host=args.host, port=args.port)
     print(
-        f"Viser server running at http://{args.host}:{args.port} — open in browser. "
-        "Use buttons/slider or B/N/M/X keys in the viewer to navigate."
+        f"Viser server running at http://{args.host}:{args.port} - open in browser.\n"
+        "Navigation: B=Prev, N=Next, M=Reset, X=Quit\n"
+        "Visibility: G=GT, S=Scene, P=PartialScene, O=OccMap, H=Gaussian"
     )
+
+    # Gaussian splatting visualization (HOT3D only)
+    gaussian_viewer = None
+    gaussian_render_enabled = [True]  # Use list to allow modification in nested function
+    if args.show_gaussian and dataset_type == "hot3d":
+        try:
+            from visualize.gaussian_utils import (
+                load_gaussian_splats_aligned,
+                check_gaussian_dependencies,
+            )
+            from visualize.gaussian_renderer import create_gaussian_render_fn
+            import nerfview
+
+            check_gaussian_dependencies()
+
+            print(f"Loading Gaussian splats for sequence: {seq_id}")
+            splat_data = load_gaussian_splats_aligned(
+                seq_id,
+                scene_data_root=args.scene_data_root,
+                anchors_root=ANCHORS_ROOT,
+                device=args.gaussian_device,
+                max_splats=args.gaussian_max_splats,
+                gaussian_ply_path=args.gaussian_ply_path,
+                apply_transform=not args.no_gaussian_transform,
+                yup_to_zup=args.yup_to_zup,
+            )
+
+            base_render_fn = create_gaussian_render_fn(splat_data, device=args.gaussian_device)
+
+            # Wrap render function to support visibility toggle
+            def render_fn_with_toggle(camera, image_wh):
+                if not gaussian_render_enabled[0]:
+                    # Return transparent image when disabled
+                    w, h = image_wh
+                    return np.zeros((h, w, 4), dtype=np.uint8)
+                return base_render_fn(camera, image_wh)
+
+            # Create nerfview.Viewer to handle Gaussian rendering as background
+            gaussian_viewer = nerfview.Viewer(
+                server=server,
+                render_fn=render_fn_with_toggle,
+                mode="rendering",
+            )
+            print("Gaussian splatting viewer initialized - scene will render as background")
+
+        except ImportError as e:
+            print(f"Warning: Gaussian rendering unavailable - {e}")
+            print("Falling back to point cloud mode. Install gsplat and nerfview for Gaussian support.")
+            args.show_gaussian = False
+        except RuntimeError as e:
+            print(f"Warning: Gaussian rendering failed - {e}")
+            print("Falling back to point cloud mode.")
+            args.show_gaussian = False
+        except Exception as e:
+            print(f"Warning: Error setting up Gaussian rendering - {e}")
+            import traceback
+            traceback.print_exc()
+            args.show_gaussian = False
 
     left_mesh = server.scene.add_mesh_simple(
         name="left_hand",
@@ -597,7 +850,60 @@ def main(args: argparse.Namespace):
         axes_radius=args.axis_size * 0.05,
     )
 
+    # Add GT meshes for comparison (same position, different colors)
+    gt_left_mesh = gt_right_mesh = gt_obj_mesh = gt_obj_axis = None
+    gt_label_handle = gen_label_handle = None
+    if show_gt_meshes:
+        gt_start_idx = min(start_idx, len(gt_data) - 1)
+
+        # GT left hand (yellow/orange - distinct from generated red)
+        gt_left_verts = build_hand_vertices(
+            mano_l, base_joint_l, gt_left_pca[gt_start_idx], gt_left_rot6d[gt_start_idx],
+            gt_left_pos[gt_start_idx], pos_is_transl=pos_is_transl, betas=mano_betas,
+            coord_transform=coord_transform,
+        )
+        gt_left_mesh = server.scene.add_mesh_simple(
+            name="gt_left_hand",
+            vertices=gt_left_verts,
+            faces=faces_l,
+            color=(255, 200, 50),  # Yellow/orange for GT left hand
+        )
+
+        # GT right hand (cyan - distinct from generated blue)
+        gt_right_verts = build_hand_vertices(
+            mano_r, base_joint_r, gt_right_pca[gt_start_idx], gt_right_rot6d[gt_start_idx],
+            gt_right_pos[gt_start_idx], pos_is_transl=pos_is_transl, betas=mano_betas,
+            coord_transform=coord_transform,
+        )
+        gt_right_mesh = server.scene.add_mesh_simple(
+            name="gt_right_hand",
+            vertices=gt_right_verts,
+            faces=faces_r,
+            color=(50, 220, 220),  # Cyan for GT right hand
+        )
+
+        # GT object (purple/magenta - distinct from generated green)
+        gt_obj_verts = obj_base_vertices @ gt_obj_rot[gt_start_idx].T + gt_obj_pos[gt_start_idx]
+        gt_obj_mesh = server.scene.add_mesh_simple(
+            name="gt_object",
+            vertices=gt_obj_verts,
+            faces=obj_faces,
+            color=(200, 100, 200),  # Purple/magenta for GT object
+        )
+
+        # GT object axis (same position as GT object)
+        gt_obj_axis = server.scene.add_frame(
+            name="gt_object_frame",
+            wxyz=tf.SO3.from_matrix(gt_obj_rot[gt_start_idx]).wxyz,
+            position=tuple(gt_obj_pos[gt_start_idx].tolist()),
+            axes_length=args.axis_size,
+            axes_radius=args.axis_size * 0.05,
+        )
+
+        print(f"Added GT meshes (yellow/cyan/purple) at same position as generated (red/blue/green)")
+
     # Add scene point cloud visualization (HOT3D only)
+    scene_pc_handle = None
     if args.show_scene and dataset_type == "hot3d":
         try:
             print(f"Loading full scene point cloud for sequence: {seq_id}")
@@ -618,7 +924,7 @@ def main(args: argparse.Namespace):
             scene_colors_uint8 = (scene_colors * 255).astype(np.uint8)
 
             # Add point cloud to scene
-            server.scene.add_point_cloud(
+            scene_pc_handle = server.scene.add_point_cloud(
                 name="scene",
                 points=scene_points,
                 colors=scene_colors_uint8,
@@ -632,6 +938,7 @@ def main(args: argparse.Namespace):
             print(f"Warning: Error loading scene - {e}")
 
     # Add partial (trajectory-filtered) scene visualization (HOT3D only)
+    partial_scene_pc_handle = None
     if args.show_partial_scene and dataset_type == "hot3d":
         try:
             # Determine partial scene directory
@@ -676,7 +983,7 @@ def main(args: argparse.Namespace):
             scene_colors_uint8 = (scene_colors * 255).astype(np.uint8)
 
             # Add point cloud to scene
-            server.scene.add_point_cloud(
+            partial_scene_pc_handle = server.scene.add_point_cloud(
                 name="partial_scene",
                 points=scene_xyz,
                 colors=scene_colors_uint8,
@@ -690,6 +997,7 @@ def main(args: argparse.Namespace):
             print(f"Warning: Error loading partial scene - {e}")
 
     # Add occupancy map visualization (HOT3D only)
+    occ_map_pc_handle = None
     if args.show_occ_map and dataset_type == "hot3d":
         try:
             # Determine occupancy map directory
@@ -745,7 +1053,7 @@ def main(args: argparse.Namespace):
                 voxel_colors[:, 2] = 50   # B: low (greenish)
 
                 # Add point cloud to scene (each point represents an occupied voxel)
-                server.scene.add_point_cloud(
+                occ_map_pc_handle = server.scene.add_point_cloud(
                     name="occ_map",
                     points=voxel_positions,
                     colors=voxel_colors,
@@ -760,7 +1068,28 @@ def main(args: argparse.Namespace):
             import traceback
             traceback.print_exc()
 
+    # Visibility state for toggles
+    visibility_state = {
+        "gt_visible": show_gt_meshes,
+        "scene_visible": scene_pc_handle is not None,
+        "partial_scene_visible": partial_scene_pc_handle is not None,
+        "occ_map_visible": occ_map_pc_handle is not None,
+        "gaussian_visible": gaussian_viewer is not None,
+    }
+
     state = {"idx": start_idx}
+
+    # Add text prompt display in GUI (inference mode only)
+    prompt_text_gui = None
+    if inference_mode and text_prompt:
+        # Truncate long prompts for display
+        display_prompt = text_prompt if len(text_prompt) <= 80 else text_prompt[:77] + "..."
+        server.gui.add_markdown(f"**Prompt:** {display_prompt}")
+
+    # Add mode indicator
+    if inference_mode:
+        mode_text = "Generated" + (" + GT" if show_gt_meshes else "")
+        server.gui.add_markdown(f"**Mode:** {mode_text} | **Sequence:** {seq_name}")
 
     frame_slider = server.gui.add_slider(
         "Frame index",
@@ -774,22 +1103,131 @@ def main(args: argparse.Namespace):
     reset_btn = server.gui.add_button("Reset (M)")
     quit_btn = server.gui.add_button("Quit (X)")
 
+    # Visibility toggle controls
+    server.gui.add_markdown("---")
+    server.gui.add_markdown("**Visibility Toggles** (Keyboard: G/S/P/O/H)")
+
+    # GT toggle checkbox (only if GT meshes exist)
+    gt_checkbox = None
+    if show_gt_meshes and gt_left_mesh is not None:
+        gt_checkbox = server.gui.add_checkbox("Show GT (G)", initial_value=True)
+
+    # Scene toggle checkbox (only if scene loaded)
+    scene_checkbox = None
+    if scene_pc_handle is not None:
+        scene_checkbox = server.gui.add_checkbox("Show Scene (S)", initial_value=True)
+
+    # Partial scene toggle checkbox
+    partial_scene_checkbox = None
+    if partial_scene_pc_handle is not None:
+        partial_scene_checkbox = server.gui.add_checkbox("Show Partial Scene (P)", initial_value=True)
+
+    # Occupancy map toggle checkbox
+    occ_map_checkbox = None
+    if occ_map_pc_handle is not None:
+        occ_map_checkbox = server.gui.add_checkbox("Show Occ Map (O)", initial_value=True)
+
+    # Gaussian splatting toggle checkbox
+    gaussian_checkbox = None
+    if gaussian_viewer is not None:
+        gaussian_checkbox = server.gui.add_checkbox("Show Gaussian (H)", initial_value=True)
+
+    def toggle_gt_visibility(visible: bool):
+        """Toggle GT meshes visibility."""
+        if gt_left_mesh is not None:
+            gt_left_mesh.visible = visible
+        if gt_right_mesh is not None:
+            gt_right_mesh.visible = visible
+        if gt_obj_mesh is not None:
+            gt_obj_mesh.visible = visible
+        if gt_obj_axis is not None:
+            gt_obj_axis.visible = visible
+        visibility_state["gt_visible"] = visible
+        print(f"GT visibility: {'ON' if visible else 'OFF'}")
+
+    def toggle_scene_visibility(visible: bool):
+        """Toggle full scene point cloud visibility."""
+        if scene_pc_handle is not None:
+            scene_pc_handle.visible = visible
+        visibility_state["scene_visible"] = visible
+        print(f"Scene visibility: {'ON' if visible else 'OFF'}")
+
+    def toggle_partial_scene_visibility(visible: bool):
+        """Toggle partial scene point cloud visibility."""
+        if partial_scene_pc_handle is not None:
+            partial_scene_pc_handle.visible = visible
+        visibility_state["partial_scene_visible"] = visible
+        print(f"Partial scene visibility: {'ON' if visible else 'OFF'}")
+
+    def toggle_occ_map_visibility(visible: bool):
+        """Toggle occupancy map visibility."""
+        if occ_map_pc_handle is not None:
+            occ_map_pc_handle.visible = visible
+        visibility_state["occ_map_visible"] = visible
+        print(f"Occ map visibility: {'ON' if visible else 'OFF'}")
+
+    def toggle_gaussian_visibility(visible: bool):
+        """Toggle Gaussian splatting visibility."""
+        gaussian_render_enabled[0] = visible
+        visibility_state["gaussian_visible"] = visible
+        print(f"Gaussian visibility: {'ON' if visible else 'OFF'}")
+
+    # Checkbox event handlers
+    if gt_checkbox is not None:
+        @gt_checkbox.on_update
+        def _(_event):
+            toggle_gt_visibility(gt_checkbox.value)
+
+    if scene_checkbox is not None:
+        @scene_checkbox.on_update
+        def _(_event):
+            toggle_scene_visibility(scene_checkbox.value)
+
+    if partial_scene_checkbox is not None:
+        @partial_scene_checkbox.on_update
+        def _(_event):
+            toggle_partial_scene_visibility(partial_scene_checkbox.value)
+
+    if occ_map_checkbox is not None:
+        @occ_map_checkbox.on_update
+        def _(_event):
+            toggle_occ_map_visibility(occ_map_checkbox.value)
+
+    if gaussian_checkbox is not None:
+        @gaussian_checkbox.on_update
+        def _(_event):
+            toggle_gaussian_visibility(gaussian_checkbox.value)
+
     def log_frame(idx: int):
         euler = R.from_matrix(obj_rot[idx]).as_euler("xyz", degrees=True)
         left_sdf_min = left_sdf[idx, :16].min()
         right_sdf_min = right_sdf[idx, :16].min() # mano return 16 joints, no finger tips
+        mode_str = "[Gen] " if inference_mode else ""
         print(
-            f"[Frame {idx+1}/{len(data)}] "
+            f"{mode_str}[Frame {idx+1}/{len(data)}] "
             f"left {left_pos[idx].round(3)}, right {right_pos[idx].round(3)}, "
             f"obj {obj_pos[idx].round(3)}, obj_rot_xyz(deg) {np.round(euler, 1)}, "
             f"left_sdf_min {left_sdf_min:.4f}, right_sdf_min {right_sdf_min:.4f}"
         )
+        # Log GT frame info if available
+        if show_gt_meshes and idx < len(gt_data):
+            gt_euler = R.from_matrix(gt_obj_rot[idx]).as_euler("xyz", degrees=True)
+            gt_left_sdf_min = gt_left_sdf[idx, :16].min()
+            gt_right_sdf_min = gt_right_sdf[idx, :16].min()
+            print(
+                f"[GT]  [Frame {idx+1}/{len(gt_data)}] "
+                f"left {gt_left_pos[idx].round(3)}, right {gt_right_pos[idx].round(3)}, "
+                f"obj {gt_obj_pos[idx].round(3)}, obj_rot_xyz(deg) {np.round(gt_euler, 1)}, "
+                f"left_sdf_min {gt_left_sdf_min:.4f}, right_sdf_min {gt_right_sdf_min:.4f}"
+            )
 
     updating_slider = threading.Lock()
 
     def update(idx: int):
         state["idx"] = idx % len(data)
         i = state["idx"]
+
+        # Update generated meshes
         left_mesh.vertices = build_hand_vertices(
             mano_l, base_joint_l, left_pca[i], left_rot6d[i], left_pos[i],
             pos_is_transl=pos_is_transl, betas=mano_betas, coord_transform=coord_transform,
@@ -801,6 +1239,23 @@ def main(args: argparse.Namespace):
         obj_mesh.vertices = obj_base_vertices @ obj_rot[i].T + obj_pos[i]
         obj_axis.wxyz = tf.SO3.from_matrix(obj_rot[i]).wxyz
         obj_axis.position = tuple(obj_pos[i].tolist())
+
+        # Update GT meshes (if showing side-by-side, same position different colors)
+        if show_gt_meshes and gt_left_mesh is not None:
+            gt_i = min(i, len(gt_data) - 1)  # Clamp to GT data length
+
+            gt_left_mesh.vertices = build_hand_vertices(
+                mano_l, base_joint_l, gt_left_pca[gt_i], gt_left_rot6d[gt_i], gt_left_pos[gt_i],
+                pos_is_transl=pos_is_transl, betas=mano_betas, coord_transform=coord_transform,
+            )
+            gt_right_mesh.vertices = build_hand_vertices(
+                mano_r, base_joint_r, gt_right_pca[gt_i], gt_right_rot6d[gt_i], gt_right_pos[gt_i],
+                pos_is_transl=pos_is_transl, betas=mano_betas, coord_transform=coord_transform,
+            )
+            gt_obj_mesh.vertices = obj_base_vertices @ gt_obj_rot[gt_i].T + gt_obj_pos[gt_i]
+            gt_obj_axis.wxyz = tf.SO3.from_matrix(gt_obj_rot[gt_i]).wxyz
+            gt_obj_axis.position = tuple(gt_obj_pos[gt_i].tolist())
+
         if not updating_slider.locked():
             with updating_slider:
                 frame_slider.value = i
@@ -849,6 +1304,37 @@ def main(args: argparse.Namespace):
                 update(0)
             elif event.key in ("x", "Escape"):
                 should_stop.set()
+            # Visibility toggle keys
+            elif event.key == "g":
+                # Toggle GT visibility
+                if gt_checkbox is not None:
+                    new_val = not visibility_state["gt_visible"]
+                    gt_checkbox.value = new_val
+                    toggle_gt_visibility(new_val)
+            elif event.key == "s":
+                # Toggle scene visibility
+                if scene_checkbox is not None:
+                    new_val = not visibility_state["scene_visible"]
+                    scene_checkbox.value = new_val
+                    toggle_scene_visibility(new_val)
+            elif event.key == "p":
+                # Toggle partial scene visibility
+                if partial_scene_checkbox is not None:
+                    new_val = not visibility_state["partial_scene_visible"]
+                    partial_scene_checkbox.value = new_val
+                    toggle_partial_scene_visibility(new_val)
+            elif event.key == "o":
+                # Toggle occupancy map visibility
+                if occ_map_checkbox is not None:
+                    new_val = not visibility_state["occ_map_visible"]
+                    occ_map_checkbox.value = new_val
+                    toggle_occ_map_visibility(new_val)
+            elif event.key == "h":
+                # Toggle Gaussian splatting visibility
+                if gaussian_checkbox is not None:
+                    new_val = not visibility_state["gaussian_visible"]
+                    gaussian_checkbox.value = new_val
+                    toggle_gaussian_visibility(new_val)
     else:
         print("Keyboard events not supported by this Viser version; use buttons/slider.")
 
@@ -1000,8 +1486,80 @@ if __name__ == "__main__":
         default=None,
         help="Directory for pre-computed occupancy maps (default: data_root/occ_maps_48x24).",
     )
+    # Gaussian splatting visualization (HOT3D only)
+    parser.add_argument(
+        "--show_gaussian",
+        action="store_true",
+        default=False,
+        help="Render Gaussian splats instead of point cloud (HOT3D only). Requires CUDA and gsplat.",
+    )
+    parser.add_argument(
+        "--gaussian_ply_path",
+        type=str,
+        default=None,
+        help="Explicit path to Gaussian PLY file. Auto-detected from scene data if not provided.",
+    )
+    parser.add_argument(
+        "--gaussian_max_splats",
+        type=int,
+        default=5000000,
+        help="Maximum number of Gaussian splats to load (for performance). Default: 5000000.",
+    )
+    parser.add_argument(
+        "--gaussian_device",
+        type=str,
+        default="cuda:0",
+        help="Device for Gaussian rendering. Default: cuda:0.",
+    )
+    parser.add_argument(
+        "--no_gaussian_transform",
+        action="store_true",
+        default=False,
+        help="Skip HOT3D->GRAB coordinate transform for custom PLY files already in GRAB coords.",
+    )
+    parser.add_argument(
+        "--yup_to_zup",
+        action="store_true",
+        default=False,
+        help="Apply Y-up to Z-up transform for PLY files exported from SuperSplat or other Y-up viewers.",
+    )
+    # Inference results visualization arguments
+    parser.add_argument(
+        "--results_path",
+        type=str,
+        default=None,
+        help="Path to inference results .npy file (e.g., results_test_random.npy). "
+             "When provided, visualizes generated motion instead of GT data.",
+    )
+    parser.add_argument(
+        "--sample_idx",
+        type=int,
+        default=0,
+        help="Index of sample to visualize from inference results (default: 0).",
+    )
+    parser.add_argument(
+        "--show_gt",
+        action="store_true",
+        default=True,
+        help="Show GT motion side-by-side with generated motion (default: True).",
+    )
+    parser.add_argument(
+        "--no_show_gt",
+        action="store_true",
+        default=False,
+        help="Disable GT motion side-by-side visualization.",
+    )
+    parser.add_argument(
+        "--gt_offset",
+        type=float,
+        default=0.5,
+        help="X offset (in meters) for GT visualization in side-by-side mode (default: 0.5).",
+    )
 
     args = parser.parse_args()
+    # Handle --no_show_gt flag
+    if args.no_show_gt:
+        args.show_gt = False
 
     # data_root inference/defaults are handled in main() to support
     # inferring from seq_path when it's a full path

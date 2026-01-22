@@ -23,7 +23,7 @@ def _pre_compute_closest_dist(frame, obj_faces, obj_vertices, sbj_vertices):
 
 
 class ObjectContactMetrics:
-    def __init__(self, device, use_multiprocessing=True, use_distance_based_contact=False, contact_threshold=0.005):
+    def __init__(self, device, use_multiprocessing=True, use_distance_based_contact=False, contact_threshold=0.005, phy_contact_threshold=0.100):
         """
         Initialize ObjectContactMetrics.
 
@@ -35,7 +35,9 @@ class ObjectContactMetrics:
                                         where object meshes may have topology issues causing
                                         unreliable penetration detection.
             contact_threshold: distance threshold in meters for contact detection (default 5mm=0.005)
-                               Use larger values (e.g., 10mm=0.01) for HOT3D due to mesh alignment.
+                               Used for Contact Ratio and IVU metrics.
+            phy_contact_threshold: distance threshold for Phy metric (default 100mm=0.100)
+                                   Larger threshold for HOT3D egocentric data.
         """
         self.volume = {}
         self.depth = {}
@@ -45,6 +47,7 @@ class ObjectContactMetrics:
         self._use_multiprocessing = use_multiprocessing
         self._use_distance_based_contact = use_distance_based_contact
         self._contact_threshold = contact_threshold
+        self._phy_contact_threshold = phy_contact_threshold
         self.device = device
         self.pool = multiprocessing.Pool(64)
         return
@@ -84,6 +87,7 @@ class ObjectContactMetrics:
         volume_list = []
         depth_list = []
         ratio_list = []
+        ratio_list_for_phy = []  # Using phy_contact_threshold (100mm) for Phy metric
         ivu_list = []
 
         contact_frames = []
@@ -97,6 +101,7 @@ class ObjectContactMetrics:
             volume_list = [0.0]
             depth_list = [0.0]
             ratio_list = [0.0]
+            ratio_list_for_phy = [0.0]
             ivu_list = [0.0]
         else:
             if self._use_multiprocessing:
@@ -117,6 +122,10 @@ class ObjectContactMetrics:
                     contact_ratio = self.compute_contact_ratio(obj_faces=obj_faces, obj_vertices=obj_vertices[frame],
                                                                sbj_vertices=sbj_vertices[frame],
                                                                in_contact_threshold=self._contact_threshold)
+                    # Also compute ratio for Phy using larger threshold (100mm)
+                    contact_ratio_for_phy = self.compute_contact_ratio(obj_faces=obj_faces, obj_vertices=obj_vertices[frame],
+                                                                       sbj_vertices=sbj_vertices[frame],
+                                                                       in_contact_threshold=self._phy_contact_threshold)
                     has_contact = contact_ratio > 0
 
                     if has_contact:
@@ -161,6 +170,7 @@ class ObjectContactMetrics:
                         max_depth = 0.0
                         volume = 0.0
                         contact_ratio = 0.0  # LatentHOI: contact=0 when no penetration
+                        contact_ratio_for_phy = 0.0
                         ivu = 0.0
                     else:
                         max_depth, volume = self.compute_interpenetration_volume_depth_mesh_2_mesh(obj_faces=obj_faces,
@@ -172,6 +182,10 @@ class ObjectContactMetrics:
                         contact_ratio = self.compute_contact_ratio(obj_faces=obj_faces, obj_vertices=obj_vertices[frame],
                                                                 sbj_vertices=sbj_vertices[frame],
                                                                 in_contact_threshold=self._contact_threshold)
+                        # Also compute ratio for Phy using larger threshold
+                        contact_ratio_for_phy = self.compute_contact_ratio(obj_faces=obj_faces, obj_vertices=obj_vertices[frame],
+                                                                           sbj_vertices=sbj_vertices[frame],
+                                                                           in_contact_threshold=self._phy_contact_threshold)
                         contact_frames.append(frame-start_id)
 
                         # Compute IVU (Interpenetration Volume per contact Unit)
@@ -185,6 +199,7 @@ class ObjectContactMetrics:
                 volume_list += [volume]
                 depth_list += [max_depth]
                 ratio_list += [contact_ratio]
+                ratio_list_for_phy += [contact_ratio_for_phy]
                 ivu_list += [ivu]
 
         if len(contact_frames) == 0:
@@ -259,6 +274,7 @@ class ObjectContactMetrics:
         self.phy = {
             "phy_mean": 0.0,
             "ratio_list": ratio_list,
+            "ratio_list_for_phy": ratio_list_for_phy,  # Using phy_contact_threshold (100mm)
             "off_ground_masks": off_ground_masks,
         }
 

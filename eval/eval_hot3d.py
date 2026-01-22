@@ -94,7 +94,7 @@ def compute_all_metrics(_vertices_sbj, _faces_sbj, _verts_obj, _faces_obj, obj_p
     # (non-watertight, holes, wrong normals) causing unreliable penetration detection.
     # Use default 5mm threshold. Note: HOT3D GT Phy is ~14% due to larger hand-object distances
     # in egocentric RGB-based data compared to GRAB motion capture data.
-    contact_collision_metric = ObjectContactMetrics(device, use_distance_based_contact=True, contact_threshold=0.005)
+    contact_collision_metric = ObjectContactMetrics(device, use_distance_based_contact=True, contact_threshold=0.005, phy_contact_threshold=0.100)
 
     if eval_contact_last_x_frames_only:
         contact_collision_metric.compute_metrics(sbj_vertices=_vertices_sbj[-eval_contact_n_frames:],
@@ -307,19 +307,20 @@ class EvalNodeHOT3D:
                 jerk_pos.append(res_l['jerk_pos'])
                 jerk_ang.append(res_l['jerk_ang'])
 
-                # Physical Plausibility (following LatentHOI: combine both hands' contact ratios)
-                ratio_list_l = res_l.get('ratio_list', [])
-                ratio_list_r = res_r.get('ratio_list', [])
+                # Physical Plausibility: use ratio_list_for_phy (100mm threshold) for Phy calculation
+                # This is separate from contact_ratio which uses 5mm threshold
+                ratio_list_for_phy_l = res_l.get('ratio_list_for_phy', res_l.get('ratio_list', []))
+                ratio_list_for_phy_r = res_r.get('ratio_list_for_phy', res_r.get('ratio_list', []))
                 off_ground_masks = res_l.get('off_ground_masks', res_r.get('off_ground_masks', None))
 
-                if off_ground_masks is not None and (ratio_list_l or ratio_list_r):
+                if off_ground_masks is not None and (ratio_list_for_phy_l or ratio_list_for_phy_r):
                     # Combine contact ratios from both hands (sum) or use single hand
-                    if ratio_list_l and ratio_list_r:
-                        in_contact_ratio = torch.tensor([x + y for x, y in zip(ratio_list_l, ratio_list_r)])
-                    elif ratio_list_r:
-                        in_contact_ratio = torch.tensor(ratio_list_r)
+                    if ratio_list_for_phy_l and ratio_list_for_phy_r:
+                        in_contact_ratio = torch.tensor([x + y for x, y in zip(ratio_list_for_phy_l, ratio_list_for_phy_r)])
+                    elif ratio_list_for_phy_r:
+                        in_contact_ratio = torch.tensor(ratio_list_for_phy_r)
                     else:
-                        in_contact_ratio = torch.tensor(ratio_list_l)
+                        in_contact_ratio = torch.tensor(ratio_list_for_phy_l)
 
                     in_contact_flag = (in_contact_ratio > 0.02).to(torch.int)  # >2% combined contact
                     off_ground_mask_bool = off_ground_masks > 0

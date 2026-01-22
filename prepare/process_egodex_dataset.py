@@ -1128,6 +1128,130 @@ def get_joints_at_frame(
     return joints
 
 
+def save_transition_frame_outputs(
+    seq_id: str,
+    out_dir: Path,
+    masks: Dict[int, np.ndarray],
+    depth_maps: Dict[int, np.ndarray],
+    h5_path: Path,
+    transition_frame_idx: int,
+    verbose: bool = True,
+) -> None:
+    """Save depth map and segmentation mask for the transition frame.
+
+    Args:
+        seq_id: Sequence identifier for file naming
+        out_dir: Output directory
+        masks: Dictionary of frame_idx -> segmentation mask
+        depth_maps: Dictionary of frame_idx -> depth map
+        h5_path: Path to HDF5 file (for loading RGB frame)
+        transition_frame_idx: The transition frame index
+        verbose: Whether to print progress
+    """
+    seq_out_dir = out_dir / seq_id
+    seq_out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Find the closest frame to transition_frame_idx that has mask/depth
+    available_frames = sorted(masks.keys())
+    if not available_frames:
+        if verbose:
+            print(f"  [WARN] No masks available for transition frame output")
+        return
+
+    # Find closest frame (prefer the transition frame itself, then closest)
+    if transition_frame_idx in available_frames:
+        frame_idx = transition_frame_idx
+    else:
+        # Find closest frame
+        frame_idx = min(available_frames, key=lambda x: abs(x - transition_frame_idx))
+        if verbose:
+            print(f"  Transition frame {transition_frame_idx} not in masks, using closest frame {frame_idx}")
+
+    # Load RGB frame for reference
+    mp4_path = h5_path.with_suffix(".mp4")
+    try:
+        frame_bgr = load_video_frame(mp4_path, frame_idx)
+        # Save RGB frame
+        rgb_path = seq_out_dir / f"{seq_id}_transition_rgb.png"
+        cv2.imwrite(str(rgb_path), frame_bgr)
+        if verbose:
+            print(f"  Saved transition RGB: {rgb_path}")
+    except Exception as e:
+        if verbose:
+            print(f"  [WARN] Could not save RGB frame: {e}")
+
+    # Save segmentation overlay on original image
+    if frame_idx in masks:
+        mask = masks[frame_idx]
+
+        # Save binary mask separately
+        mask_binary_path = seq_out_dir / f"{seq_id}_transition_mask.png"
+        mask_vis = (mask * 255).astype(np.uint8)
+        cv2.imwrite(str(mask_binary_path), mask_vis)
+
+        # Create overlay visualization on original RGB
+        try:
+            frame_bgr = load_video_frame(mp4_path, frame_idx)
+            # Resize mask to match frame if needed
+            if mask.shape[:2] != frame_bgr.shape[:2]:
+                mask_resized = cv2.resize(mask, (frame_bgr.shape[1], frame_bgr.shape[0]),
+                                          interpolation=cv2.INTER_NEAREST)
+            else:
+                mask_resized = mask
+
+            # Create colored overlay with bright blue
+            overlay = frame_bgr.copy()
+            mask_bool = mask_resized.astype(bool)
+
+            # Apply semi-transparent color to segmented region (bright blue #00BFFF)
+            overlay_color = np.array([255, 191, 0], dtype=np.uint8)  # #00BFFF (Deep Sky Blue) in BGR
+            alpha = 0.4  # Transparency
+            overlay[mask_bool] = (
+                (1 - alpha) * frame_bgr[mask_bool] + alpha * overlay_color
+            ).astype(np.uint8)
+
+            # Draw contour around segmented object
+            contours, _ = cv2.findContours(
+                (mask_resized * 255).astype(np.uint8),
+                cv2.RETR_EXTERNAL,
+                cv2.CHAIN_APPROX_SIMPLE
+            )
+            cv2.drawContours(overlay, contours, -1, (255, 191, 0), 2)  # #00BFFF contour
+
+            seg_path = seq_out_dir / f"{seq_id}_transition_segmentation.png"
+            cv2.imwrite(str(seg_path), overlay)
+            if verbose:
+                print(f"  Saved transition segmentation overlay: {seg_path}")
+                print(f"  Saved transition binary mask: {mask_binary_path}")
+        except Exception as e:
+            if verbose:
+                print(f"  [WARN] Could not create segmentation overlay: {e}")
+                print(f"  Saved binary mask only: {mask_binary_path}")
+
+    # Save depth map
+    if frame_idx in depth_maps:
+        depth = depth_maps[frame_idx]
+        # Save raw depth as .npy
+        depth_npy_path = seq_out_dir / f"{seq_id}_transition_depth.npy"
+        np.save(depth_npy_path, depth)
+        if verbose:
+            print(f"  Saved transition depth (raw): {depth_npy_path} (shape={depth.shape})")
+
+        # Save depth visualization as PNG (normalized for visualization)
+        depth_valid = depth[np.isfinite(depth) & (depth > 0)]
+        if depth_valid.size > 0:
+            d_min, d_max = depth_valid.min(), depth_valid.max()
+            depth_norm = (depth - d_min) / (d_max - d_min + 1e-8)
+            depth_norm = np.clip(depth_norm, 0, 1)
+            depth_vis = (depth_norm * 255).astype(np.uint8)
+            # Apply colormap for better visualization
+            depth_colored = cv2.applyColorMap(depth_vis, cv2.COLORMAP_VIRIDIS)
+            depth_vis_path = seq_out_dir / f"{seq_id}_transition_depth_vis.png"
+            cv2.imwrite(str(depth_vis_path), depth_colored)
+            if verbose:
+                print(f"  Saved transition depth (vis): {depth_vis_path}")
+
+
 def save_intermediate_visualization(
     seq_id: str,
     out_dir: Path,
@@ -2086,11 +2210,28 @@ class EgodexPipeline:
                     raise ValueError("No valid masks produced by SAM3")
 
             # Step 3: Depth-Anything-3
+            depth_maps = {}
             if start_step <= 2:
                 if self.config.verbose:
                     print("[Step 3/6] Running Depth-Anything-3...")
-                _, pointmaps = process_depth_anything(
+                depth_maps, pointmaps = process_depth_anything(
                     self.model_manager, meta, masks, self.config
+                )
+
+                # Save transition frame outputs (depth map and segmentation mask)
+                if self.config.verbose:
+                    print("  Saving transition frame outputs (depth + segmentation)...")
+                transition_frame_idx = meta.get('transition_frame_idx', 0)
+                vis_out_dir = self.mesh_dir / category
+                vis_out_dir.mkdir(parents=True, exist_ok=True)
+                save_transition_frame_outputs(
+                    seq_id=index,
+                    out_dir=vis_out_dir,
+                    masks=masks,
+                    depth_maps=depth_maps,
+                    h5_path=Path(meta['hdf5_path']),
+                    transition_frame_idx=transition_frame_idx,
+                    verbose=self.config.verbose,
                 )
 
             # Step 4: SAM-3D reconstruction

@@ -539,7 +539,7 @@ def main():
                         help='Occupancy grid min Z range in meters (default: -0.5)')
     parser.add_argument('--grid_range_z_max', type=float, default=1.5,
                         help='Occupancy grid max Z range in meters (default: 1.5)')
-    parser.add_argument('--min_points_per_voxel', type=int, default=3,
+    parser.add_argument('--min_points_per_voxel', type=int, default=200,
                         help='Minimum points per voxel to mark as occupied (default: 3). '
                              'Higher values filter out noise from egocentric video point clouds.')
     args = parser.parse_args()
