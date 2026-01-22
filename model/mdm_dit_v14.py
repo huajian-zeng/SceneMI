@@ -879,7 +879,10 @@ class MDM_DiT_v14(nn.Module):
                 vit_mlp_dim=self.vit_mlp_dim,
                 dropout=self.dropout,
             )
-            print(f'[v14 AdaLN] GLOBAL SCENE ViT ({self.scene_size}x{self.scene_size}x{self.scene_channels} -> {self.latent_dim})')
+            # Zero-init ViT output for smooth transition from V12
+            # Initial scene_emb = 0, so emb = timestep_emb (same as V12)
+            self._zero_init_global_scene()
+            print(f'[v14 AdaLN] GLOBAL SCENE ViT ({self.scene_size}x{self.scene_size}x{self.scene_channels} -> {self.latent_dim}) [zero-init]')
 
         # Pose and BPS conditioning
         if self.use_pose_cond:
@@ -895,6 +898,27 @@ class MDM_DiT_v14(nn.Module):
                 nn.Linear(512, self.bps_hidden_dim),
             )
             print(f'[Concat] BPS ENCODER ({self.bps_dim} -> 512 -> {self.bps_hidden_dim})')
+
+    def _zero_init_global_scene(self):
+        """Zero-init the ViT output projection so initial scene_emb = 0.
+
+        This ensures smooth transition from V12 weights during staged training.
+        Initial behavior: emb = timestep_emb + 0 = timestep_emb (same as V12)
+        The ViT gradually learns meaningful scene embeddings during training.
+        """
+        if hasattr(self.embed_scene_global, 'vit') and hasattr(self.embed_scene_global.vit, 'mlp_head'):
+            # vit_pytorch ViT has mlp_head as the final classification head
+            mlp_head = self.embed_scene_global.vit.mlp_head
+            if isinstance(mlp_head, nn.Sequential):
+                # Find the last Linear layer
+                for layer in reversed(list(mlp_head.children())):
+                    if isinstance(layer, nn.Linear):
+                        nn.init.zeros_(layer.weight)
+                        nn.init.zeros_(layer.bias)
+                        break
+            elif isinstance(mlp_head, nn.Linear):
+                nn.init.zeros_(mlp_head.weight)
+                nn.init.zeros_(mlp_head.bias)
 
     def parameters_wo_clip(self):
         """Get all parameters excluding text encoders."""

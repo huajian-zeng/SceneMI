@@ -135,6 +135,12 @@ class ModelOptions:
     scene_feature_dim: int = field(
         default=771,
         metadata={"help": "Feature dimension of scene points (771 = 3 xyz + 768 langfeat for HOT3D)."})
+    scene_semantic_dim: int = field(
+        default=768,
+        metadata={"help": "Semantic feature dimension from SceneSplat (768 for language features)."})
+    use_scene_xyz: bool = field(
+        default=False,
+        metadata={"help": "V15: Whether to use xyz coordinates in scene cross-attention (False = semantic only)."})
     cross_attn_layers: str = field(
         default="all",
         metadata={"help": "Which layers to apply cross-attention: 'all', 'even', 'odd', or comma-separated indices."})

@@ -1261,3 +1261,131 @@ class hot3d_full_dit_v14_no_tmr_flow(
     use_flow_matching: bool = True
     num_sampling_steps: int = 50
     obj_enc: bool = True
+
+
+# =============================================================================
+# V14 Staged Training: Global Scene Only
+# =============================================================================
+
+# Stage 2: Freeze V12, train Global Scene ViT only
+@dataclass
+class hot3d_full_dit_v14_global_stage2_flow(
+        data.hot3d_full,
+        model.motion_dit_v14_global_stage2,
+):
+    """V14 Stage 2: Load V12 weights, freeze main network, train ViT only."""
+    save_dir: str = 'save/hot3d_full_dit_v14_global_stage2_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+    # V12 checkpoint path
+    pretrained_v12_path: str = 'save/v12_hot3d_full_dit_v12_flow_20260119_212546/model000200000.pt'
+
+
+# Stage 3: Fine-tune all parameters
+@dataclass
+class hot3d_full_dit_v14_global_stage3_flow(
+        data.hot3d_full,
+        model.motion_dit_v14_global_stage3,
+):
+    """V14 Stage 3: Load Stage 2 checkpoint, fine-tune all parameters."""
+    save_dir: str = 'save/hot3d_full_dit_v14_global_stage3_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+    # Stage 2 checkpoint path
+    pretrained_stage2_path: str = 'save/hot3d_full_dit_v14_global_stage2_flow/model000030000.pt'
+
+
+# ============================================================================
+# V15: T5-Large + TMR + Simplified Scene Cross-Attention (Semantic Only)
+#
+# Key improvement over V13:
+# - Uses simple linear projection for scene features (preserves pre-trained semantics)
+# - Only uses 768D semantic features from SceneSplat (discards xyz)
+# - Analogous to how T5 text features are projected
+#
+# Hypothesis: V13's MLP destroyed pre-trained semantic structure. V15 preserves it.
+# ============================================================================
+
+# HOT3D Full with V15
+@dataclass
+class hot3d_full_dit_v15_flow(
+        data.hot3d_full,
+        model.motion_dit_v15,
+):
+    """V15: Semantic-only scene cross-attention (simple linear projection)."""
+    save_dir: str = 'save/hot3d_full_dit_v15_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+    use_tmr_alignment: bool = True
+
+
+# HOT3D Grasp with V15
+@dataclass
+class hot3d_grasp_dit_v15_flow(
+        data.hot3d_grasp,
+        model.traj_dit_v15,
+):
+    """V15 for grasp/trajectory generation."""
+    save_dir: str = 'save/hot3d_grasp_dit_v15_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+    use_tmr_alignment: bool = True
+
+
+# V15 XL variant
+@dataclass
+class hot3d_full_dit_v15_xl_flow(
+        data.hot3d_full,
+        model.motion_dit_v15_xl,
+):
+    """Large V15 for full motion generation."""
+    save_dir: str = 'save/hot3d_full_dit_v15_xl_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+    use_tmr_alignment: bool = True
+
+
+# V15 with xyz (ablation study)
+@dataclass
+class hot3d_full_dit_v15_with_xyz_flow(
+        data.hot3d_full,
+        model.motion_dit_v15_with_xyz,
+):
+    """V15 with xyz coordinates (semantic + fourier position encoding)."""
+    save_dir: str = 'save/hot3d_full_dit_v15_with_xyz_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+    use_tmr_alignment: bool = True
+
+
+# V15 Ablation: Without scene conditioning
+@dataclass
+class hot3d_full_dit_v15_no_scene_flow(
+        data.hot3d_full,
+        model.motion_dit_v15_no_scene,
+):
+    """V15 without scene conditioning (for ablation study)."""
+    save_dir: str = 'save/hot3d_full_dit_v15_no_scene_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True
+    use_tmr_alignment: bool = True
+
+
+# V15 Ablation: Without TMR loss
+@dataclass
+class hot3d_full_dit_v15_no_tmr_flow(
+        data.hot3d_full,
+        model.motion_dit_v15_no_tmr,
+):
+    """V15 without TMR loss (for ablation study)."""
+    save_dir: str = 'save/hot3d_full_dit_v15_no_tmr_flow'
+    use_flow_matching: bool = True
+    num_sampling_steps: int = 50
+    obj_enc: bool = True

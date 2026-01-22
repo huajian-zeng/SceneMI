@@ -188,12 +188,34 @@ def main():
         scene_downsample=getattr(args, 'scene_downsample', 10000),
         use_precomputed_local_scenes=getattr(args, 'use_precomputed_local_scenes', False),
         local_scenes_path=getattr(args, 'local_scenes_path', None),
+        # Occupancy map options (auto-load when scene_global is enabled)
+        use_scene_global=getattr(args, 'use_scene_global', False),
+        occ_maps_path=getattr(args, 'occ_maps_path', None),
     )
     data = get_dataset_loader(data_conf)
 
     print("creating model and diffusion...")
     model, diffusion = create_model_and_diffusion(args, data)
     model.to(dist_util.dev())
+
+    # ==========================================================================
+    # Staged Training Support for V14
+    # ==========================================================================
+    # Stage 2: Load V12 weights and freeze main network
+    if hasattr(args, 'pretrained_v12_path') and args.pretrained_v12_path:
+        from utils.model_util import load_v12_and_freeze
+        freeze_main = getattr(args, 'freeze_main_network', True)
+        print(f"\n=== Stage 2: Loading V12 weights ===")
+        model = load_v12_and_freeze(model, args.pretrained_v12_path, freeze_main)
+        model.to(dist_util.dev())
+
+    # Stage 3: Load Stage 2 checkpoint and unfreeze all parameters
+    if hasattr(args, 'pretrained_stage2_path') and args.pretrained_stage2_path:
+        from utils.model_util import load_stage2_checkpoint
+        print(f"\n=== Stage 3: Loading Stage 2 checkpoint ===")
+        model = load_stage2_checkpoint(model, args.pretrained_stage2_path)
+        model.to(dist_util.dev())
+    # ==========================================================================
 
     # Set data transform function for diffusion (needed for HOT3D and other datasets)
     diffusion.data_inv_transform_fn = data.dataset.t2m_dataset.inv_transform_th

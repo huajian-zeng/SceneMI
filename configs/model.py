@@ -1267,3 +1267,190 @@ class motion_dit_v14_no_scene(_motion_dit_v14):
 class motion_dit_v14_no_tmr(_motion_dit_v14):
     """DiT v14 without TMR loss (for ablation study)."""
     use_tmr_alignment: bool = False
+
+
+@dataclass
+class motion_dit_v14_global_stage2(_motion_dit_v14):
+    """V14 Stage 2: Global scene only, freeze V12, train ViT only.
+
+    Training strategy:
+    1. Load pretrained V12 weights (no scene conditioning)
+    2. Freeze all V12 parameters (DiT blocks, text encoder, TMR)
+    3. Only train GlobalSceneEncoder (ViT)
+    4. Scene is injected via addition: emb = timestep_emb + scene_emb
+    """
+    # Disable local scene (avoid cross-attention issues)
+    use_scene_local: bool = False
+    use_scene_global: bool = True
+
+    # Stage 2 specific settings
+    freeze_main_network: bool = True
+    pretrained_v12_path: str = ''
+    lr: float = 1e-4
+
+
+@dataclass
+class motion_dit_v14_global_stage3(_motion_dit_v14):
+    """V14 Stage 3: Global scene only, fine-tune all parameters.
+
+    Training strategy:
+    1. Load Stage 2 checkpoint (V12 + trained ViT)
+    2. Unfreeze all parameters
+    3. Fine-tune with lower learning rate
+    """
+    # Disable local scene (avoid cross-attention issues)
+    use_scene_local: bool = False
+    use_scene_global: bool = True
+
+    # Stage 3 specific settings
+    freeze_main_network: bool = False
+    pretrained_stage2_path: str = ''
+    lr: float = 1e-5
+
+
+# ============================================================================
+# DiT v15: V13 + Simplified Scene Cross-Attention (Semantic Only)
+# - Text: T5-large encoder (1024-dim)
+# - TMR: Contrastive alignment loss
+# - Local scene: Direct cross-attention with SEMANTIC FEATURES ONLY
+#   (Simple linear projection instead of MLP, preserves pre-trained semantics)
+# - No xyz coordinates (semantic-only for stability)
+# - Mask-based pose conditioning (from CHOIS)
+# - BPS concatenation per-frame (from CHOIS)
+#
+# Key hypothesis: V13's MLP destroyed pre-trained semantic structure from SceneSplat.
+# V15 uses simple linear projection (like T5 text_proj) to preserve semantics.
+# ============================================================================
+
+@dataclass
+class _motion_dit_v15(_motion):
+    """Base DiT v15 motion model: T5-large + TMR + semantic-only scene cross-attention."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v15_semantic'
+    dit_version: str = 'v15'
+    latent_dim: int = 512
+    ff_size: int = 1024
+    layers: int = 8
+    heads: int = 8
+    dropout: float = 0.1
+
+    # v15: T5-large cross-attention (same as v12/v13)
+    text_encoder_type: str = 't5'
+    t5_model_name: str = 'google/flan-t5-large'
+    text_max_length: int = 77
+
+    # v15: TMR contrastive alignment (same as v12/v13)
+    use_tmr_alignment: bool = True
+    tmr_align_dim: int = 512
+    tmr_temperature: float = 0.7
+    tmr_loss_weight: float = 0.1
+
+    # v15: CHOIS-style conditioning options
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'full'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+    # v15: Simplified scene cross-attention (semantic only)
+    use_scene_local: bool = True
+    scene_feature_dim: int = 771  # 3 (xyz) + 768 (semantic), but only use semantic
+    scene_semantic_dim: int = 768  # SceneSplat language feature dimension
+    cross_attn_layers: str = 'all'
+    max_scene_points: int = 5000
+    scene_downsample: int = 5000
+    use_precomputed_local_scenes: bool = True
+    use_scene_xyz: bool = False  # v15: disable xyz, semantic only
+
+
+@dataclass
+class _traj_dit_v15(_traj):
+    """Base DiT v15 trajectory model: T5-large + TMR + semantic-only scene cross-attention."""
+    num_frames: int = 224
+    weight_decay: float = 0.01
+    use_fp16: bool = True
+    arch: str = 'dit_v15_semantic'
+    dit_version: str = 'v15'
+    latent_dim: int = 256
+    ff_size: int = 512
+    layers: int = 8
+    heads: int = 4
+    dropout: float = 0.1
+
+    # v15: T5-large cross-attention
+    text_encoder_type: str = 't5'
+    t5_model_name: str = 'google/flan-t5-large'
+    text_max_length: int = 77
+
+    # v15: TMR contrastive alignment
+    use_tmr_alignment: bool = True
+    tmr_align_dim: int = 512
+    tmr_temperature: float = 0.7
+    tmr_loss_weight: float = 0.1
+
+    # v15: CHOIS-style conditioning options
+    use_pose_cond: bool = True
+    pose_cond_type: str = 'grasp'
+    grasp_frame: int = 49
+    use_bps: bool = True
+    bps_dim: int = 3072
+    bps_hidden_dim: int = 256
+
+    # v15: Simplified scene cross-attention (semantic only)
+    use_scene_local: bool = True
+    scene_feature_dim: int = 771
+    scene_semantic_dim: int = 768
+    cross_attn_layers: str = 'all'
+    max_scene_points: int = 5000
+    scene_downsample: int = 5000
+    use_precomputed_local_scenes: bool = True
+    use_scene_xyz: bool = False
+
+
+@dataclass
+class motion_dit_v15(_motion_dit_v15):
+    """DiT v15 for full motion generation.
+
+    Key improvement over v13:
+    - Uses simple linear projection for scene features (preserves pre-trained semantics)
+    - Only uses 768D semantic features from SceneSplat (discards xyz)
+    - Analogous to how T5 text features are projected
+    """
+    pass
+
+
+@dataclass
+class motion_dit_v15_xl(_motion_dit_v15):
+    """Large DiT v15 for full motion generation."""
+    layers: int = 12
+
+
+@dataclass
+class traj_dit_v15(_traj_dit_v15):
+    """DiT v15 for grasp/trajectory generation."""
+    pass
+
+
+@dataclass
+class motion_dit_v15_with_xyz(_motion_dit_v15):
+    """DiT v15 with xyz coordinates (semantic + position).
+
+    Uses fourier encoding for xyz + simple projection for semantics.
+    For ablation study to see if xyz helps.
+    """
+    use_scene_xyz: bool = True
+
+
+@dataclass
+class motion_dit_v15_no_scene(_motion_dit_v15):
+    """DiT v15 without scene conditioning (for ablation study)."""
+    use_scene_local: bool = False
+
+
+@dataclass
+class motion_dit_v15_no_tmr(_motion_dit_v15):
+    """DiT v15 without TMR loss (for ablation study)."""
+    use_tmr_alignment: bool = False

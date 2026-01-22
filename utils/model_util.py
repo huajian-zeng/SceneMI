@@ -26,7 +26,9 @@ def get_dit_model_class(dit_version: str):
     Returns:
         MDM_DiT class from the corresponding module
     """
-    if dit_version == 'v14':
+    if dit_version == 'v15':
+        from model.mdm_dit_v15 import MDM_DiT_v15 as MDM_DiT
+    elif dit_version == 'v14':
         from model.mdm_dit_v14 import MDM_DiT_v14 as MDM_DiT
     elif dit_version == 'v13':
         from model.mdm_dit_v13 import MDM_DiT_v13 as MDM_DiT
@@ -269,8 +271,10 @@ def get_model_args(args: FullModelOptions, data: DataLoader):
         # Scene cross-attention condition (DiT only)
         'use_scene_local': getattr(args, 'use_scene_local', False),
         'scene_feature_dim': getattr(args, 'scene_feature_dim', 771),  # 3 (xyz) + 768 (langfeat)
+        'scene_semantic_dim': getattr(args, 'scene_semantic_dim', 768),  # v15: semantic dim from SceneSplat
         'cross_attn_layers': getattr(args, 'cross_attn_layers', 'all'),
         'max_scene_points': getattr(args, 'max_scene_points', 10000),
+        'use_scene_xyz': getattr(args, 'use_scene_xyz', False),  # v15: whether to use xyz coordinates
         # Scene Perceiver bottleneck (compress N points to K tokens)
         'use_scene_perceiver': getattr(args, 'use_scene_perceiver', True),
         'perceiver_num_latents': getattr(args, 'perceiver_num_latents', 64),
@@ -414,4 +418,163 @@ def load_saved_model(model, model_path, use_avg: bool=True):  # use_avg_model
         else:
             print('checkpoint has no avg model')
     load_model_wo_clip(model, state_dict)
+    return model
+
+
+# =============================================================================
+# Staged Training Functions for V14
+# =============================================================================
+
+def load_v12_and_freeze(model: nn.Module, v12_checkpoint_path: str, freeze_main: bool = True):
+    """
+    Load V12 weights into V14 model and optionally freeze non-scene parameters.
+
+    V12 -> V14 (Global Only) weight mapping:
+    - DiT blocks: direct mapping
+    - Text encoder/projection: direct mapping
+    - TMR modules: direct mapping
+    - embed_scene_global (ViT): V14-specific, not loaded, randomly initialized
+
+    Args:
+        model: V14 model instance
+        v12_checkpoint_path: Path to V12 checkpoint
+        freeze_main: Whether to freeze non-scene parameters
+
+    Returns:
+        model: Model with V12 weights loaded
+    """
+    print(f"Loading V12 checkpoint: {v12_checkpoint_path}")
+
+    v12_state = torch.load(v12_checkpoint_path, map_location='cpu')
+
+    # Handle different checkpoint formats
+    if 'model_avg' in v12_state:
+        print("Using average model from V12 checkpoint")
+        v12_state = v12_state['model_avg']
+    elif 'model' in v12_state:
+        print("Using model from V12 checkpoint")
+        v12_state = v12_state['model']
+    elif 'model_state_dict' in v12_state:
+        print("Using model_state_dict from V12 checkpoint")
+        v12_state = v12_state['model_state_dict']
+
+    v14_state = model.state_dict()
+
+    loaded_keys = []
+    skipped_keys = []
+
+    for key, value in v12_state.items():
+        if key in v14_state:
+            if v14_state[key].shape == value.shape:
+                v14_state[key] = value
+                loaded_keys.append(key)
+            else:
+                skipped_keys.append(f"{key} (shape mismatch: {value.shape} vs {v14_state[key].shape})")
+        else:
+            skipped_keys.append(f"{key} (not in v14)")
+
+    # Also track V14-specific keys that were not loaded
+    v14_only_keys = []
+    for key in v14_state.keys():
+        if key not in v12_state:
+            v14_only_keys.append(key)
+
+    model.load_state_dict(v14_state)
+
+    print(f"Loaded {len(loaded_keys)} keys from V12")
+    print(f"Skipped {len(skipped_keys)} V12 keys")
+    print(f"V14-specific keys (randomly initialized): {len(v14_only_keys)}")
+
+    if v14_only_keys:
+        print("V14-specific modules (will be trained):")
+        # Group by module prefix
+        prefixes = set()
+        for key in v14_only_keys:
+            prefix = key.split('.')[0]
+            prefixes.add(prefix)
+        for prefix in sorted(prefixes):
+            count = sum(1 for k in v14_only_keys if k.startswith(prefix))
+            print(f"  - {prefix}: {count} parameters")
+
+    if freeze_main:
+        freeze_non_scene_parameters(model)
+
+    return model
+
+
+def freeze_non_scene_parameters(model: nn.Module):
+    """
+    Freeze all parameters except Global Scene ViT (embed_scene_global).
+
+    This is used in Stage 2 training where we only train the scene encoder
+    while keeping the pretrained V12 weights frozen.
+
+    Args:
+        model: V14 model instance
+    """
+    # Only Global Scene ViT should be trainable
+    scene_keywords = ['embed_scene_global']
+
+    frozen_count = 0
+    trainable_count = 0
+    trainable_params = 0
+    frozen_params = 0
+
+    for name, param in model.named_parameters():
+        is_scene_param = any(kw in name for kw in scene_keywords)
+
+        if is_scene_param:
+            param.requires_grad = True
+            trainable_count += 1
+            trainable_params += param.numel()
+        else:
+            param.requires_grad = False
+            frozen_count += 1
+            frozen_params += param.numel()
+
+    print(f"\n=== Parameter Freeze Summary ===")
+    print(f"Frozen: {frozen_count} parameter groups ({frozen_params:,} params)")
+    print(f"Trainable: {trainable_count} parameter groups ({trainable_params:,} params)")
+    print(f"Trainable ratio: {trainable_params / (trainable_params + frozen_params) * 100:.2f}%")
+
+
+def load_stage2_checkpoint(model: nn.Module, stage2_checkpoint_path: str):
+    """
+    Load Stage 2 checkpoint for Stage 3 fine-tuning.
+
+    All parameters will be unfrozen for fine-tuning.
+
+    Args:
+        model: V14 model instance
+        stage2_checkpoint_path: Path to Stage 2 checkpoint
+
+    Returns:
+        model: Model with Stage 2 weights loaded
+    """
+    print(f"Loading Stage 2 checkpoint: {stage2_checkpoint_path}")
+
+    state = torch.load(stage2_checkpoint_path, map_location='cpu')
+
+    # Handle different checkpoint formats
+    if 'model_avg' in state:
+        print("Using average model from Stage 2 checkpoint")
+        state_dict = state['model_avg']
+    elif 'model' in state:
+        print("Using model from Stage 2 checkpoint")
+        state_dict = state['model']
+    elif 'model_state_dict' in state:
+        print("Using model_state_dict from Stage 2 checkpoint")
+        state_dict = state['model_state_dict']
+    else:
+        state_dict = state
+
+    model.load_state_dict(state_dict)
+
+    # Ensure all parameters are trainable for Stage 3
+    for param in model.parameters():
+        param.requires_grad = True
+
+    total_params = sum(p.numel() for p in model.parameters())
+    print(f"All {total_params:,} parameters are now trainable for Stage 3 fine-tuning")
+
     return model
